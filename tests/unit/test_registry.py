@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
+from lyra.adapters.orion.retrieval import OrionRetrievalStage
 from lyra.adapters.wiqas.reranking import WiQASRerankStage
 from lyra.adapters.wiqas.retrieval import WiQASRetrievalStage
 from lyra.core.errors import UnknownStageTypeError
@@ -14,6 +15,15 @@ from lyra.registry import STAGE_REGISTRY, build_stage, get_entry
 def test_known_stage_types_present():
     assert "wiqas.retrieval" in STAGE_REGISTRY
     assert "wiqas.reranking" in STAGE_REGISTRY
+    assert "wiqas.eval" in STAGE_REGISTRY
+    assert "orion.retrieval" in STAGE_REGISTRY
+    assert "orion.reranking" in STAGE_REGISTRY
+
+
+def test_get_entry_returns_correct_orion_entry():
+    entry = get_entry("orion.retrieval")
+    assert entry.stage_type == "orion.retrieval"
+    assert entry.stage_class is OrionRetrievalStage
 
 
 def test_get_entry_returns_correct_entry():

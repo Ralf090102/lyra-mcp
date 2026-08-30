@@ -8,3 +8,8 @@ __pycache__/
 .ruff_cache/
 dist/
 build/
+
+# Machine-specific — generated via `claude mcp add` (see README), not
+# portable as-is (absolute paths to this machine's uv.exe and repo
+# checkouts). See .mcp.json.example for the shape.
+.mcp.json

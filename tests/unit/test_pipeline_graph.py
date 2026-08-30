@@ -10,6 +10,7 @@ from pydantic import ValidationError
 from lyra.pipelines.graph import PipelineGraph
 
 GRAPH_PATH = Path(__file__).parent.parent.parent / "src" / "lyra" / "graphs" / "wiqas_query_pipeline.json"
+ORION_GRAPH_PATH = Path(__file__).parent.parent.parent / "src" / "lyra" / "graphs" / "orion_query_pipeline.json"
 
 
 def test_loads_real_wiqas_graph():
@@ -32,6 +33,20 @@ def test_wiring_connects_retrieve_output_to_rerank_input():
     edge = next(e for e in graph.wiring if e.to.stage == "rerank" and e.to.field == "search_results")
     assert edge.from_.stage == "retrieve"
     assert edge.from_.field == "results"
+
+
+def test_loads_real_orion_graph():
+    # Phase 3: proves the pipeline-as-data format itself is
+    # project-agnostic, not just coincidentally shaped for WiQAS.
+    graph = PipelineGraph.load(ORION_GRAPH_PATH)
+
+    assert graph.name == "orion_retrieve_then_rerank"
+    assert [s.id for s in graph.stages] == ["retrieve", "rerank"]
+    assert graph.stages[0].type == "orion.retrieval"
+    assert graph.stages[1].type == "orion.reranking"
+    assert graph.output is not None
+    assert graph.output.stage == "rerank"
+    assert graph.output.field == "results"
 
 
 def test_wiring_to_unknown_stage_rejected():

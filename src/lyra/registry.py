@@ -6,10 +6,11 @@ __init__.py in this repo is empty). Zero knowledge of pipelines/graph or
 MCP: this module only knows about stage_type strings and the four classes
 each one maps to.
 
-Stage-type-agnostic in shape — a future Orion stage (Phase 3) registers by
-adding an entry here (or a second dict merged in), with no change needed
-to anything that consumes this registry (pipelines/executor.py,
-pipelines/state.py, the MCP tool layer).
+Stage-type-agnostic in shape — Orion's stages (Phase 3) registered by
+adding two entries here, with zero changes needed to anything that
+consumes this registry (pipelines/executor.py, pipelines/state.py, the
+MCP tool layer) — confirming the design claim for real, not just in
+principle.
 """
 
 from __future__ import annotations
@@ -17,6 +18,19 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Mapping
 
+from lyra.adapters.orion.reranking import (
+    OrionRerankConfig,
+    OrionRerankInput,
+    OrionRerankOutput,
+    OrionRerankStage,
+)
+from lyra.adapters.orion.retrieval import (
+    OrionRetrievalConfig,
+    OrionRetrievalInput,
+    OrionRetrievalOutput,
+    OrionRetrievalStage,
+)
+from lyra.adapters.wiqas.eval import WiQASEvalConfig, WiQASEvalInput, WiQASEvalOutput, WiQASEvalStage
 from lyra.adapters.wiqas.reranking import (
     WiQASRerankConfig,
     WiQASRerankInput,
@@ -56,6 +70,27 @@ STAGE_REGISTRY: dict[str, StageRegistryEntry] = {
         config_class=WiQASRerankConfig,
         input_class=WiQASRerankInput,
         output_class=WiQASRerankOutput,
+    ),
+    "wiqas.eval": StageRegistryEntry(
+        stage_type="wiqas.eval",
+        stage_class=WiQASEvalStage,
+        config_class=WiQASEvalConfig,
+        input_class=WiQASEvalInput,
+        output_class=WiQASEvalOutput,
+    ),
+    "orion.retrieval": StageRegistryEntry(
+        stage_type="orion.retrieval",
+        stage_class=OrionRetrievalStage,
+        config_class=OrionRetrievalConfig,
+        input_class=OrionRetrievalInput,
+        output_class=OrionRetrievalOutput,
+    ),
+    "orion.reranking": StageRegistryEntry(
+        stage_type="orion.reranking",
+        stage_class=OrionRerankStage,
+        config_class=OrionRerankConfig,
+        input_class=OrionRerankInput,
+        output_class=OrionRerankOutput,
     ),
 }
 
