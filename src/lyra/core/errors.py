@@ -66,3 +66,40 @@ class StageOutputValidationError(StageError):
     pydantic.ValidationError escape past its documented "always raise a
     StageError subclass" contract.
     """
+
+
+class PipelineError(LyraError):
+    """Base class for errors raised by pipeline graph execution — structural
+    or wiring problems, as opposed to StageError (a single stage's own
+    execution failure). A sibling of StageError, not nested under it, for
+    the same reason StageOutputValidationError isn't nested under
+    Subprocess*: these are "the graph's own contract wasn't met" concepts,
+    independent of how any individual stage executes.
+    """
+
+
+class GraphCycleError(PipelineError):
+    """graph.wiring contains a stage-to-stage cycle; no valid execution
+    order exists."""
+
+
+class UnknownStageTypeError(PipelineError):
+    """A StageSpec's `type` (or a direct registry lookup) isn't registered
+    in the stage registry."""
+
+
+class UnknownStageIdError(PipelineError):
+    """A tool call referenced a stage_id that doesn't exist in the loaded
+    graph."""
+
+
+class StageWiringResolutionError(PipelineError):
+    """A stage's required input field couldn't be resolved from wiring
+    (no edge targets it, or the resolved value doesn't match the input
+    schema) — distinct from StageOutputValidationError, which is about a
+    stage's own output, not its input."""
+
+
+class StageConfigValidationError(PipelineError):
+    """set_stage_config / run_stage's config_override produced a config
+    dict that doesn't validate against the stage's ConfigClass."""
