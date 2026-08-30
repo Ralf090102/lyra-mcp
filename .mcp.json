@@ -2,7 +2,7 @@
   "mcpServers": {
     "lyra": {
       "type": "stdio",
-      "command": "uv",
+      "command": "C:\\Users\\ralfh\\AppData\\Roaming\\Python\\Python312\\Scripts\\uv.exe",
       "args": [
         "run",
         "--project",
