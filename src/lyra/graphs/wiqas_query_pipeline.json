@@ -1,0 +1,31 @@
+{
+  "name": "wiqas_retrieve_then_rerank",
+  "description": "Retrieve candidates from WiQAS, then rerank them with WiQAS's cross-encoder reranker, for one real WiQAS query path. Phase 1: data only, no execution engine yet — see Phase 2's run_pipeline.",
+  "stages": [
+    {
+      "id": "retrieve",
+      "type": "wiqas.retrieval",
+      "config": {
+        "k": 10,
+        "search_type": "hybrid",
+        "enable_mmr": true,
+        "enable_reranking": false,
+        "include_timing": true
+      }
+    },
+    {
+      "id": "rerank",
+      "type": "wiqas.reranking",
+      "config": {
+        "top_k": 5
+      }
+    }
+  ],
+  "wiring": [
+    { "from": { "external": "query" }, "to": { "stage": "retrieve", "field": "query" } },
+    { "from": { "external": "query" }, "to": { "stage": "rerank", "field": "query" } },
+    { "from": { "stage": "retrieve", "field": "results" }, "to": { "stage": "rerank", "field": "search_results" } }
+  ],
+  "entrypoints": ["query"],
+  "output": { "stage": "rerank", "field": "results" }
+}
