@@ -20,22 +20,25 @@ Runner-script contract (enforced on both ends of the boundary):
     exit code means the runner crashed before it could even build a JSON
     error envelope (e.g. the import block itself failing), surfaced here
     as SubprocessExitError with the raw stderr attached.
+
+run_subprocess_stage(target, payload) -> dict is the whole public surface
+adapter code calls (see e.g. adapters/wiqas/retrieval.py) — its signature,
+return type, and exception contract are the stable seam that keeps every
+concrete stage's run() method, and their unit tests, unaware of what
+executes a call underneath it. As of the persistent-worker rework, that's
+a long-lived worker process per (interpreter, runner_script, cwd,
+extra_env), reused across calls instead of spawned fresh each time — see
+core/worker_pool.py's module docstring for the wire protocol and lifecycle
+this delegates to.
 """
 
 from __future__ import annotations
 
-import json
-import os
-import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from lyra.core.errors import (
-    SubprocessExitError,
-    SubprocessLaunchError,
-    SubprocessOutputError,
-    SubprocessTimeoutError,
-)
+from lyra.core.errors import SubprocessExitError, SubprocessOutputError
+from lyra.core.worker_pool import WorkerCrashedSignal, evict, get_or_create_worker
 
 
 @dataclass(frozen=True)
@@ -59,73 +62,30 @@ class SubprocessTarget:
     timeout_s: float = 120.0
 
     extra_env: dict[str, str] | None = None
-    """Extra environment variables, merged over (not replacing) os.environ."""
+    """Extra environment variables, merged over (not replacing) os.environ.
+
+    Only captured at a worker's first spawn for a given target (see
+    worker_pool.WorkerKey) — changing this for an already-running worker
+    has no effect until that worker is evicted and respawned.
+    """
 
 
 def run_subprocess_stage(target: SubprocessTarget, payload: dict) -> dict:
-    """Run a runner shim script and return its parsed `data` payload.
+    """Run one request against target's persistent worker, spawning it if
+    it doesn't exist yet, and return its parsed `data` payload.
 
     Raises SubprocessLaunchError, SubprocessTimeoutError,
     SubprocessExitError, or SubprocessOutputError on any failure — see
     module docstring for the runner-script contract these correspond to.
+
+    On a worker crash (dies mid-call, or a protocol desync), gets exactly
+    one retry against a freshly spawned worker before propagating the
+    failure — a crash is assumed to be a one-off (OOM, a transient native
+    crash) rather than something retrying makes worse; if the retry also
+    fails, that failure is what's raised. A timeout is never retried here
+    (see worker_pool.PersistentWorker.call's docstring for why).
     """
-    if not target.interpreter.exists():
-        raise SubprocessLaunchError(f"Interpreter not found: {target.interpreter}")
-    if not target.runner_script.exists():
-        raise SubprocessLaunchError(f"Runner script not found: {target.runner_script}")
-
-    # Force UTF-8 stdio in the subprocess. On Windows, a process whose
-    # stdout/stderr aren't attached to a real console (piped, or
-    # redirected to a file) falls back to the system codepage (e.g.
-    # cp1252), not UTF-8 — confirmed live: WiQAS's own logging (emoji,
-    # non-ASCII content) threw UnicodeEncodeError under exactly this
-    # setup. This is a universal risk for any wrapped project's
-    # subprocess, not WiQAS-specific, so it's a default here rather than
-    # a per-adapter patch. `extra_env` can still override it if a caller
-    # ever needs to.
-    env = {**os.environ, "PYTHONIOENCODING": "utf-8", **(target.extra_env or {})}
-
-    try:
-        proc = subprocess.run(  # noqa: S603 - interpreter/script are config-supplied, not user input
-            [str(target.interpreter), str(target.runner_script)],
-            input=json.dumps(payload),
-            capture_output=True,
-            # Explicit encoding, not bare text=True: PYTHONIOENCODING above
-            # only controls how the *child* encodes its output bytes. The
-            # *parent*'s own decode of those captured bytes still falls
-            # back to the parent's locale-preferred encoding (cp1252 here)
-            # unless told otherwise — confirmed live: a bare text=True
-            # crashed with UnicodeDecodeError reading real UTF-8 output
-            # from WiQAS. errors="replace" on top since stderr is only
-            # used for diagnostics, not structurally parsed — it shouldn't
-            # be able to crash the adapter on its own.
-            encoding="utf-8",
-            errors="replace",
-            cwd=str(target.cwd),
-            env=env,
-            timeout=target.timeout_s,
-        )
-    except FileNotFoundError as e:
-        raise SubprocessLaunchError(str(e)) from e
-    except subprocess.TimeoutExpired as e:
-        raise SubprocessTimeoutError(
-            f"Stage subprocess exceeded {target.timeout_s}s: {target.runner_script.name}"
-        ) from e
-
-    if proc.returncode != 0:
-        raise SubprocessExitError(
-            f"Runner exited with code {proc.returncode}: {target.runner_script.name}",
-            returncode=proc.returncode,
-            stdout=proc.stdout,
-            stderr=proc.stderr,
-        )
-
-    try:
-        envelope = json.loads(proc.stdout)
-    except json.JSONDecodeError as e:
-        raise SubprocessOutputError(
-            f"Runner stdout was not valid JSON: {e}\nstdout={proc.stdout!r}\nstderr={proc.stderr!r}"
-        ) from e
+    envelope = _call_with_one_crash_retry(target, payload)
 
     if not envelope.get("ok", False):
         err = envelope.get("error", {})
@@ -134,3 +94,22 @@ def run_subprocess_stage(target: SubprocessTarget, payload: dict) -> dict:
         )
 
     return envelope["data"]
+
+
+def _call_with_one_crash_retry(target: SubprocessTarget, payload: dict) -> dict:
+    try:
+        worker = get_or_create_worker(target)
+        return worker.call(payload, timeout_s=target.timeout_s)
+    except WorkerCrashedSignal:
+        evict(target)
+
+    try:
+        worker = get_or_create_worker(target)
+        return worker.call(payload, timeout_s=target.timeout_s)
+    except WorkerCrashedSignal as e:
+        raise SubprocessExitError(
+            f"Runner exited with code {e.returncode}: {target.runner_script.name}",
+            returncode=e.returncode if e.returncode is not None else -1,
+            stdout="",
+            stderr=e.stderr_tail,
+        ) from e

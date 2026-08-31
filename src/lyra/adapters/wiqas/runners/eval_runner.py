@@ -21,7 +21,17 @@ addition to its own directory, then a bare top-level import.
 This script is stdlib-only (no pydantic, no lyra import) — it's executed by
 WiQAS's own interpreter, not Lyra's.
 
-stdin: one JSON object
+Persistent-worker shape, deliberately conservative: setup() only imports
+ragas_fixed once per worker lifetime — it does NOT call
+setup_ollama_for_ragas() there. That call stays in handle(), run on every
+request, because model_name is a per-request field and WiQAS's own
+setup_ollama_for_ragas() makes a real, unconditional live Ollama
+chat-completion round-trip as a connectivity test (even in
+answer_similarity-only mode, where that chat model is never used for
+scoring). Preserving that per-call behavior exactly is the conservative
+choice for v1 — this stage does not attempt to cache or skip it.
+
+Request payload:
     {
       "question": str,
       "ground_truth": str,
@@ -31,87 +41,65 @@ stdin: one JSON object
       "use_all_metrics": bool     # False (default): answer_similarity only
     }
 
-stdout: exactly one JSON object, one of:
-    {"ok": true, "data": {"question": ..., "faithfulness": float|null, ..., "overall_score": float, ...}}
-    {"ok": false, "error": {"type": "...", "message": "..."}}
+Response data: {"question": ..., "faithfulness": float|null, ..., "overall_score": float, ...}
 
-Real live dependency, unlike retrieval/reranking: WiQAS's own
-setup_ollama_for_ragas() (in ragas_fixed.py) unconditionally makes a real
-chat-completion call to Ollama's OpenAI-compatible endpoint to test
-connectivity, even when use_all_metrics=False means that chat model is
-never actually used for scoring (answer_similarity is embeddings-only).
-This can't be skipped without modifying WiQAS's own code, which this
-adapter never does. A running Ollama server with `model_name` and
-`nomic-embed-text` both pulled is a hard precondition for this stage.
+Real live dependency, unlike retrieval/reranking: a running Ollama server
+with `model_name` and `nomic-embed-text` both pulled is a hard
+precondition for every call to this stage, not just the first.
 
-See src/lyra/core/subprocess_adapter.py's module docstring for the full
-runner-script contract this must satisfy.
+See src/lyra/core/worker_pool.py's module docstring for the full
+persistent-worker wire protocol and process-lifecycle contract this must
+satisfy.
 """
 
 from __future__ import annotations
 
 import dataclasses
-import json
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path.cwd()))
 
-def main() -> int:
-    sys.path.insert(0, str(Path.cwd()))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent / "_shared"))
+from runner_loop import run_worker_loop  # noqa: E402
 
-    try:
-        raw = sys.stdin.read().lstrip("﻿")  # tolerate a UTF-8 BOM (e.g. from PowerShell pipes)
-        args = json.loads(raw)
-    except Exception as e:
-        print(json.dumps({"ok": False, "error": {"type": type(e).__name__, "message": f"bad stdin: {e}"}}))
-        return 0
 
-    try:
-        sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent / "_shared"))
-        from shim_io import redirect_fd_stdout_to_stderr
+def setup():
+    # The literal folder, not a package — no __init__.py exists under
+    # src/evaluation/ turning "[3] ragas" into an importable dotted path,
+    # confirmed by direct investigation. Reach it by adding its own
+    # directory to sys.path and importing the module bare, the way its own
+    # __main__ block is meant to run.
+    eval_dir = Path.cwd() / "src" / "evaluation" / "[3] ragas"
+    sys.path.insert(0, str(eval_dir))
+    from ragas_fixed import EvaluationInput, evaluate_with_ragas, setup_ollama_for_ragas
 
-        # ragas_fixed.py's own logging already defaults to stderr (bare
-        # logging.basicConfig(), no rich.Console() involved — unlike
-        # WiQAS's main utils.py). Still wrapped for safety: ragas/datasets/
-        # transformers are known to sometimes emit progress bars straight
-        # to stdout, and this is already-shared, zero-cost infrastructure.
-        with redirect_fd_stdout_to_stderr():
-            # The literal folder, not a package — no __init__.py exists
-            # under src/evaluation/ turning "[3] ragas" into an importable
-            # dotted path, confirmed by direct investigation. Reach it by
-            # adding its own directory to sys.path and importing the
-            # module bare, the way its own __main__ block is meant to run.
-            eval_dir = Path.cwd() / "src" / "evaluation" / "[3] ragas"
-            sys.path.insert(0, str(eval_dir))
-            from ragas_fixed import EvaluationInput, evaluate_with_ragas, setup_ollama_for_ragas
+    return {
+        "EvaluationInput": EvaluationInput,
+        "evaluate_with_ragas": evaluate_with_ragas,
+        "setup_ollama_for_ragas": setup_ollama_for_ragas,
+    }
 
-            model_name = args.get("model_name") or "mistral:latest"
-            llm, embeddings = setup_ollama_for_ragas(model_name)
 
-            item = EvaluationInput(
-                question=args["question"],
-                ground_truth=args["ground_truth"],
-                answer=args["answer"],
-                contexts=args.get("contexts") or [],
-            )
-            results = evaluate_with_ragas(
-                [item],
-                llm,
-                embeddings,
-                model_name,
-                use_all_metrics=args.get("use_all_metrics", False),
-            )
+def handle(ctx, args: dict) -> dict:
+    model_name = args.get("model_name") or "mistral:latest"
+    llm, embeddings = ctx["setup_ollama_for_ragas"](model_name)
 
-        data = dataclasses.asdict(results[0])
-        print(json.dumps({"ok": True, "data": data}))
-        return 0
-    except Exception as e:
-        # Any WiQAS-side failure (Ollama unreachable, model not pulled,
-        # ragas timeout, bad args, ...) is reported as a structured error
-        # envelope rather than left to crash uncaught.
-        print(json.dumps({"ok": False, "error": {"type": type(e).__name__, "message": str(e)}}))
-        return 0
+    item = ctx["EvaluationInput"](
+        question=args["question"],
+        ground_truth=args["ground_truth"],
+        answer=args["answer"],
+        contexts=args.get("contexts") or [],
+    )
+    results = ctx["evaluate_with_ragas"](
+        [item],
+        llm,
+        embeddings,
+        model_name,
+        use_all_metrics=args.get("use_all_metrics", False),
+    )
+    return dataclasses.asdict(results[0])
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(run_worker_loop(setup, handle))

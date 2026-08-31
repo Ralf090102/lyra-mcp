@@ -29,7 +29,9 @@ utilities/func_metadata.py) rather than trusted from a paraphrase:
 
 from __future__ import annotations
 
+import contextlib
 import functools
+from collections.abc import AsyncIterator
 from typing import Any, Callable, TypeVar
 
 from mcp.server import MCPServer
@@ -38,13 +40,33 @@ from mcp_types import ToolAnnotations
 from pydantic import ValidationError
 
 from lyra.core.errors import LyraError, StageConfigValidationError
+from lyra.core.worker_pool import shutdown_all_workers
 from lyra.mcp_models import StageInfo
 from lyra.pipelines.executor import execute_graph
 from lyra.pipelines.graph import PipelineGraph
 from lyra.pipelines.state import PipelineRuntimeState, default_graph_path
 from lyra.registry import STAGE_REGISTRY, get_entry
 
-mcp = MCPServer("lyra")
+
+@contextlib.asynccontextmanager
+async def _lifespan(app: MCPServer) -> AsyncIterator[dict]:
+    """Terminates every live persistent worker when the session ends.
+
+    Confirmed against the installed mcp==2.1.1 SDK source
+    (mcp/server/lowlevel/server.py): Server.run() wraps the entire stdio
+    session in `async with self.lifespan(self) as ...`, so this `finally`
+    fires on normal session end (stdin EOF) — not just on an explicit
+    shutdown call. core/worker_pool.py also registers an atexit hook as a
+    defense-in-depth fallback for anything that bypasses this (e.g. a
+    process aborted before the lifespan's __aexit__ can run).
+    """
+    try:
+        yield {}
+    finally:
+        shutdown_all_workers()
+
+
+mcp = MCPServer("lyra", lifespan=_lifespan)
 _state = PipelineRuntimeState(PipelineGraph.load(default_graph_path()))
 
 _F = TypeVar("_F", bound=Callable[..., Any])

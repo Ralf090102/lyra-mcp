@@ -12,7 +12,15 @@ This script is stdlib-only (no pydantic, no lyra import) — it's executed by
 WiQAS's own interpreter, not Lyra's, so it must not depend on anything
 outside the Python standard library plus whatever WiQAS itself provides.
 
-stdin: one JSON object
+Persistent-worker shape: setup() constructs WiQASRetriever() once per
+worker lifetime (note: WiQASRetriever()'s __init__ is itself cheap —
+confirmed live the real cold-start cost, BGE-M3 load + BM25 rebuild over
+the full collection, happens lazily inside the first .query() call, not
+construction — so the worker's first request still pays it once, and every
+later request against the same worker reuses the already-initialized
+components). handle() runs the actual per-request query.
+
+Request payload (one per call, via adapters/_shared/runner_loop.py's loop):
     {
       "query_text": str,
       "k": int,
@@ -24,87 +32,65 @@ stdin: one JSON object
       "include_timing": bool
     }
 
-stdout: exactly one JSON object, one of:
-    {"ok": true, "data": {"results": [<SearchResult.to_dict()>, ...], "timing": {...} | null}}
-    {"ok": false, "error": {"type": "...", "message": "..."}}
+Response data: {"results": [<SearchResult.to_dict()>, ...], "timing": {...} | null}
 
-See src/lyra/core/subprocess_adapter.py's module docstring for the full
-runner-script contract this must satisfy (exit 0 in both ok/error cases;
-stdout carries nothing but the single JSON envelope; logs go to stderr).
+See src/lyra/core/worker_pool.py's module docstring for the full
+persistent-worker wire protocol and process-lifecycle contract this must
+satisfy (id-tagged NDJSON, exactly one line per request/response, logs go
+to stderr).
 """
 
 from __future__ import annotations
 
-import json
 import sys
 from pathlib import Path
 
+# Relies on the caller having set cwd=<WiQAS repo root> — that's what makes
+# `from src.retrieval... import ...` resolve, since WiQAS's internal
+# imports are rooted at its repo root, not at "src" itself.
+sys.path.insert(0, str(Path.cwd()))
 
-def main() -> int:
-    # Relies on the caller having set cwd=<WiQAS repo root> — that's what
-    # makes `from src.retrieval... import ...` resolve, since WiQAS's
-    # internal imports are rooted at its repo root, not at "src" itself.
-    sys.path.insert(0, str(Path.cwd()))
+# runner_loop.py / shim_io.py are shared across all adapters
+# (project-agnostic), not colocated with this runner — reach them via an
+# explicit sys.path addition since this script runs under WiQAS's own
+# interpreter, not Lyra's, so it can't `import lyra.core...`.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent / "_shared"))
+from runner_loop import run_worker_loop  # noqa: E402
 
-    try:
-        raw = sys.stdin.read().lstrip("﻿")  # tolerate a UTF-8 BOM (e.g. from PowerShell pipes)
-        args = json.loads(raw)
-    except Exception as e:
-        print(json.dumps({"ok": False, "error": {"type": type(e).__name__, "message": f"bad stdin: {e}"}}))
-        return 0
 
-    try:
-        # _shim_io.py is shared across all adapters (project-agnostic), not
-        # colocated with this runner — reach it via an explicit sys.path
-        # addition since this script runs under WiQAS's own interpreter,
-        # not Lyra's, so it can't `import lyra.core...`.
-        sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent / "_shared"))
-        from shim_io import redirect_fd_stdout_to_stderr
+def setup():
+    from src.retrieval.retriever import WiQASRetriever
 
-        # WiQAS's own logging (src/utilities/utils.py's rich Console)
-        # prints info/success/warning messages straight to stdout — this
-        # keeps that off our JSON-only stdout contract. See shim_io.py's
-        # module docstring for why this needs an OS-fd-level redirect.
-        with redirect_fd_stdout_to_stderr():
-            from src.retrieval.retriever import WiQASRetriever
+    return WiQASRetriever()
 
-            retriever = WiQASRetriever()
-            result = retriever.query(
-                query_text=args["query_text"],
-                k=args.get("k", 5),
-                search_type=args.get("search_type", "hybrid"),
-                enable_reranking=args.get("enable_reranking", False),
-                enable_mmr=args.get("enable_mmr", True),
-                formatted=False,
-                include_timing=args.get("include_timing", False),
-                enable_cross_lingual=args.get("enable_cross_lingual"),
-                enable_query_decomposition=args.get("enable_query_decomposition", False),
-            )
 
-        if isinstance(result, dict):
-            # include_timing=True path: {"results": [...], "timing": TimingBreakdown}
-            results = result["results"]
-            timing = result.get("timing")
-            timing = timing.__dict__ if hasattr(timing, "__dict__") else timing
-        else:
-            results = result
-            timing = None
+def handle(retriever, args: dict) -> dict:
+    result = retriever.query(
+        query_text=args["query_text"],
+        k=args.get("k", 5),
+        search_type=args.get("search_type", "hybrid"),
+        enable_reranking=args.get("enable_reranking", False),
+        enable_mmr=args.get("enable_mmr", True),
+        formatted=False,
+        include_timing=args.get("include_timing", False),
+        enable_cross_lingual=args.get("enable_cross_lingual"),
+        enable_query_decomposition=args.get("enable_query_decomposition", False),
+    )
 
-        data = {
-            "results": [r.to_dict() for r in results],
-            "timing": timing,
-        }
-        print(json.dumps({"ok": True, "data": data}))
-        return 0
-    except Exception as e:
-        # Any WiQAS-side failure (empty Chroma collection, model load
-        # failure, bad args, ...) is reported as a structured error
-        # envelope rather than left to crash uncaught, so the caller gets
-        # a clean typed message instead of having to parse a traceback
-        # off stderr.
-        print(json.dumps({"ok": False, "error": {"type": type(e).__name__, "message": str(e)}}))
-        return 0
+    if isinstance(result, dict):
+        # include_timing=True path: {"results": [...], "timing": TimingBreakdown}
+        results = result["results"]
+        timing = result.get("timing")
+        timing = timing.__dict__ if hasattr(timing, "__dict__") else timing
+    else:
+        results = result
+        timing = None
+
+    return {
+        "results": [r.to_dict() for r in results],
+        "timing": timing,
+    }
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(run_worker_loop(setup, handle))
