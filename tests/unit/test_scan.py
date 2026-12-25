@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -528,6 +529,8 @@ def test_a_constructor_inherited_from_a_scanned_class_counts(
 
 def test_a_pydantic_field_without_a_default_is_a_constructor_argument(tmp_path: Path) -> None:
     text = """
+from pydantic import BaseModel, Field
+
 class Settings(BaseModel):
     index: str
     tag: str = Field(...)
@@ -546,7 +549,7 @@ class Retriever(Settings):
 
 
 def test_a_constructor_a_library_holds_is_said_to_be_unread(tmp_path: Path) -> None:
-    text = "class Retriever(LibraryStore):\n    def retrieve(self, query): ..."
+    text = "from somewhere import LibraryStore\nclass Retriever(LibraryStore):\n    def retrieve(self, query): ..."
 
     found = draft(repo(tmp_path, {"a.py": text}), python=sys.executable)
 
@@ -665,3 +668,237 @@ def test_text_from_the_repo_cannot_break_the_toml(tmp_path: Path) -> None:
     found = draft(root, python=sys.executable)
 
     assert load(found, tmp_path).root == root
+
+
+# --- when the source can't settle a constructor, nothing is guessed -----------------------------------------
+
+RETRIEVES = "    def retrieve(self, query): ...\n"
+
+
+def needing(name: str) -> str:
+    return f"class Base:\n    def __init__(self, {name}): ...\n"
+
+
+TWO_BASES = {"pkg/__init__.py": "", "pkg/one.py": needing("one"), "pkg/two.py": needing("two")}
+
+
+@pytest.mark.parametrize(
+    ("header", "needs"),
+    [
+        ("from pkg.one import Base\nclass Retriever(Base):\n", "one"),
+        ("from pkg.two import Base\nclass Retriever(Base):\n", "two"),
+        ("from .two import Base\nclass Retriever(Base):\n", "two"),
+        ("from pkg.two import Base as Store\nclass Retriever(Store):\n", "two"),
+        ("from pkg import two\nclass Retriever(two.Base):\n", "two"),
+        ("import pkg.two\nclass Retriever(pkg.two.Base):\n", "two"),
+        ("import pkg.two as stores\nclass Retriever(stores.Base):\n", "two"),
+    ],
+    ids=["first", "second", "relative", "renamed", "module", "dotted", "module renamed"],
+)
+def test_the_import_says_which_of_two_bases_is_meant(tmp_path: Path, header: str, needs: str) -> None:
+    root = repo(tmp_path, {**TWO_BASES, "pkg/retriever.py": header + RETRIEVES})
+
+    found = draft(root, python=sys.executable)
+
+    assert found.candidates["retrieve"][0].needs == (needs,)
+
+
+def test_a_base_a_package_passes_on_is_followed(tmp_path: Path) -> None:
+    files = {**TWO_BASES, "pkg/__init__.py": "from .two import Base\n"}
+    files["r.py"] = "from pkg import Base\nclass Retriever(Base):\n" + RETRIEVES
+
+    found = draft(repo(tmp_path, files), python=sys.executable)
+
+    assert found.candidates["retrieve"][0].needs == ("two",)
+
+
+def assert_unsure(tmp_path: Path, files: dict[str, str], said: str) -> None:
+    """The stage stays active, and a comment and a note say what couldn't be read."""
+    found = draft(repo(tmp_path, files), python=sys.executable)
+
+    best = found.candidates["retrieve"][0]
+    assert (best.class_name, best.needs) == ("Retriever", ())
+    assert "retrieve" in load(found, tmp_path).stages
+    comment = next((line for line in found.manifest.splitlines() if "couldn't be read" in line), "")
+    assert comment.startswith("#") and said in comment
+    assert any("couldn't be read" in note and said in note for note in found.notes)
+
+
+SUB = "class Retriever(Base):\n" + RETRIEVES
+PLAIN = "class Retriever:\n" + RETRIEVES
+
+
+@pytest.mark.parametrize(
+    ("source", "said"),
+    [
+        ("from pkg.one import *\n" + SUB, "Base"),
+        ("try:\n    from pkg.one import Base\nexcept ImportError:\n    from pkg.two import Base\n" + SUB, "Base"),
+        ("from lib.core import Base\n" + SUB, "lib.core.Base"),
+        ("Base = make_base()\n" + SUB, "Base"),
+        ("if FAST:\n    class Base:\n        pass\n" + SUB, "Base"),
+        (needing("a") + "Base = wrap(Base)\n" + SUB, "Base"),
+        ("@registry.add\n" + PLAIN, "add"),
+        (PLAIN + "Retriever = wrap(Retriever)\n", "replaced"),
+        (PLAIN + "Retriever.__init__ = other_init\n", "replaced"),
+        (PLAIN + "setattr(Retriever, '__init__', other_init)\n", "replaced"),
+        ("class Retriever(metaclass=Meta):\n" + RETRIEVES, "metaclass"),
+        (PLAIN + "    def __new__(cls, config): ...\n", "__new__"),
+        (PLAIN + "    __init__ = shared_init\n", "__init__"),
+        (PLAIN + "    if FAST:\n        def __init__(self, a): ...\n", "__init__"),
+        (PLAIN + "    @inject\n    def __init__(self, store): ...\n", "inject"),
+        (PLAIN + "    @overload\n    def __init__(self, a: int): ...\n", "overload"),
+        ("@dataclass(init=FLAG)\n" + PLAIN + "    index: str\n", "init"),
+        (needing("a") + SUB + "    def __init__(self, *args, **kwargs):\n        super().__init__(*args)\n", "passes"),
+    ],
+    ids=[
+        "star import",
+        "two imports",
+        "library",
+        "made base",
+        "conditional base",
+        "replaced base",
+        "decorator",
+        "replaced",
+        "patched",
+        "setattr",
+        "metaclass",
+        "new",
+        "assigned init",
+        "conditional init",
+        "decorated init",
+        "stubs only",
+        "unclear init flag",
+        "forwarding",
+    ],
+)
+def test_what_the_source_cannot_settle_is_not_guessed(tmp_path: Path, source: str, said: str) -> None:
+    assert_unsure(tmp_path, {**TWO_BASES, "r.py": source}, said)
+
+
+@pytest.mark.parametrize(
+    "bases",
+    [
+        "class A:\n    def __init__(self, a): ...\nclass B:\n    def __init__(self, b): ...\nclass Retriever(A, B):\n",
+        "class A:\n    pass\nclass B:\n    def __init__(self, b): ...\nclass Retriever(A, B):\n",
+        "class Top:\n    def __init__(self, top): ...\nclass A(Top):\n    pass\n"
+        "class B(Top):\n    def __init__(self, b): ...\nclass Retriever(A, B):\n",
+    ],
+    ids=["two parents", "the other order", "diamond"],
+)
+def test_more_than_one_base_is_not_guessed(tmp_path: Path, bases: str) -> None:
+    assert_unsure(tmp_path, {"r.py": bases + RETRIEVES}, "more than one base")
+
+
+def test_bases_that_go_in_a_circle_end(tmp_path: Path) -> None:
+    files = {
+        "a.py": "from r import Retriever\nclass Base(Retriever):\n    pass\n",
+        "r.py": "from a import Base\n" + SUB,
+    }
+
+    assert_unsure(tmp_path, files, "circle")
+
+
+@pytest.mark.parametrize(
+    ("source", "needs"),
+    [
+        # The nearest constructor is the one that runs.
+        (
+            needing("root") + "class Middle(Base):\n    def __init__(self, middle): ...\nclass Retriever(Middle):\n",
+            ("middle",),
+        ),
+        # A nearer field overrides a farther one, with a default or without.
+        (
+            "@dataclass\nclass Base:\n    a: int\n    b: int = 1\n@dataclass\nclass Retriever(Base):\n"
+            "    b: int\n    a: int = 1\n",
+            ("b",),
+        ),
+        ("@dataclass(init=False)\nclass Retriever:\n    index: str\n", ()),
+        (needing("config") + "@dataclass(init=False)\nclass Retriever(Base):\n    index: str\n", ("config",)),
+        ("@dataclass(init=False)\nclass Retriever:\n    index: str\n    def __init__(self, path): ...\n", ("path",)),
+        (
+            "@dataclass(init=False)\nclass Base:\n    a: int\n@dataclass\nclass Retriever(Base):\n    b: int\n",
+            ("a", "b"),
+        ),
+        (
+            "class Retriever:\n    @overload\n    def __init__(self, a: int): ...\n"
+            "    @typing.overload\n    def __init__(self, b: str): ...\n    def __init__(self, c=None): ...\n",
+            (),
+        ),
+        (
+            "from dataclasses import KW_ONLY, dataclass\n@dataclass\nclass Retriever:\n    _: KW_ONLY\n    k: int = 1\n",
+            (),
+        ),
+        (
+            "from pydantic import BaseModel, Field\nclass Retriever(BaseModel):\n"
+            "    x: Annotated[int, Field(default=5)]\n    y: Annotated[list, Field(default_factory=list)]\n"
+            "    z: Annotated[int, Field(5)]\n    w: Annotated[int, Field(gt=0)]\n",
+            ("w",),
+        ),
+        ("import pydantic\nclass Retriever(pydantic.BaseModel):\n    index: str\n", ("index",)),
+    ],
+    ids=[
+        "nearest init",
+        "field override",
+        "init=False",
+        "init=False inherits",
+        "init=False own",
+        "init=False parent",
+        "overload",
+        "KW_ONLY",
+        "Annotated",
+        "pydantic.BaseModel",
+    ],
+)
+def test_a_constructor_the_source_does_settle(tmp_path: Path, source: str, needs: tuple[str, ...]) -> None:
+    found = draft(repo(tmp_path, {"r.py": source + RETRIEVES}), python=sys.executable)
+
+    assert found.candidates["retrieve"][0].needs == needs
+    assert "couldn't be read" not in found.manifest
+
+
+@pytest.mark.parametrize("default", [r"f'{x:\ud800}'", r'"\ud800"', r"f'{x:\udcff}'"])
+def test_a_lone_surrogate_in_a_default_still_gives_a_draft_that_can_be_written(tmp_path: Path, default: str) -> None:
+    root = repo(tmp_path, {"a.py": f"def search(query, pad={default}): ..."})
+
+    found = draft(root, python=sys.executable)
+
+    found.manifest.encode("utf-8")
+    assert load(found, tmp_path).stages["retrieve"].call == "a:search"
+
+
+@pytest.mark.parametrize("python", [r"C:\Program Files\py\new\python.exe", 'quo"ted/python', "line\nbreak/python"])
+def test_the_python_path_is_written_as_it_was_given(tmp_path: Path, python: str) -> None:
+    found = draft(repo(tmp_path, {"a.py": GOOD}), python=python)
+
+    assert tomllib.loads(found.manifest)["python"] == Path(os.path.abspath(python)).as_posix()
+
+
+def link_folder(link: Path, target: Path) -> None:
+    """A junction on Windows, which needs no rights, and a symlink elsewhere."""
+    if os.name == "nt":
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
+@pytest.mark.parametrize("direction", ["into the repo", "out of the repo"])
+def test_a_linked_folder_on_the_path_does_not_bring_in_the_repos_git(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, direction: str
+) -> None:
+    root = git_repo(tmp_path)
+    if direction == "into the repo":
+        plant_git(root / "bin")
+        entry = tmp_path / "tools"
+        link_folder(entry, root / "bin")
+    else:  # an entry inside the repo is refused even when it leads elsewhere
+        plant_git(tmp_path / "outside")
+        entry = root / "bin"
+        link_folder(entry, tmp_path / "outside")
+    monkeypatch.setenv("PATH", str(entry) + os.pathsep + os.environ["PATH"])
+
+    found = draft(root, python=sys.executable)
+
+    assert [candidate.call for candidate in found.candidates["retrieve"]] == ["a:search"]
+    assert not list(tmp_path.rglob("git.ran"))
