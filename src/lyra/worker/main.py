@@ -24,14 +24,15 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 
 def load(name: str, path: str) -> ModuleType:
-    """Import a file under a name of its own."""
+    """Import a file under a name of its own, compiled anew: Python's cache would miss an edit within one second."""
     if name not in sys.modules:
         spec = importlib.util.spec_from_file_location(name, path)
-        assert spec and spec.loader
+        assert spec
         module = importlib.util.module_from_spec(spec)
         sys.modules[name] = module
         try:
-            spec.loader.exec_module(module)
+            with open(path, "rb") as source:
+                exec(compile(source.read(), path, "exec", dont_inherit=True), module.__dict__)
         except BaseException:
             del sys.modules[name]  # so that the next request tries again
             raise

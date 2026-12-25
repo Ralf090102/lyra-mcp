@@ -369,6 +369,16 @@ def test_what_failed_to_load_is_tried_again(start: Start, tmp_path: Path) -> Non
     assert counter.read_text().splitlines() == ["try", "try"]
 
 
+def test_an_edited_hooks_file_is_not_taken_from_pythons_cache(start: Start, tmp_path: Path) -> None:
+    """Python takes a file of the same size and second for the one it has compiled before."""
+    hooks, second = tmp_path / "hooks.py", 1_700_000_000
+    for answer in ("old", "new"):
+        hooks.write_text(f"def search(query):\n    return ['{answer}']\n", encoding="utf-8")
+        os.utime(hooks, (second, second))
+        assert contents(start().good("call", "hooks:search", hooks=str(hooks), input={"query": "hi"})) == [answer]
+    assert not (tmp_path / "__pycache__").exists()
+
+
 def test_a_coroutine_is_awaited_on_the_same_loop_each_time(start: Start) -> None:
     worker = start()
     for _ in range(2):
