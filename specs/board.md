@@ -12,7 +12,7 @@
 | 06-process | done | 03 | 4 | any | Three green CI runs in a row on the same code: 51760323625 (attempt 1; a rerun of it was cancelled by the next push) and 51760696623 (attempts 2 and 3). On Linux here: the process tests twice, and the crash test 10 of 10 under load. inline · opus · 3 rounds · pass · 0 conflicts |
 | 07-engine | done | 02 (03, 04, 06 for the merged-wave test) | 4 | any | CI run 51760696623 (`001d15d`) green on both systems, with the end-to-end test over the real worker (`test_toy_end_to_end.py`). orchestrated · opus · 2 rounds · pass · 0 conflicts |
 | 08-cli | ready | 05, 06, 07 | 5 | any | |
-| 09-server | ready | 04, 06, 07 | 5 | any | |
+| 09-server | done | 04, 06, 07 | 5 | any | CI run 51779555002 (`0626eca`) green on both systems, all ten jobs. On the merged tree here: 720 tests pass, the wheel serves its five tools, 83 worker tests pass on Python 3.9. D1 on v1's server: only `Error executing tool run_stage`. Of the review's 51 deliberate breaks 41 were noticed; tests added for the ones a client would meet. Known limit: a client that closes stdin and keeps stdout open without reading keeps the server process, not the worker. orchestrated · opus · 1 round · pass · 0 conflicts |
 | 10-real-projects | ready | 08, 09 | 6 | owner | |
 | 11-cutover | ready | 10 | 7 | any | |
 | 12-smoke-run | ready | 11 | 8 | owner | |

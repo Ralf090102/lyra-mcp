@@ -6,7 +6,7 @@
   - Every stage runs with `use_lock=False` and a live describe, so a stale or wrong lock can't get in the way.
   - Per stage: describe, then a live call with `[check]` values: retrieve first, its documents to rerank and generate, generate's answer to evaluate. With several retrieve or generate stages, the first in the file supplies the others, unless a pipeline names one before the stage being checked. With no earlier stage to supply an input, the value comes from `[check]`; with neither, the stage is `skipped` with the reason.
   - Per stage it prints the result, seconds, the mapping it found, and for documents the count and the first one's id, score and first 80 characters, so a person can see whether the right field was read.
-  - After the call the stage is described once more. If its parameters differ from those before the call, it fails and nothing is recorded: an edit must not put one version's parameters and another's result in one entry.
+  - The description and the run each say which `definition` they are of. If the two differ, the stage was edited in between: it fails and nothing is recorded, since one entry must not hold one version's parameters and another's result. After an edit during the call, what ran is recorded, and the entry is `stale`. Parameters aren't compared: a function may change its own mutable default.
   - A manifest removed during its check fails its stages; the other projects are still checked.
   - `--stage` with a name that no readable manifest has is unknown only if every chosen manifest can be read; otherwise the broken one is reported.
   - A stage that passes is written to the lock. A failed stage leaves its old lock entry alone.
@@ -24,6 +24,6 @@
 - `argparse`, plain text output, no colour. UTF-8 is set on stdout and stderr, since a Windows console may use another code page.
 - `--json` isn't in v2; the MCP tools are the machine interface.
 
-**May touch:** `pyproject.toml`, `uv.lock`, `src/lyra/cli.py`, `tests/unit/test_cli.py`
+**May touch:** `pyproject.toml`, `uv.lock`, `src/lyra/cli.py`, `tests/unit/test_cli.py`, and in `src/lyra/engine.py` only the field `definition` of `StageView`
 
-**Must not touch:** `src/lyra/server.py`, `src/lyra/engine.py`, `src/lyra/scan.py`, `src/lyra/lock.py`
+**Must not touch:** `src/lyra/server.py`, the rest of `src/lyra/engine.py`, `src/lyra/scan.py`, `src/lyra/lock.py`
