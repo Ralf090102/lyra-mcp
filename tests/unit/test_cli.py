@@ -563,10 +563,12 @@ def test_no_worker_is_left_after_a_check(waiting: Waiting, tmp_path: Path) -> No
     waiting.manifest.with_name("later.toml").write_text(text, encoding="utf-8")
     process = waiting.start("check")
     waiting.go.touch()
-    wait_for(lambda: later.pids.exists() and later.pids.read_text(encoding="utf-8").endswith("."), 30)
-    # One project's models are gone before the next one's are loaded.
-    assert not any(map(exists, waiting.workers())) and all(map(exists, later.workers()))
-    later.go.touch()
+    try:
+        wait_for(lambda: later.pids.exists() and later.pids.read_text(encoding="utf-8").endswith("."), 30)
+        # One project's models are gone before the next one's are loaded.
+        assert not any(map(exists, waiting.workers())) and all(map(exists, later.workers()))
+    finally:
+        later.go.touch()  # or they would stay after a failed test
     process.communicate(timeout=50)
     assert process.returncode == 0 and not any(map(exists, later.workers()))
 
