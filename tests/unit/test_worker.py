@@ -1,0 +1,486 @@
+"""The worker script as a real process, spoken to over its pipes, as `lyra.runtime.process` does.
+
+`LYRA_COMPAT_PYTHON` names another interpreter to run every worker with; without it they use this one.
+"""
+
+from __future__ import annotations
+
+import ast
+import json
+import os
+import queue
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from lyra.manifest import Manifest, load_manifest
+from lyra.models import Document, Mapping, Param, StageDescription
+from tests.toy import make_home
+
+pytestmark = pytest.mark.worker_compat
+
+WORKER = Path(__file__).resolve().parents[2] / "src" / "lyra" / "worker" / "main.py"
+TARGETS = Path(__file__).resolve().parents[1] / "fixtures" / "worker_targets"
+# An empty value is a mistake in CI, and fails here instead of testing the wrong interpreter.
+PYTHON = os.environ.get("LYRA_COMPAT_PYTHON", sys.executable)
+REPLY_S = 20
+EMPTY = dict.fromkeys(Mapping.model_fields)
+
+
+class Worker:
+    """One running worker. Every line it writes to stdout has to be JSON."""
+
+    def __init__(self, root: Path, stderr: Path, env: dict[str, str], patience: float = REPLY_S) -> None:
+        self.stderr, self.patience = stderr, patience
+        with stderr.open("wb") as errors:
+            self.process = subprocess.Popen(
+                [PYTHON, str(WORKER)],
+                cwd=root,
+                env={**os.environ, "PYTHONIOENCODING": "utf-8", **env},
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=errors,
+            )
+        self.lines: queue.Queue[bytes] = queue.Queue()
+        self.id = 0
+        threading.Thread(target=self._read, daemon=True).start()
+        self.ready = self.reply()
+
+    def _read(self) -> None:
+        assert self.process.stdout
+        for line in self.process.stdout:
+            self.lines.put(line)
+        self.lines.put(b"")  # end of file
+
+    def write(self, line: bytes) -> None:
+        assert self.process.stdin
+        self.process.stdin.write(line + b"\n")
+        self.process.stdin.flush()
+
+    def line(self, within: float | None = None) -> bytes:
+        within = within or self.patience
+        try:
+            return self.lines.get(timeout=within)
+        except queue.Empty:
+            pytest.fail(f"no reply within {within} s. stderr: {self.errors()}")
+
+    def reply(self) -> dict[str, Any]:
+        line = self.line()
+        if not line:
+            pytest.fail(f"the worker ended. stderr: {self.errors()}")
+        return json.loads(line)
+
+    def send(self, op: str, call: str, **rest: Any) -> int:
+        """Send one request without waiting. `takes` is the manifest's `input`; by default names stay as they are."""
+        given = rest.pop("input", {})
+        takes = rest.pop("takes", {name: name for name in given})
+        stage = {"kind": rest.pop("kind", "retrieve"), "call": call, "input": takes, "hooks": rest.pop("hooks", None)}
+        self.id += 1
+        request = {"id": self.id, "op": op, "stage": stage}
+        if op == "call":
+            request |= {"input": given, "args": {}, "mapping": {}, "detect": True}
+        self.write(json.dumps(request | rest).encode())
+        return self.id
+
+    def ask(self, op: str, call: str, **rest: Any) -> dict[str, Any]:
+        sent = self.send(op, call, **rest)
+        reply = self.reply()
+        assert reply["id"] == sent
+        return reply
+
+    def good(self, op: str, call: str, **rest: Any) -> dict[str, Any]:
+        reply = self.ask(op, call, **rest)
+        assert reply["ok"], reply
+        return reply["data"]
+
+    def bad(self, op: str, call: str, **rest: Any) -> dict[str, Any]:
+        reply = self.ask(op, call, **rest)
+        assert not reply["ok"], reply
+        return reply["error"]
+
+    def errors(self) -> str:
+        return self.stderr.read_text(encoding="utf-8", errors="replace")
+
+    def close(self) -> int:
+        """Close its stdin, as happens when Lyra ends, and return its exit code."""
+        assert self.process.stdin
+        self.process.stdin.close()
+        return self.process.wait(timeout=2)
+
+
+Start = Callable[..., Worker]
+
+
+@pytest.fixture
+def start(tmp_path: Path) -> Iterator[Start]:
+    started: list[Worker] = []
+
+    def start(root: Path = TARGETS, **env: str) -> Worker:
+        worker = Worker(root, tmp_path / f"stderr{len(started)}.txt", env)
+        started.append(worker)
+        return worker
+
+    yield start
+    for worker in started:
+        worker.process.kill()
+        worker.process.wait(timeout=5)
+        assert worker.process.stdin
+        worker.process.stdin.close()
+
+
+def toy(tmp_path: Path) -> tuple[Manifest, Callable[[str], dict[str, Any]]]:
+    """The toy project's manifest, and what one of its stages looks like in a request."""
+    manifest = load_manifest(make_home(tmp_path) / "projects" / "toy.toml")
+
+    def request(name: str) -> dict[str, Any]:
+        stage = manifest.stages[name]
+        return {"call": stage.call, "kind": stage.kind, "takes": stage.input, "hooks": str(manifest.hooks)}
+
+    return manifest, request
+
+
+def test_it_says_when_it_is_ready_and_which_python_it_is(start: Start) -> None:
+    code = "import platform; print(platform.python_version())"
+    version = subprocess.run([PYTHON, "-c", code], capture_output=True, text=True, timeout=30).stdout.strip()
+    assert start().ready == {"ready": True, "python": version}
+
+
+def test_describe_lists_what_the_function_takes(start: Start, tmp_path: Path) -> None:
+    manifest, stage = toy(tmp_path)
+    worker = start(manifest.root, **manifest.env)
+    data = worker.good("describe", **stage("retrieve"))
+    described = StageDescription.model_validate(data)
+    assert [param.model_dump() for param in described.params] == [
+        {"name": "query_text", "type": "str", "required": True, "default": None, "bound_to": "query"},
+        {"name": "k", "type": "int", "required": False, "default": 3, "bound_to": None},
+        {"name": "min_score", "type": "float", "required": False, "default": 0.0, "bound_to": None},
+        {"name": "formatted", "type": "bool", "required": False, "default": False, "bound_to": None},
+    ]
+    assert not described.accepts_extra
+
+
+def contents(data: dict[str, Any]) -> list[str]:
+    return [document["content"] for document in data["documents"]]
+
+
+def test_the_four_stage_kinds_of_the_toy_rag_in_one_process(start: Start, tmp_path: Path) -> None:
+    manifest, stage = toy(tmp_path)
+    worker = start(manifest.root, **manifest.env)
+    query = "Do cats purr or do dogs bark?"
+    found = worker.good("call", input={"query": query}, args={"k": 2}, **stage("retrieve"))
+    assert [(document["id"], document["score"]) for document in found["documents"]] == [("cat", 2 / 6), ("dog", 2 / 6)]
+    assert found["documents"][1]["metadata"] == {"length": 58, "source": "dog.txt"}
+    paths = {"documents": "0", "id": "document_id", "content": "content", "score": "score", "metadata": "metadata"}
+    assert found["mapping"] == EMPTY | paths
+    assert found["warnings"] == []
+    documents = found["documents"]
+    ranked = worker.good("call", input={"query": query, "documents": documents}, **stage("rerank"))
+    assert [document["id"] for document in ranked["documents"]] == ["dog", "cat"]
+    documents = ranked["documents"]
+    written = worker.good("call", input={"query": query, "documents": documents}, **stage("generate"))
+    assert written["answer"] == "Dogs bark at strangers. A dog learns its name within days."
+    given = {"answer": "a dog barks", "reference": "Dogs bark", "documents": documents[:1]}
+    judged = worker.good("call", input=given, **stage("evaluate"))
+    assert judged["scores"] == {"overlap": 1.0, "context_chars": 58}
+
+
+def test_what_a_target_prints_goes_to_stderr(start: Start) -> None:
+    worker = start()
+    assert contents(worker.good("call", "noisy:prints", input={"query": "hi"})) == ["hi"]
+    assert worker.close() == 0
+    printed = worker.errors()
+    for text in ("by print 日本語", "by sys.__stdout__", "by os.write", "by a child"):
+        assert text in printed
+
+
+def test_a_child_that_reads_stdin_neither_hangs_nor_takes_the_next_request(start: Start) -> None:
+    worker = start()
+    first = worker.send("call", "noisy:child_reads_stdin", input={"query": "one"})
+    second = worker.send("call", "noisy:child_reads_stdin", input={"query": "two"})
+    replies = [worker.reply(), worker.reply()]
+    assert [(reply["id"], contents(reply["data"])) for reply in replies] == [(first, ["one"]), (second, ["two"])]
+
+
+FORKS = pytest.mark.skipif(not hasattr(os, "fork"), reason="this system has no fork")
+
+
+@pytest.mark.parametrize("name", ["leaves_a_child", pytest.param("leaves_a_fork", marks=FORKS)])
+def test_a_child_that_outlives_the_worker_does_not_hold_its_pipes(start: Start, tmp_path: Path, name: str) -> None:
+    worker = start()
+    stop = tmp_path / "stop"
+    worker.good("call", f"noisy:{name}", input={"query": str(stop)})
+    try:
+        worker.close()
+        assert worker.line(within=2) == b""
+    finally:
+        stop.touch()
+
+
+@FORKS
+def test_a_forked_child_that_exits_does_not_answer(start: Start) -> None:
+    worker = start()
+    for query in ("one", "two"):
+        assert contents(worker.good("call", "noisy:exits_in_a_fork", input={"query": query})) == [query]
+
+
+def test_a_target_can_use_multiprocessing(start: Start) -> None:
+    assert contents(start().good("call", "noisy:uses_a_spawned_process", input={"query": "hi"})) == ["HI"]
+
+
+def test_closing_stdin_ends_the_worker_during_a_call(start: Start, tmp_path: Path) -> None:
+    worker = start()
+    begun = tmp_path / "begun"
+    worker.send("call", "noisy:sleeps", input={"query": str(begun)})
+    wait_for(begun)
+    assert worker.close() == 0
+
+
+def wait_for(file: Path) -> None:
+    for _ in range(200):
+        if file.exists():
+            return
+        time.sleep(0.05)
+    pytest.fail(f"{file.name} never appeared")
+
+
+def test_one_process_survives_every_kind_of_failure(start: Start, tmp_path: Path) -> None:
+    """D2 and D4: the cause reaches the caller, and the loaded models stay."""
+    counter = tmp_path / "counter"
+    worker = start(COUNTER=str(counter), MODEL_FILE=str(tmp_path / "missing"))
+    good = {"input": {"query": "hi"}}
+
+    error = worker.bad("call", "failing_import:search", **good)
+    assert (error["phase"], error["type"], error["message"]) == ("import", "ImportError", "no module named torch_xyz")
+    assert "failing_import.py" in error["traceback"]
+
+    error = worker.bad("call", "rag:NeedsConfig().query", **good)
+    assert (error["phase"], error["type"]) == ("construct", "TypeError")
+    assert "config" in error["message"]
+
+    error = worker.bad("call", "rag:Retriever().query", **good, args={"enable_timing": True})
+    assert (error["phase"], error["type"]) == ("bind", "TypeError")
+
+    error = worker.bad("call", "rag:Retriever().query", **good, args={"way": "raise"})
+    assert (error["phase"], error["type"]) == ("call", "LookupError")
+    assert error["message"] == "the index is empty: 日本語"
+
+    data = worker.good("call", "rag:Retriever().query", **good, args={"way": "datetime"})
+    assert data["documents"][0]["metadata"] == {"when": "2026-12-25T12:00:00"}
+
+    error = worker.bad("call", "rag:Retriever().query", **good, args={"way": "exit"})
+    assert (error["phase"], error["type"], error["message"]) == ("call", "SystemExit", "3")
+
+    assert contents(worker.good("call", "rag:Retriever().query", **good)) == ["hi"]
+    assert counter.read_text().splitlines() == ["build", *["query"] * 4], "built once, and no failed call was retried"
+
+
+def test_a_bind_error_names_what_does_not_fit_and_lists_what_does(start: Start, tmp_path: Path) -> None:
+    """D9: both removed parameters at once, and a renamed input."""
+    worker = start(COUNTER=str(tmp_path / "counter"))
+    args = {"enable_timing": True, "formatted": False}
+    error = worker.bad("call", "rag:Retriever().query", input={"query": "hi"}, takes={"query": "text"}, args=args)
+    assert error["phase"] == "bind"
+    assert error["message"] == (
+        "rag:Retriever().query has no parameter 'text', 'enable_timing', 'formatted' and needs 'query'"
+    )
+    assert [Param.model_validate(param).name for param in error["params"]] == ["query", "way", "metadata"]
+
+
+@pytest.mark.parametrize(
+    ("call", "phase", "words"),
+    [
+        ("no_such_module:search", "import", "no_such_module"),
+        ("rag:Retreiver().query", "resolve", "Retreiver"),
+        ("rag:Retriever().ask", "resolve", "ask"),
+        ("rag:WAYS", "resolve", "rag:WAYS can't be called: it is a dict"),
+        ("rag:WAYS().query", "resolve", "rag:WAYS can't be called: it is a dict"),
+        ("odd_signatures:unreadable", "resolve", "hook"),
+        ("odd_signatures:positional", "resolve", "hook"),
+    ],
+)
+@pytest.mark.parametrize("op", ["describe", "call"])
+def test_a_call_that_leads_nowhere(start: Start, tmp_path: Path, op: str, call: str, phase: str, words: str) -> None:
+    error = start(COUNTER=str(tmp_path / "counter")).bad(op, call, input={"query": "hi"})
+    assert error["phase"] == phase and words in error["message"], error
+
+
+def test_describe_gives_types_as_text_and_defaults_as_json(start: Start) -> None:
+    data = start().good("describe", "odd_signatures:annotated", takes={"query": "query"})
+    assert [(param["name"], param["type"], param["required"], param["default"]) for param in data["params"]] == [
+        ("query", "str", True, None),
+        ("limit", "Optional[int]", False, None),
+        ("since", "datetime.date", False, "2026-01-01"),
+        ("untyped", "Any", False, "<object object>"),
+        ("fast", "bool", False, True),
+    ]
+    assert data["accepts_extra"]
+
+
+def test_describe_copes_with_types_that_have_no_name(start: Start) -> None:
+    worker = start()
+    types = [
+        param["type"]
+        for name in ("injected", "lazy")
+        for param in worker.good("describe", f"odd_signatures:{name}")["params"]
+    ]
+    assert types[0] == types[2] == "str" and types[3] == "Index"
+    assert "Annotated[str, " in types[1] and " at 0x" not in types[1]
+
+
+def test_describe_leaves_self_out(start: Start, tmp_path: Path) -> None:
+    data = start(COUNTER=str(tmp_path / "counter")).good("describe", "rag:Retriever.warm")
+    assert [param["name"] for param in data["params"]] == ["query"]
+
+
+def test_extra_arguments_reach_a_function_that_accepts_them(start: Start) -> None:
+    data = start().good("call", "odd_signatures:annotated", input={"query": "hi"}, args={"verbose": 1})
+    assert contents(data) == ["hi", "verbose"]
+
+
+def test_functions_of_one_object_share_it(start: Start, tmp_path: Path) -> None:
+    counter = tmp_path / "counter"
+    worker = start(COUNTER=str(counter))
+    worker.good("describe", "rag:Retriever().warm")
+    worker.good("call", "rag:Retriever().warm", input={"query": "hi"})
+    worker.good("call", "rag:Retriever().query", input={"query": "hi"})
+    assert counter.read_text().splitlines() == ["build", "query"]
+
+
+def test_what_failed_to_load_is_tried_again(start: Start, tmp_path: Path) -> None:
+    counter, model = tmp_path / "counter", tmp_path / "model"
+    hooks = tmp_path / "hooks.py"
+    hooks.write_text("from failing_import import search", encoding="utf-8")
+    calls = {"failing_import:search": "import", "hooks:search": "import", "rag:NeedsModel().query": "construct"}
+    worker = start(COUNTER=str(counter), MODEL_FILE=str(model))
+    for call, phase in calls.items():
+        assert worker.bad("call", call, hooks=str(hooks), input={"query": "hi"})["phase"] == phase
+    model.touch()
+    for call in calls:
+        assert contents(worker.good("call", call, hooks=str(hooks), input={"query": "hi"})) == ["hi"]
+    assert counter.read_text().splitlines() == ["try", "try"]
+
+
+def test_a_coroutine_is_awaited_on_the_same_loop_each_time(start: Start) -> None:
+    worker = start()
+    for _ in range(2):
+        assert contents(worker.good("call", "results:awaited", input={"query": "hi"})) == ["hi on 1 loop"]
+    assert contents(worker.good("call", "results:Client().search", input={"query": "own loop"})) == ["own loop: True"]
+
+
+@pytest.mark.parametrize("name", ["stream", "async_stream", "awaited_stream"])
+def test_a_stream_is_refused_and_points_to_a_hook(start: Start, name: str) -> None:
+    error = start().bad("call", f"results:{name}", kind="generate", input={"query": "hi"})
+    assert error["phase"] == "shape" and "hook" in error["message"]
+    assert error["shape"] == {"field": "answer", "path": None, "found": []}
+
+
+def test_a_shape_error_says_what_was_looked_for_and_what_was_there(start: Start) -> None:
+    worker = start()
+    error = worker.bad("call", "results:refused", input={"query": "hi"})
+    assert error["phase"] == "shape" and "the index is offline" in error["message"]
+    assert error["shape"] == {"field": "documents", "path": None, "found": ["status"]}
+    error = worker.bad("call", "results:refused", input={"query": "hi"}, mapping={"documents": "hits"}, detect=False)
+    assert error["shape"] == {"field": "documents", "path": "hits", "found": ["status"]}
+
+
+def test_a_given_mapping_wins_and_without_detect_nothing_is_added(start: Start) -> None:
+    worker = start()
+    given = {"documents": "items", "content": "body_text", "score": "relevance"}
+    ask = {"input": {"query": "hi"}, "mapping": given}
+    detected = worker.good("call", "results:renamed", **ask, detect=True)
+    assert contents(detected) == ["hi"] and detected["documents"][0]["score"] == 0.5
+    assert detected["mapping"] == EMPTY | given
+    fixed = worker.good("call", "results:renamed", **ask | {"mapping": given | {"score": None}}, detect=False)
+    assert contents(fixed) == ["hi"] and fixed["documents"][0]["score"] is None
+    assert fixed["mapping"] == EMPTY | given | {"score": None}
+
+
+def test_errors_that_are_hard_to_report_are_still_replies(start: Start, tmp_path: Path) -> None:
+    worker = start(COUNTER=str(tmp_path / "counter"))
+    error = worker.bad("call", "rag:Retriever().query", input={"query": "hi"}, args={"way": "unprintable"})
+    assert (error["phase"], error["type"]) == ("call", "Unprintable")
+    error = worker.bad("call", "rag:Retriever().query", input={"query": "hi"}, args={"way": "huge number"})
+    assert error["phase"] == "shape" and "digits" in error["message"]
+    assert error["shape"] == {"field": None, "path": None, "found": []}
+    assert contents(worker.good("call", "rag:Retriever().query", input={"query": "hi"})) == ["hi"]
+
+
+@pytest.mark.parametrize("line", [b"{not json", b"[1, 2]", b"", b'"\xff"'])
+def test_a_line_that_is_no_request_gets_a_reply_without_an_id(start: Start, line: bytes) -> None:
+    worker = start()
+    worker.write(line)
+    reply = worker.reply()
+    assert reply["id"] is None and not reply["ok"] and reply["error"]["message"]
+    assert contents(worker.good("call", "results:echo", input={"query": "hi"})) == ["hi"]
+
+
+def test_a_keyboard_interrupt_ends_the_worker(start: Start, tmp_path: Path) -> None:
+    worker = start(COUNTER=str(tmp_path / "counter"))
+    worker.send("call", "rag:Retriever().query", input={"query": "hi"}, args={"way": "interrupt"})
+    assert worker.line() == b""
+    assert worker.process.wait(timeout=5) != 0
+
+
+def test_a_target_imports_its_own_files_where_names_are_the_same_as_ours(start: Start) -> None:
+    worker = start(TARGETS / "own_names")
+    data = worker.good("call", "rag:search", input={"query": "hi"})
+    assert contents(data) == ["the target's main", "the target's resolve", "the target's shape"]
+
+
+@pytest.mark.parametrize("env", [{}, {"PYTHONSAFEPATH": "1"}])
+def test_the_root_comes_first_and_the_scripts_folder_is_gone(start: Start, env: dict[str, str]) -> None:
+    def found(root: Path) -> list[str]:
+        return contents(start(root, **env).good("call", "paths:search_path", input={"query": "hi"}))
+
+    path = found(TARGETS)
+    assert path[0] == str(TARGETS) and str(WORKER.parent) not in path
+    code = "import sys; print(*sys.path[1:], sep='\\n')"
+    clean = subprocess.run([PYTHON, "-c", code], capture_output=True, text=True, timeout=30).stdout.splitlines()
+    assert path[1:] == clean
+
+
+def test_a_target_may_change_the_working_directory(start: Start, tmp_path: Path) -> None:
+    worker = start()
+    moved = contents(worker.good("call", "paths:moves", input={"query": str(tmp_path)}))
+    assert Path(moved[0]).samefile(tmp_path)
+    assert contents(worker.good("call", "paths:imports_late", input={"query": "hi"})) == ["found"]
+
+
+def test_text_survives_both_ways(start: Start) -> None:
+    worker = start()
+    text = "日本語 ñ 🙂 \u2028 \r\n end"
+    assert contents(worker.good("call", "results:echo", input={"query": text})) == [text]
+    big = worker.good("call", "results:echo", input={"query": "é"}, args={"times": 5_000_000})
+    assert contents(big) == ["é" * 5_000_000]
+
+
+def test_text_that_is_not_unicode_can_still_be_used(start: Start) -> None:
+    """Half a surrogate pair, as PDF extractors leave behind, can't be written as JSON for an MCP client."""
+    data = start().good("call", "results:echo", input={"query": "a \ud800 b"})
+    assert '"a ? b"' in Document.model_validate(data["documents"][0]).model_dump_json()
+
+
+def test_an_old_python_is_refused_in_one_line() -> None:
+    """The version is faked here; the script was run once with a real 3.8."""
+    code = "import runpy, sys; sys.version_info = (3, 8, 19); runpy.run_path(sys.argv[1], run_name='__main__')"
+    done = subprocess.run([PYTHON, "-c", code, str(WORKER)], capture_output=True, text=True, timeout=30)
+    assert (done.returncode, done.stdout) == (3, "")
+    assert len(done.stderr.splitlines()) == 1 and "3.9" in done.stderr
+    ast.parse(WORKER.read_text(encoding="utf-8"), feature_version=(3, 6))
+
+
+def test_it_logs_only_when_asked(start: Start) -> None:
+    for env, wanted in (({}, 0), ({"LYRA_WORKER_DEBUG": "1"}, 2)):
+        worker = start(**env)
+        worker.good("call", "results:echo", input={"query": "hi"})
+        worker.bad("call", "results:refused", input={"query": "hi"})
+        worker.close()
+        logged = worker.errors().splitlines()
+        assert len(logged) == wanted
+        assert not wanted or ("results:echo" in logged[0] and "ShapeMismatch" in logged[1])
