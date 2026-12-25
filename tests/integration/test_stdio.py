@@ -182,14 +182,21 @@ def test_a_target_that_cannot_be_loaded_says_why(connect: Connect, tmp_path: Pat
     assert "exit code 3" in told and "libtorch.so: wrong ELF class" in told
 
 
-def test_a_message_that_utf8_cannot_hold_still_arrives(connect: Connect, tmp_path: Path) -> None:
+def test_text_that_utf8_cannot_hold_still_arrives(connect: Connect, tmp_path: Path) -> None:
+    """One such character in a message would end the whole session."""
     root = tmp_path / "rag"
     root.mkdir()
     code = "def search(query):\n    raise ValueError('page 3 ends in \\ud83d, really')"
     (root / "rag.py").write_text(code, encoding="utf-8")
-    lyra = connect(add_project(tmp_path / "home", "rag", TARGET.format(stage="find", call="rag:search"), root))
-    told = lyra.error("run_stage", project="rag", stage="find", input=QUESTION)
+    home = add_project(tmp_path / "home", "rag", TARGET.format(stage="find", call="rag:search"), root)
+    (home / "projects" / "caf\udce9.toml").write_text("", encoding="utf-8")  # on Linux, a name in Latin-1
+    lyra = connect(home)
+    find = {"project": "rag", "stage": "find"}
+    told = lyra.error("run_stage", **find, input=QUESTION)
     assert "ValueError during call: page 3 ends in ?, really" in told
+    # An object sent as text gets past the SDK's own parser, which refuses the character.
+    assert "unknown input `?`" in lyra.error("run_stage", **find, input='{"\\ud83d": "x"}')
+    assert [project["name"] for project in lyra.data("list_projects")["projects"]] == ["caf?", "rag"]
 
 
 def test_an_error_nobody_foresaw_is_told_and_logged(connect: Connect, tmp_path: Path) -> None:
@@ -555,10 +562,11 @@ def test_the_workers_end_with_the_session_even_if_the_client_stops_reading(tmp_p
     home = add_project(tmp_path / "home", "demo", SLOW)
     with plain_server(home) as (server, _):
         large = {"project": "demo", "stage": "echo", "input": {"query": "x" * 1000}, "args": {"times": 2000}}
+        assert server.stdin and server.stdout
         ask(server, 1, "run_stage", **large, max_chars=0)
+        assert len(server.stdout.read(1000)) == 1000  # the rest of the 4 MB reply is stuck in the pipe
         ask(server, 2, "run_stage", **slow(tmp_path / "started"))
         [worker] = lines(tmp_path / "started", 1)
-        assert server.stdin
         server.stdin.close()
         wait_for(lambda: not exists(worker), 10)
 
