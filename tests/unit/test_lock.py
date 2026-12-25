@@ -67,8 +67,9 @@ def test_an_entry_is_replaced_and_its_neighbours_stay(tmp_path: Path) -> None:
 def test_a_file_that_makes_no_sense_is_refused_and_can_be_replaced(tmp_path: Path, text: str) -> None:
     path = tmp_path / "toy.json"
     path.write_text(text, encoding="utf-8")
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError) as caught:
         read_lock(path)
+    assert "\n" not in str(caught.value) and "pydantic" not in str(caught.value)  # it is shown to people
     write_entry(path, "retrieve", entry())
     assert list(read_lock(path)) == ["retrieve"]
 

@@ -540,11 +540,11 @@ class Engine:
         path = self._lock_path(known.name)
         try:
             return replace(known, entries=read_lock(path), lock_problem="", lock_stamp=stamp)
-        except OSError as error:
-            reason, stamp = str(error), _UNREAD  # perhaps only for a moment, so the next call tries again
-        except ValueError as error:
-            reason = " ".join(str(error).split())[:200]
-        return replace(known, entries={}, lock_problem=f"the lock {path} can't be read ({reason})", lock_stamp=stamp)
+        except (OSError, ValueError) as error:
+            problem = f"the lock {path} can't be read ({error})"
+            if isinstance(error, OSError):
+                stamp = _UNREAD  # perhaps only for a moment, so the next call tries again
+        return replace(known, entries={}, lock_problem=problem, lock_stamp=stamp)
 
 
 def _status(path: Path, target: _Project | None, problems: list[str], workers: list[Connector]) -> ProjectStatus:
@@ -597,7 +597,7 @@ def _prepare(
     values, problems = _read_input(steps, takes, input)
     for name, given in args.items():
         if name not in entries:
-            problems.append(f"`{name}` isn't a step; args are given per step, for {', '.join(entries)}")
+            problems.append(f"`{name}` isn't a step (args are given per step: {', '.join(entries)})")
         elif not isinstance(given, dict):
             problems.append(f"the args of `{name}` must be names with values, not {type(given).__name__}")
     unknown, merged = [], {}

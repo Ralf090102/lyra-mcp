@@ -13,7 +13,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from lyra.errors import LyraError
 from lyra.manifest import Stage
@@ -61,7 +61,12 @@ def read_lock(path: Path) -> dict[str, StageLock]:
         text = _patiently(path.read_bytes, 0.3)
     except FileNotFoundError:
         return {}
-    return _File.model_validate_json(text).stages
+    try:
+        return _File.model_validate_json(text).stages
+    except ValidationError as error:
+        first = error.errors()[0]
+        where = ".".join(map(str, first["loc"]))
+        raise ValueError(f"{where}: {first['msg']}" if where else first["msg"]) from error
 
 
 def write_entry(path: Path, stage: str, entry: StageLock) -> None:
