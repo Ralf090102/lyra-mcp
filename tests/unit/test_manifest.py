@@ -1,0 +1,190 @@
+"""Reading a project's manifest: everything that can be wrong is said at load, before any target code runs."""
+
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+
+import pytest
+
+from lyra.errors import ManifestError, NotFoundError
+from lyra.manifest import BrokenManifest, Manifest, load_all, load_manifest, lyra_home, pipeline_inputs, split_call
+from tests.toy import TOY_ROOT, make_home
+
+
+def write(tmp_path: Path, body: str, name: str = "demo", head: str | None = None) -> Path:
+    projects = tmp_path / "projects"
+    projects.mkdir(exist_ok=True)
+    top = head if head is not None else f"root = '{TOY_ROOT.as_posix()}'\npython = '{Path(sys.executable).as_posix()}'"
+    path = projects / f"{name}.toml"
+    path.write_text(f'schema = 1\nname = "{name}"\n{top}\n{body}', encoding="utf-8")
+    return path
+
+
+def problems(path: Path) -> str:
+    with pytest.raises(ManifestError) as caught:
+        load_manifest(path)
+    return "\n".join(caught.value.problems)
+
+
+RETRIEVE = """
+[stages.retrieve]
+kind = "retrieve"
+call = "toy.search:Retriever().query"
+input = { query = "query_text" }
+"""
+
+
+def test_a_full_manifest_loads_with_its_defaults(tmp_path: Path) -> None:
+    manifest = load_manifest(make_home(tmp_path) / "projects" / "toy.toml")
+    stage = manifest.stages["retrieve"]
+    assert (stage.name, stage.kind, stage.args) == ("retrieve", "retrieve", {"k": 3})
+    assert (stage.timeout_s, stage.cold_timeout_s, manifest.idle_timeout_s) == (60, 300, 900)
+    assert manifest.root == TOY_ROOT and manifest.hooks is not None and manifest.hooks.is_file()
+    assert manifest.pipelines["full"].steps == ["retrieve", "rerank", "generate", "evaluate"]
+
+
+def test_every_mistake_is_reported_at_once(tmp_path: Path) -> None:
+    text = problems(
+        write(
+            tmp_path,
+            """
+colour = "red"
+[stages.a]
+kind = "retreive"
+call = "toy.search:Retriever().query"
+input = { query = "query_text" }
+[stages.b]
+kind = "rerank"
+call = "toy.search:Reranker().rerank"
+input = { query = "query" }
+[stages.c]
+kind = "retrieve"
+call = "toy.search:Retriever().query()"
+input = { query = "query_text" }
+args = { query_text = "x" }
+[stages.d]
+kind = "retrieve"
+input = { query = "q" }
+[pipelines.p]
+steps = ["a", "nope", "a"]
+""",
+        )
+    )
+    for part in (
+        "colour",
+        "stages.a.kind",
+        "stages.b.input",
+        "stages.c.call",
+        "stages.c.args",
+        "stages.d",
+        "nope",
+        "twice",
+    ):
+        assert part in text, f"{part!r} is missing from:\n{text}"
+    assert all(line.startswith("demo.toml: ") for line in text.splitlines())
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        (RETRIEVE + 'url = "http://localhost/x"\n', "either `call` or `url`"),
+        (RETRIEVE + 'headers = { A = "b" }\n', "headers"),
+        (RETRIEVE.replace("query = ", "question = "), "question"),
+        (RETRIEVE.replace("toy.search:Retriever().query", "hooks:retrieve"), "hooks"),
+        (RETRIEVE.replace("toy.search:", "src/[3] ragas/x.py:"), "hook"),
+        (RETRIEVE + "timeout_s = 0\n", "timeout_s"),
+        (RETRIEVE + "[pipelines.p]\nsteps = []\n", "pipelines.p.steps"),
+        ("", "stages"),
+        (RETRIEVE + 'output = { document = "0" }\n', "document"),
+        (RETRIEVE.replace('kind = "retrieve"', 'kind = "rerank"').replace("}", ', documents = "query_text" }'), "both"),
+    ],
+)
+def test_single_mistakes(tmp_path: Path, body: str, expected: str) -> None:
+    assert expected in problems(write(tmp_path, body))
+
+
+def test_paths_are_checked(tmp_path: Path) -> None:
+    text = problems(
+        write(tmp_path, RETRIEVE, head="root = 'C:/not/here'\npython = 'C:/no/python.exe'\nhooks = 'gone.py'")
+    )
+    assert "root" in text and "python" in text and "gone.py" in text
+    assert "absolute" in problems(write(tmp_path, RETRIEVE, head="root = 'relative/folder'"))
+
+
+def test_the_default_python_is_the_targets_venv(tmp_path: Path) -> None:
+    root = tmp_path / "target"
+    python = root / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    python.parent.mkdir(parents=True)
+    path = write(tmp_path, RETRIEVE, head=f"root = '{root.as_posix()}'")
+    assert "python" in problems(path)
+    python.touch()
+    assert load_manifest(path).python == python
+
+
+def test_an_http_project_needs_no_root(tmp_path: Path) -> None:
+    body = '[stages.s]\nkind = "retrieve"\nurl = "http://127.0.0.1:1/q"\ninput = { query = "q" }\nheaders = { A = "Bearer ${UNSET_X}" }\n'
+    stage = load_manifest(write(tmp_path, body, head="")).stages["s"]
+    assert stage.url == "http://127.0.0.1:1/q" and stage.headers == {"A": "Bearer ${UNSET_X}"}
+    assert "http" in problems(write(tmp_path, body.replace("http://", "file://"), head=""))
+
+
+def test_the_name_is_the_file_name(tmp_path: Path) -> None:
+    path = write(tmp_path, RETRIEVE)
+    path.rename(path.with_name("other.toml"))
+    assert "other" in problems(path.with_name("other.toml"))
+
+
+def test_text_that_is_not_toml_and_a_byte_order_mark(tmp_path: Path) -> None:
+    path = write(tmp_path, RETRIEVE)
+    path.write_bytes(b"\xef\xbb\xbf" + path.read_bytes())
+    assert load_manifest(path).name == "demo"
+    path.write_text("name = ", encoding="utf-8")
+    assert "TOML" in problems(path)
+
+
+def test_a_broken_manifest_does_not_hide_the_good_one(tmp_path: Path) -> None:
+    home = make_home(tmp_path)
+    write(home, "colour = 1", name="broken")
+    broken, good = load_all(home)
+    assert isinstance(broken, BrokenManifest) and broken.name == "broken" and broken.problems
+    assert isinstance(good, Manifest) and good.name == "toy"
+    assert load_all(tmp_path / "nowhere") == []
+
+
+def test_what_a_pipeline_needs_from_its_caller(tmp_path: Path) -> None:
+    manifest = load_manifest(make_home(tmp_path) / "projects" / "toy.toml")
+    assert pipeline_inputs(manifest, "query") == (["query"], [])
+    assert pipeline_inputs(manifest, "full") == (["query"], ["reference"])
+    with pytest.raises(NotFoundError, match="full, query"):
+        pipeline_inputs(manifest, "other")
+
+
+def test_a_step_that_ignores_the_retrieved_documents_is_noted(tmp_path: Path) -> None:
+    body = (
+        RETRIEVE
+        + '[stages.g]\nkind = "generate"\ncall = "toy.x:f"\ninput = { query = "q" }\n[pipelines.p]\nsteps = ["retrieve", "g"]\n'
+    )
+    (note,) = load_manifest(write(tmp_path, body)).notes
+    assert "g" in note and "documents" in note
+
+
+def test_args_are_only_ever_arguments(tmp_path: Path) -> None:
+    """D8: a name like `python` among the args stays an argument of the target's function."""
+    manifest = load_manifest(write(tmp_path, RETRIEVE + 'args = { python = "evil.exe", root = "C:/" }\n'))
+    assert manifest.python == Path(sys.executable) and manifest.root == TOY_ROOT
+    assert manifest.stages["retrieve"].args == {"python": "evil.exe", "root": "C:/"}
+
+
+def test_splitting_a_call() -> None:
+    assert split_call("a.b:C().d") == ("a.b", [("C", True), ("d", False)])
+    with pytest.raises(ValueError, match="without the last"):
+        split_call("a.b:C().d()")
+
+
+def test_home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("LYRA_HOME", str(tmp_path))
+    assert lyra_home() == tmp_path
+    monkeypatch.delenv("LYRA_HOME")
+    assert lyra_home() == Path.home() / ".lyra"

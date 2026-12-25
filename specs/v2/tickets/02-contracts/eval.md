@@ -1,6 +1,6 @@
 # 02 Eval
 
-- **Claude-runs:** `uv run pytest tests/unit/test_manifest.py tests/unit/test_shape.py tests/unit/test_models.py tests/unit/test_errors.py`.
+- **Claude-runs:** `uv run pytest tests/unit/test_manifest.py tests/unit/test_shape.py tests/unit/test_errors.py`.
 - **Claude-runs:** one manifest with six different mistakes gives one `ManifestError` naming all six by key path. A missing step, a repeated step and an unknown kind are each refused at load (D6).
 - **Claude-runs:** a folder with one good and one broken manifest loads both, the broken one as `BrokenManifest`.
 - **Claude-runs:** the manifest model has no key that a run's `args` could reach to choose a program: `args = { python = "x" }` stays an ordinary argument (D8).

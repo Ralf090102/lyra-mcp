@@ -4,7 +4,7 @@
 
 | Ticket | Status | Depends on | Wave | Account | Evidence |
 |---|---|---|---|---|---|
-| 01-foundation | ready | none | 1 | any | |
+| 01-foundation | done | none | 1 | any | CI run 51728005392 green, 6 jobs on Windows and Linux. `smoke_wheel.py`: exit 1 on v1's packaging (`FileNotFoundError … wiqas_query_pipeline.json`), exit 0 after. 75 v1 tests pass. inline · opus · 0 rounds · pass · 0 conflicts |
 | 02-contracts | ready | 01 | 2 | any | |
 | 03-worker | ready | 02 | 3 | any | |
 | 04-http-connector | ready | 02 | 3 | any | |

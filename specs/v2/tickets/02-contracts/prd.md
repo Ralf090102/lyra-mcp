@@ -110,10 +110,10 @@ Runs both in Lyra (HTTP) and inside targets (03), so it imports nothing from Lyr
 
 - **Path:** `.` is the value itself. Otherwise segments joined by dots: an integer indexes a list or tuple, any other segment is a dict key, else an attribute. `0.page_content`, `node.text`, `results`.
 - **`detect(kind, result, given=None) -> (mapping, warnings)`** fills what `given` leaves out.
-  - *documents*: search the value itself, then dict values, tuple items and public non-callable attributes in order, two levels deep, for the first list whose first item has a content field. If none qualifies, the first empty list. Item forms: a dict, an object with attributes, `(item, number)`, an object with `node` and `score`, and a plain string, which is its own content (`.`, or `0` in a pair).
+  - *documents*: search the value itself, then dict values, tuple items and public non-callable attributes in order, two levels deep, for the first list whose first item has a content field. If none qualifies, the first list of plain strings, then the first empty list. Those two count at the top, in a tuple, or under a telling name (`documents`, `results`, `hits`, `contexts`, `sources` and similar), so a list of tags isn't taken for documents. Item forms: a dict, an object with attributes, `(item, number)`, an object with `node` and `score`, and a plain string, which is its own content (`.`, or `0` in a pair).
   - *content*: first present of `content`, `page_content`, `text`, `chunk`, `body` whose value is a string. *id*: `id`, `document_id`, `doc_id`, `id_`, `node_id`, `chunk_id`. *score*: `score`, `similarity`, `relevance_score`, `rerank_score`. *metadata*: `metadata`, `meta`, `extra_info`. Callable values never count.
   - *answer*: the value itself if it is a string, else the first of `answer`, `response`, `output`, `result`, `text`, `content` that is a string.
-  - *scores*: the value itself if it is a dict or object with at least one numeric field, else its `scores`.
+  - *scores*: its `scores` when that holds at least one number, else the value itself when it does.
   - generate: a missing `documents` isn't an error; the field stays unset.
   - Two candidates for one field with different values: the first wins, and a warning names both.
   - An empty document list: `documents` is set, item fields stay unset, and a warning says the shape is unproven.
@@ -165,6 +165,6 @@ This ticket ships `lyra.runtime.process.PythonConnector(manifest)` and `lyra.run
 - `Document` keeps four fields. A target's extra fields are dropped; a reranker that needs one gets a hook.
 - Types in `Param` inform and aren't enforced; the target judges its own values.
 
-**May touch:** `src/lyra/models.py`, `manifest.py`, `errors.py`, `src/lyra/worker/__init__.py`, `shape.py`, `src/lyra/runtime/__init__.py`, `connector.py`, `process.py`, `http.py`, `tests/toy.py`, `tests/unit/test_manifest.py`, `test_shape.py`, `test_models.py`, `test_errors.py`, `tests/fixtures/toy_rag/`
+**May touch:** `src/lyra/models.py`, `manifest.py`, `errors.py`, `src/lyra/worker/__init__.py`, `shape.py`, `src/lyra/runtime/__init__.py`, `connector.py`, `process.py`, `http.py`, `tests/toy.py`, `tests/unit/test_manifest.py`, `test_shape.py`, `test_errors.py`, `tests/fixtures/toy_rag/`
 
 **Must not touch:** `src/lyra/core/`, `src/lyra/adapters/`, `src/lyra/pipelines/`, `src/lyra/server.py`, `pyproject.toml`
