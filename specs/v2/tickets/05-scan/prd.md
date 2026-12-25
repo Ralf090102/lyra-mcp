@@ -5,7 +5,7 @@ The library behind `lyra init`. The command line is 08.
 ## Behaviour
 1. `draft(root, name=None, python=None) -> Draft` reads the repo's Python files as text and parses them with `ast`. It never imports or runs target code.
 2. Files: `git ls-files '*.py'` when the root is a git repo, otherwise a walk that skips hidden folders, virtual environments, `node_modules`, `site-packages`, `build` and `dist`. Tests, docs, examples and migrations folders are skipped. Files over 1 MB or with syntax errors are skipped and counted.
-3. Candidates are module-level functions and public methods of module-level classes, ranked per kind:
+3. Candidates are module-level functions and public methods of module-level classes, those under a top-level `if` or `try` included, ranked per kind:
    - *name*: retrieve: `retrieve`, `query`, `search`, `similarity_search*`, `invoke`; rerank: `rerank*`; generate: `generate*`, `answer`, `ask`; evaluate: `evaluate*`, `score*`. Exact names rank above prefixes.
    - *class name* containing `Retriev`, `Rerank`, `Generat` or `Evaluat` for its own kind ranks up. A path holding the kind's word ranks up.
    - *first parameter* named `query`, `question`, `query_text`, `text`, `input` or `str_or_query_bundle` ranks up; a function with no such parameter isn't a retrieve or generate candidate. A rerank candidate needs a second parameter for documents (`documents`, `search_results`, `results`, `nodes`, `docs`, `passages`); one annotated as holding dicts ranks above one that takes the target's own class, since Lyra sends dicts. An evaluate candidate needs a parameter for the answer (`answer`, `response`, `prediction`). A candidate that lacks a parameter for any required input of its kind is dropped.
@@ -22,6 +22,8 @@ The library behind `lyra init`. The command line is 08.
 - A class with an abstract method left ranks below one without, as it can't be built.
 - Import paths are relative to the root. Files whose path isn't made of identifiers are skipped and noted.
 - No hook files and no `src`-layout detection (backlog): neither current target needs them, and the README shows both by hand.
+
+- Known limit: where a base class can't be followed (`from x import *`, a `src` layout), a class that inherits an abstract method can be the first choice. The concrete one is listed under it, and `lyra check` fails with Python's own message.
 
 ## Non-goals
 Finding HTTP routes, JavaScript or TypeScript repos, choosing argument values.
