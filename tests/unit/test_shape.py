@@ -8,12 +8,15 @@ import subprocess
 import sys
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from uuid import UUID
 
 import pytest
 
+from lyra.models import StageOutput
 from lyra.worker import shape
 from lyra.worker.shape import ShapeMismatch, apply, detect, to_json_safe
 
@@ -245,6 +248,48 @@ def test_json_safe_never_raises_and_always_dumps() -> None:
     assert safe["when"] == "2026-12-25T12:00:00"
     assert safe["nan"] is None and safe["inf"] == [None, None] and safe["set"] == [1] and safe["number"] == 0.5
     assert safe["data"]["doc"]["page_content"] == "x"
+
+
+HUGE = 10**5000  # json refuses to write it, and 10**400 fits no float
+
+
+@pytest.mark.parametrize(
+    ("kind", "result", "expected"),
+    [
+        ("retrieve", [{"text": "a", "id": "1", "score": 10**400}], {"score": None}),
+        ("retrieve", [{"text": "a", "id": "1", "metadata": {"n": HUGE}}], {"metadata": {"n": None}}),
+        ("retrieve", [{"text": "a\ud800b", "id": "1"}], {"content": "a?b"}),
+        ("retrieve", [{"text": "a", "id": "x\ud800"}], {"id": "x?"}),
+        ("retrieve", [{"text": "a", "metadata": {"k\udce9": "v\udce9"}}], {"metadata": {"k?": "v?"}}),
+        ("generate", {"answer": "x\ud83d"}, {"answer": "x?"}),
+        ("evaluate", {"a": 10**400, "b": Decimal("1e400"), "c": 1}, {"scores": {"a": None, "b": None, "c": 1}}),
+    ],
+)
+def test_what_json_or_utf8_cannot_hold(kind: str, result: Any, expected: dict[str, Any]) -> None:
+    """Text taken from PDFs often holds half a surrogate pair, which can't be sent to a client."""
+    mapping, _ = detect(kind, result)
+    data, _ = apply(kind, result, mapping)
+    output = StageOutput.model_validate({**data, "mapping": mapping, "seconds": 1, "cold": False})
+    json.loads(output.model_dump_json())
+    seen = data["documents"][0] if kind == "retrieve" else data
+    assert {key: seen[key] for key in expected} == expected
+
+
+def test_a_database_row_with_decimal_and_uuid_values() -> None:
+    key = UUID("12345678-1234-5678-1234-567812345678")
+    row = {"id": key, "text": "a", "score": Decimal("0.9"), "metadata": {"owner": key}}
+    assert read("retrieve", [row])["documents"][0] == {
+        "id": str(key),
+        "content": "a",
+        "score": 0.9,
+        "metadata": {"owner": str(key)},
+    }
+
+
+def test_an_id_too_long_to_write_is_replaced() -> None:
+    mapping, _ = detect("retrieve", [{"text": "a", "id": HUGE}])
+    data, _ = apply("retrieve", [{"text": "a", "id": HUGE}], mapping)
+    assert len(data["documents"][0]["id"]) == 16
 
 
 def test_json_safe_text_of_an_object_is_the_same_twice() -> None:

@@ -14,6 +14,8 @@ import hashlib
 import math
 import os
 import re
+import sys
+import uuid
 from collections.abc import Iterator
 from typing import Any, Optional
 
@@ -85,7 +87,7 @@ def _names(value: Any) -> list[str]:
 
 
 def _excerpt(value: Any) -> str:
-    text = value if isinstance(value, str) else repr(to_json_safe(value))
+    text = _utf8(value) if isinstance(value, str) else repr(to_json_safe(value))
     return text[:EXCERPT] + ("..." if len(text) > EXCERPT else "")
 
 
@@ -128,7 +130,7 @@ def _item_mapping(item: Any, warnings: list[str]) -> Optional[dict[str, Optional
         return None
     found = {
         "content": content,
-        "id": _pick(item, ID, (str, int), warnings, "id"),
+        "id": _pick(item, ID, (str, int, uuid.UUID), warnings, "id"),
         "metadata": _pick(item, METADATA, dict, warnings, "metadata"),
     }
     mapping = {field: name if name is None else _join(base, name) for field, name in found.items()}
@@ -140,7 +142,9 @@ def _item_mapping(item: Any, warnings: list[str]) -> Optional[dict[str, Optional
 
 
 def _plain_number(value: Any) -> Any:
-    """A numpy or torch scalar as a number."""
+    """A numpy or torch scalar, or a database's decimal, as a number."""
+    if isinstance(value, decimal.Decimal):
+        return math.nan if value.is_nan() else float(value)
     item = getattr(value, "item", None)
     if callable(item) and not isinstance(value, dict):
         try:
@@ -270,13 +274,15 @@ def _documents(result: Any, mapping: dict[str, Optional[str]], warnings: list[st
             if path is not None and value is _MISSING:
                 lacking[field] += 1
         identity = values["id"]
+        if isinstance(identity, int):
+            identity = to_json_safe(identity)
         metadata = to_json_safe(values["metadata"])
         documents.append(
             {
                 "id": hashlib.sha256(content.encode("utf-8", "replace")).hexdigest()[:16]
                 if identity is None
-                else str(identity),
-                "content": content,
+                else _utf8(str(identity)),
+                "content": _utf8(content),
                 "score": to_json_safe(values["score"]) if _is_number(values["score"]) else None,
                 "metadata": metadata if isinstance(metadata, dict) else {},
             }
@@ -298,7 +304,7 @@ def apply(kind: str, result: Any, mapping: dict[str, Optional[str]]) -> tuple[di
         if not numbers:
             raise ShapeMismatch(f"no numbers at {path!r}: {_excerpt(result)}", "scores", path, _names(result))
         return {"scores": to_json_safe(numbers)}, warnings
-    data: dict[str, Any] = {"answer": _need(result, "answer", mapping.get("answer") or ".", str, "text")}
+    data: dict[str, Any] = {"answer": _utf8(_need(result, "answer", mapping.get("answer") or ".", str, "text"))}
     if mapping.get("documents"):
         try:
             data["documents"] = _documents(result, mapping, warnings)
@@ -310,12 +316,17 @@ def apply(kind: str, result: Any, mapping: dict[str, Optional[str]]) -> tuple[di
 # --- making values JSON-safe ----------------------------------------------------------------------------------
 
 
+def _utf8(text: str) -> str:
+    """Half a surrogate pair, common in text taken from PDFs, can't be sent to a client."""
+    return text if text.isascii() else text.encode("utf-8", "replace").decode("utf-8")
+
+
 def _text(value: Any) -> str:
     try:
         text = repr(value)
     except Exception:  # noqa: BLE001 - target code
         text = f"<{type(value).__name__}>"
-    return re.sub(r" at 0x[0-9A-Fa-f]+", "", text)[:200]
+    return _utf8(re.sub(r" at 0x[0-9A-Fa-f]+", "", text)[:200])
 
 
 def to_json_safe(value: Any, _depth: int = 0) -> Any:
@@ -327,18 +338,19 @@ def to_json_safe(value: Any, _depth: int = 0) -> Any:
 
 
 def _safe(value: Any, depth: int) -> Any:
-    if value is None or isinstance(value, (bool, str)) and type(value) in (bool, str):
+    if value is None or type(value) is bool:
         return value
     if isinstance(value, enum.Enum):
         return to_json_safe(value.value, depth + 1)
     if isinstance(value, str):
-        return str(value)
-    if isinstance(value, bool):
-        return bool(value)
-    if isinstance(value, int):
-        return int(value)
+        return _utf8(str(value))
+    if isinstance(value, int):  # one that fits no float is as unusable as infinity
+        return int(value) if abs(value) <= sys.float_info.max else None
     if isinstance(value, (float, decimal.Decimal)):
-        return float(value) if math.isfinite(value) else None
+        number = _plain_number(value)
+        return float(number) if math.isfinite(number) else None
+    if isinstance(value, uuid.UUID):
+        return str(value)
     if isinstance(value, (datetime.date, datetime.time)):
         return value.isoformat()
     if isinstance(value, os.PathLike):
@@ -346,7 +358,7 @@ def _safe(value: Any, depth: int) -> Any:
     if depth >= MAX_DEPTH:
         return _text(value) if not isinstance(value, (dict, list, tuple, set)) else "..."
     if isinstance(value, dict):
-        return {str(key): to_json_safe(item, depth + 1) for key, item in list(value.items())}
+        return {_utf8(str(key)): to_json_safe(item, depth + 1) for key, item in list(value.items())}
     if isinstance(value, (list, tuple, set, frozenset)):
         return [to_json_safe(item, depth + 1) for item in list(value)]
     number = _plain_number(value)
