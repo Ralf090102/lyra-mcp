@@ -146,16 +146,26 @@ def test_a_function_without_a_place_for_a_required_input_is_no_candidate(
     assert ranked(repo(tmp_path, {"a.py": source}), kind) == []
 
 
-def test_up_to_three_runners_up_are_comments_with_file_and_line(tmp_path: Path) -> None:
-    root = repo(tmp_path, {f"{name}.py": "\ndef search(query): ...\n" for name in "abcde"})
+def test_every_runner_up_is_a_comment_with_file_and_line(tmp_path: Path) -> None:
+    root = repo(tmp_path, {f"{name}.py": "\ndef search(query): ...\n" for name in "abcdef"})
 
     found = draft(root, python=sys.executable)
 
     assert load(found, tmp_path).stages["retrieve"].call == "a:search"
     for name in "bcd":
         assert f"# also possible: {name}:search ({name}.py:2)" in found.manifest
-    assert "e:search" not in found.manifest
-    assert [candidate.call for candidate in found.candidates["retrieve"]][-1] == "e:search"
+    for name in "ef":  # ranked too low to say more about
+        assert f"# further down: {name}:search ({name}.py:2)" in found.manifest
+
+
+def test_the_list_of_runners_up_says_how_many_it_leaves_out(tmp_path: Path) -> None:
+    source = "\n".join(f"def similarity_search_{number}(query): ..." for number in range(60))
+
+    found = draft(repo(tmp_path, {"a.py": source}), python=sys.executable)
+
+    comments = [line for line in found.manifest.splitlines() if line.startswith("#") and "a:similarity_search" in line]
+    assert len(comments) == 50
+    assert "# and 9 more" in found.manifest
 
 
 def test_args_are_empty_and_what_could_go_there_is_listed(tmp_path: Path) -> None:

@@ -27,7 +27,8 @@ KINDS: tuple[StageKind, ...] = ("retrieve", "rerank", "generate", "evaluate")
 MAX_BYTES = 1_000_000
 SKIPPED_FOLDERS = frozenset(("tests", "test", "docs", "doc", "examples", "example", "migrations"))
 UNWALKED_FOLDERS = frozenset(("venv", "env", "node_modules", "site-packages", "build", "dist", "__pycache__"))
-RUNNERS_UP = 3
+RUNNERS_UP = 3  # shown with what is guessed about them
+LISTED = 50  # shown at all
 # How far up a class's bases are followed. Real chains are short, and each class walks its own.
 MAX_BASES = 50
 # Bases that put nothing into a constructor.
@@ -819,6 +820,10 @@ def _section(kind: StageKind, ranked: list[Candidate], notes: list[str]) -> tupl
             guesses.append(f"seems to need {', '.join(other.needs)} to be built")
         guess = f", {' and '.join(guesses)}; `lyra check` is the test" if guesses else ""
         lines.append(_comment(f"also possible: {other.call} ({other.file}:{other.line}){guess}"))
+    # The order is a guess too, so what ranks low isn't left out.
+    lines += [_comment(f"further down: {low.call} ({low.file}:{low.line})") for low in rest[RUNNERS_UP:LISTED]]
+    if len(rest) > LISTED:
+        lines.append(_comment(f"and {len(rest) - LISTED} more"))
     return lines, not blockers
 
 
