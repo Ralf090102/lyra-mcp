@@ -283,7 +283,9 @@ def test_describing_has_the_cold_limit(make: Make, monkeypatch: pytest.MonkeyPat
     assert limits[0] == 50
 
 
-def test_the_time_limit_of_an_answered_call_cannot_end_the_next(make: Make, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_time_limit_of_an_answered_call_cannot_end_the_next(
+    make: Make, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """The timer can go off just as the answer comes, and get to act when another call is running."""
     connector, start, limits = make(), process._timer, []
 
@@ -293,9 +295,12 @@ def test_the_time_limit_of_an_answered_call_cannot_end_the_next(make: Make, monk
 
     monkeypatch.setattr(process, "_timer", recorded)
     worker = pid_of(run(connector, "echo"))
-    next_call = in_background(lambda: run(connector, "slow", seconds=0.5))
-    wait_for(lambda: connector.state() == "busy")
-    for act in list(limits[:2]):  # of the start and of the first call
+    old = limits[:2]  # of the start and of the first call
+    for act in old:
+        act()
+    next_call = in_background(lambda: run(connector, "slow", seconds=0.5, started=str(tmp_path / "started")))
+    lines(tmp_path / "started", 1)
+    for act in old:
         act()
     assert pid_of(next_call()) == worker
 
