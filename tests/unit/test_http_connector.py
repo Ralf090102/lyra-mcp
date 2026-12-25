@@ -544,3 +544,152 @@ def test_calls_from_several_threads_each_get_their_own_reply(service: Service) -
 
     with ThreadPoolExecutor(5) as pool:
         assert list(pool.map(ask, range(10))) == [f"q{number}" for number in range(10)]
+
+
+# --- found by review ------------------------------------------------------------------------------------------
+
+
+def test_a_services_timeout_doesnt_talk_about_a_worker(service: Service) -> None:
+    service.reply = late(0.3)
+    with pytest.raises(StageTimeout) as failure:
+        run(stage(service.url, cold_timeout_s=0.1))
+    assert "service may still be working" in str(failure.value) and "worker" not in str(failure.value)
+
+
+def refused(service: Service, status: int, location: str, value: str = SECRET) -> StageFailed:
+    service.reply = answer("", status=status, headers={"Location": location})
+    with pytest.raises(StageFailed) as failure:
+        run(stage(service.url, headers={"Authorization": f"Bearer {value}"}))
+    return failure.value
+
+
+@pytest.mark.parametrize("location", [f"http://[{SECRET}]/x", "http://[abc/x"], ids=["echo", "unclosed"])
+def test_a_redirect_to_an_unreadable_address_is_still_a_redirect(service: Service, location: str) -> None:
+    failure = refused(service, 302, location)
+    assert failure.type == "Redirect" and "302" in str(failure) and "can't be read" in str(failure)
+    assert "s3cr" not in said(failure)
+
+
+@pytest.mark.parametrize("value", ["front-half/back-half", "front-half@back-half"])
+def test_a_value_echoed_as_the_redirect_host_leaves_no_part_behind(service: Service, value: str) -> None:
+    failure = refused(service, 302, f"http://{value}/x", value)
+    assert "half" not in said(failure) and "a redirect to ***" in str(failure)
+
+
+def test_a_relative_redirect_names_this_host(service: Service) -> None:
+    failure = refused(service, 307, "/elsewhere")
+    assert f"a redirect to 127.0.0.1:{service.server.server_port}" in str(failure)
+
+
+@pytest.mark.parametrize("status", [300, 304, 305])
+def test_another_status_is_reported_as_itself(service: Service, status: int) -> None:
+    service.reply = answer("", status=status, headers={"Location": "http://elsewhere.example/"})
+    with pytest.raises(StageFailed) as failure:
+        run(stage(service.url))
+    assert failure.value.type == "HTTPError" and str(status) in str(failure.value)
+    assert "redirect" not in str(failure.value).lower()
+
+
+def cut_short(head: str, sent: str) -> Reply:
+    return raw(f"HTTP/1.1 500 Internal Server Error\r\n{head}\r\n\r\n{sent}".encode())
+
+
+@pytest.mark.parametrize(
+    ("head", "sent"),
+    [("Content-Length: 100", "disk full"), ("Transfer-Encoding: chunked", "9\r\ndisk full\r\nzz\r\n")],
+    ids=["length", "chunked"],
+)
+def test_an_error_status_with_a_cut_off_body_is_still_reported(service: Service, head: str, sent: str) -> None:
+    service.reply = cut_short(head, sent)
+    with pytest.raises(StageFailed) as failure:
+        run(stage(service.url))
+    assert failure.value.type == "HTTPError" and "500" in str(failure.value)
+    assert failure.value.detail == "disk full"
+
+
+def test_a_value_the_cut_off_body_ends_in_the_middle_of_is_hidden(service: Service) -> None:
+    service.reply = cut_short("Content-Length: 100", f"bad token {SECRET[:8]}")
+    with pytest.raises(StageFailed) as failure:
+        run(stage(service.url, headers={"X-Token": SECRET}))
+    assert failure.value.detail == "bad token ***"
+
+
+TWO_DOCS = {"results": [{"content": "a", "score": 1}, {"content": "b"}]}
+SCORE_WARNING = ["score at 'score' is missing in 1 of 2 documents"]
+
+
+@pytest.mark.parametrize("value", ["en", "content", "results"])
+def test_a_header_value_that_is_also_a_word_of_the_reply_leaves_warnings_true(service: Service, value: str) -> None:
+    service.reply = answer(TWO_DOCS)
+    output = run(stage(service.url, headers={"Accept-Language": value}))
+    assert output.documents is not None and len(output.documents) == 2
+    assert len(output.warnings) == 1 and "is missing in 1 of 2 documents" in output.warnings[0]
+    if value == "en":
+        assert output.warnings == SCORE_WARNING
+
+
+def test_a_value_shorter_than_6_characters_isnt_hidden(service: Service) -> None:
+    service.reply = answer("language en-GB of 12345 unknown", status=400)
+    with pytest.raises(StageFailed) as failure:
+        run(stage(service.url, headers={"Accept-Language": "en", "X-Page": "12345"}))
+    assert failure.value.detail == "language en-GB of 12345 unknown"
+
+
+def test_warnings_that_cant_be_rebuilt_are_the_real_ones(service: Service) -> None:
+    deep: Any = TWO_DOCS["results"]
+    for _ in range(20):  # deeper than the scrubbed copy goes
+        deep = {"a": deep}
+    service.reply = answer(deep)
+    path = ".".join(["a"] * 20)
+    target = stage(
+        service.url, headers={"X-Token": SECRET}, output=Mapping(documents=path, content="content", score="score")
+    )
+    assert run(target, detect=False).warnings == SCORE_WARNING
+
+
+def test_a_warning_whose_sources_a_rebuild_could_read_quotes_nothing(service: Service) -> None:
+    number = 123456789
+    service.reply = answer({"answer": "yes", "sources": [{"text": "a"}, {"text": number}]})
+    output = run(stage(service.url, kind="generate", headers={"X-Key": str(number)}))
+    assert output.documents is None and output.warnings == ["the answer's sources could not be read"]
+
+
+def test_a_value_used_as_a_key_is_not_half_quoted(service: Service) -> None:
+    service.reply = answer({"answer": "yes", "sources": [{"text": "a"}, {"x" * 470: 1, SECRET: 2}]})
+    output = run(stage(service.url, kind="generate", headers={"X-Token": SECRET}))
+    assert "could not be read" in output.warnings[0] and "s3cr" not in output.warnings[0]
+
+
+@pytest.mark.parametrize(
+    ("value", "form"),
+    [
+        ("key<<v>>&", r"key\u003c\u003cv\u003e\u003e\u0026"),
+        ('a&b "<c>"', r"a\u0026b \"\u003cc\u003e\""),
+        ("a&b <c>d", "a&amp;b &lt;c&gt;d"),
+        ("\"qq\" 'ss'", "&quot;qq&quot; &#x27;ss&#x27;"),
+        ("\"qq\" 'ss'", "&#34;qq&#34; &#39;ss&#39;"),
+    ],
+    ids=["go", "go-quoted", "html", "html-quotes", "go-html-quotes"],
+)
+def test_go_and_html_escaping_are_hidden(service: Service, value: str, form: str) -> None:
+    service.reply = answer(f"got [{form}]", status=401)
+    with pytest.raises(StageFailed) as failure:
+        run(stage(service.url, headers={"X-Token": value}))
+    assert failure.value.detail == "got [***]"
+
+
+@pytest.mark.parametrize(
+    ("header", "value", "echo"),
+    [
+        ("X-Auth", "ApiKey tok-abc999", "tok-abc999"),
+        ("Cookie", "theme=dark; session=abcd1234efgh; x=1", "abcd1234efgh"),
+        ("X-Keys", "first-key-0001,second-key-0002", "second-key-0002"),
+        ("Authorization", "Bearer ab12cd7", "ab12cd7"),
+    ],
+    ids=["apikey", "cookie", "list", "short-token"],
+)
+def test_a_part_of_a_value_is_hidden_on_its_own(service: Service, header: str, value: str, echo: str) -> None:
+    service.reply = answer(f"rejected {echo}.", status=401)
+    with pytest.raises(StageFailed) as failure:
+        run(stage(service.url, headers={header: value}))
+    assert failure.value.detail == "rejected ***."

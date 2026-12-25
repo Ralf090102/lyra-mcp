@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import html
 import http.client
 import ipaddress
 import json
@@ -17,7 +18,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from email.message import Message
 from typing import Any
-from urllib.parse import quote, quote_plus, urljoin, urlsplit
+from urllib.parse import quote, quote_plus, urlsplit
 
 from lyra.errors import InputError, ShapeError, StageFailed, StageTimeout
 from lyra.manifest import Manifest, Stage
@@ -28,6 +29,17 @@ from lyra.worker import shape
 SHOWN = 2000  # characters of an error reply that are passed on
 LONGEST_S = 1e6  # a longer limit overflows the waits, and means the same
 VARIABLE = re.compile(r"\$\{([^}]*)\}")
+# Shorter values aren't hidden: hiding them garbles every message, and they protect nothing.
+SHORTEST_HIDDEN = 6
+SHORTEST_PART = 8  # of a value split at SEPARATORS, such as one cookie's value
+SEPARATORS = re.compile(r"[\s;,=]+")
+SHORTEST_CUT = 4  # this much of a value at the end of a cut-off reply is taken for the start of it
+REDIRECTS = (301, 302, 303, 307, 308)
+# Keys that `shape` reads by name. Scrubbing one would change what it finds.
+SHAPE_NAMES = frozenset(
+    (*shape.CONTENT, *shape.ID, *shape.SCORE, *shape.METADATA, *shape.ANSWER, *shape.DOCUMENT_LISTS, "node", "scores")
+)
+NO_SOURCES = "the answer's sources could not be read"  # shape's warning that goes on to quote the reply
 
 
 # --- headers, and keeping their values out of messages --------------------------------------------------------
@@ -37,23 +49,40 @@ def _spellings(value: str) -> set[str]:
     """How a service may write a value when it sends it back."""
     escaped = {json.dumps(value)[1:-1], json.dumps(value, ensure_ascii=False)[1:-1]}
     escaped |= {text.replace("/", "\\/") for text in escaped}
+    # Go escapes these three in JSON, and writes HTML quotes as numbers.
+    escaped |= {t.replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e") for t in escaped}
+    marked = {html.escape(value), html.escape(value, quote=False)}
+    marked |= {text.replace("&quot;", "&#34;").replace("&#x27;", "&#39;") for text in marked}
     encoded = {quote(value, safe=""), quote(value), quote_plus(value)}
-    return {value, repr(value)[1:-1], repr(value.encode())[2:-1], *escaped, *encoded}
+    return {value, repr(value)[1:-1], repr(value.encode())[2:-1], *escaped, *marked, *encoded}
 
 
 class _Scrubber:
     """Replaces header values in whatever came from the service. Scrub first, cut to length afterwards."""
 
     def __init__(self, secrets: set[str]) -> None:
-        spelled = {text for secret in secrets for value in (secret, secret.strip()) for text in _spellings(value)}
-        ordered = sorted(spelled - {""}, key=len, reverse=True)
-        self.pattern = re.compile("|".join(map(re.escape, ordered)), re.IGNORECASE) if ordered else None
+        parts = {part for secret in secrets for part in SEPARATORS.split(secret) if len(part) >= SHORTEST_PART}
+        hidden = {value for value in secrets | parts if len(value.strip()) >= SHORTEST_HIDDEN}
+        spelled = {text for secret in hidden for value in (secret, secret.strip()) for text in _spellings(value)}
+        self.spellings = sorted(spelled, key=len, reverse=True)
+        self.pattern = re.compile("|".join(map(re.escape, self.spellings)), re.IGNORECASE) if spelled else None
 
     def text(self, text: str) -> str:
         return self.pattern.sub("***", text) if self.pattern else text
 
-    def value(self, value: Any, depth: int = 0) -> Any:
-        """A parsed reply with every key, string and number scrubbed."""
+    def cut_off(self, text: str) -> str:
+        """For text whose end is missing: hide the start of a value that it breaks off in."""
+        lower, longest = text.lower(), 0
+        for spelling in self.spellings:
+            start = spelling.lower()
+            for length in range(min(len(start) - 1, len(lower)), max(longest, SHORTEST_CUT - 1), -1):
+                if lower.endswith(start[:length]):
+                    longest = length
+                    break
+        return text[:-longest] + "***" if longest else text
+
+    def value(self, value: Any, keep: frozenset[str], depth: int = 0) -> Any:
+        """A parsed reply with every string, number and key scrubbed, except the keys in `keep`."""
         if isinstance(value, str):
             return self.text(value)
         if isinstance(value, (int, float)) and not isinstance(value, bool):
@@ -61,9 +90,15 @@ class _Scrubber:
         if depth > 2 * shape.MAX_DEPTH:  # deeper than any message shows
             return "..."
         if isinstance(value, dict):
-            return {self.text(key): self.value(item, depth + 1) for key, item in value.items()}
+            clean: dict[str, Any] = {}
+            for key, item in value.items():
+                name = key if key in keep else self.text(key)
+                if name != key and name in clean:  # two keys scrubbed alike stay two
+                    name = f"{name}{len(clean)}"
+                clean[name] = self.value(item, keep, depth + 1)
+            return clean
         if isinstance(value, list):
-            return [self.value(item, depth + 1) for item in value]
+            return [self.value(item, keep, depth + 1) for item in value]
         return value
 
 
@@ -100,6 +135,7 @@ class _Reply:
     reason: str
     headers: Message
     body: bytes
+    cut: bool  # the body ended before the service had sent all of it
 
 
 def _is_loopback(host: str) -> bool:
@@ -107,6 +143,19 @@ def _is_loopback(host: str) -> bool:
         return host == "localhost" or ipaddress.ip_address(host).is_loopback
     except ValueError:  # another name
         return False
+
+
+def _body(response: http.client.HTTPResponse) -> tuple[bytes, bool]:
+    """The body, and whether it was cut off. Only an error reply may be: its status still counts."""
+    if 200 <= response.status < 300:
+        return response.read(), False
+    pieces: list[bytes] = []
+    try:
+        while piece := response.read1(65536):
+            pieces.append(piece)
+    except (OSError, http.client.HTTPException):
+        return b"".join(pieces), True
+    return b"".join(pieces), bool(response.length)  # what Content-Length still promised
 
 
 class _Exchange:
@@ -159,7 +208,8 @@ class _Exchange:
             for handler in (urllib.request.ProxyHandler({} if local else None), Plain(), Secure()):
                 opener.add_handler(handler)
             with opener.open(self.request, timeout=self.socket_timeout) as response:
-                self.reply = _Reply(response.status, response.reason, response.headers, response.read())
+                body, cut = _body(response)
+                self.reply = _Reply(response.status, response.reason, response.headers, body, cut)
         except Exception as error:  # noqa: BLE001 - handed to the caller, who turns it into a Lyra error
             cause = error.reason if isinstance(error, urllib.error.URLError) else error
             self.failure = (type(cause).__name__, str(cause), self.socket is not None)
@@ -184,7 +234,7 @@ def _send(request: urllib.request.Request, url: str, limit: float, scrub: _Scrub
         if not exchange.done.is_set():
             exchange.abandon()
     if not finished:
-        raise StageTimeout(0.0, time.perf_counter() - started)
+        raise StageTimeout(0.0, time.perf_counter() - started, worker_ended=False)
     if exchange.reply is not None:
         return exchange.reply
     assert exchange.failure is not None
@@ -198,16 +248,35 @@ def _send(request: urllib.request.Request, url: str, limit: float, scrub: _Scrub
 # --- reading the reply ----------------------------------------------------------------------------------------
 
 
+def _redirect_host(url: str, location: str, scrub: _Scrubber) -> str | None:
+    """The host a redirect points to, or None if the address can't be read."""
+    try:
+        if not urlsplit(location).netloc:
+            return urlsplit(url).netloc  # a path on the same host
+        # Scrubbed before it is taken apart: a value holding `/` or `@` would otherwise be split in two.
+        return urlsplit(scrub.text(location)).netloc.rpartition("@")[2] or "***"
+    except ValueError:  # its message quotes the address
+        return None
+
+
 def _check_status(reply: _Reply, url: str, scrub: _Scrubber) -> None:
     if 200 <= reply.status < 300:
         return
     what = f"{url} answered {reply.status} {scrub.text(reply.reason)}"
-    if 300 <= reply.status < 400:
+    if reply.status in REDIRECTS:
         location = reply.headers.get("Location")
-        where = urlsplit(urljoin(url, location)).netloc.rpartition("@")[2] if location else "nowhere"
-        raise StageFailed("call", "Redirect", f"{what}, a redirect to {scrub.text(where)}. Redirects aren't followed")
-    body = scrub.text(reply.body.decode("utf-8", "replace"))[:SHOWN] if reply.status >= 400 else ""
-    raise StageFailed("call", "HTTPError", what, body)
+        host = _redirect_host(url, location, scrub) if location else None
+        if host is not None:
+            target = f"a redirect to {host}"
+        elif location:
+            target = "a redirect whose target can't be read"
+        else:
+            target = "a redirect without a target"
+        raise StageFailed("call", "Redirect", f"{what}, {target}. Redirects aren't followed")
+    body = scrub.text(reply.body.decode("utf-8", "replace"))
+    if reply.cut:
+        body = scrub.cut_off(body)
+    raise StageFailed("call", "HTTPError", what, body[:SHOWN])
 
 
 def _parse(reply: _Reply, url: str, scrub: _Scrubber) -> Any:
@@ -236,13 +305,25 @@ def _read(kind: str, result: Any, mapping: Mapping, detect: bool, scrub: _Scrubb
     if not isinstance(shaped, shape.ShapeMismatch) and not shaped[2]:
         return shaped
     # A message or warning quotes the reply, cut short, so it has to be made from a scrubbed reply.
-    clean = _shape(kind, scrub.value(result), mapping, detect)
-    if not isinstance(shaped, shape.ShapeMismatch):
-        warnings = [scrub.text(str(clean))] if isinstance(clean, shape.ShapeMismatch) else clean[2]
-        return shaped[0], shaped[1], warnings
-    if isinstance(clean, shape.ShapeMismatch):
-        raise ShapeError(str(clean), clean.field, clean.path, clean.found)
-    raise ShapeError(f"the reply holds no usable {shaped.field}", shaped.field)
+    used = mapping.model_dump() if isinstance(shaped, shape.ShapeMismatch) else shaped[1]
+    keep = SHAPE_NAMES | {part for path in used.values() if path for part in path.split(".")}
+    clean = _shape(kind, scrub.value(result, keep), mapping, detect)
+    if isinstance(shaped, shape.ShapeMismatch):
+        if not isinstance(clean, shape.ShapeMismatch):
+            raise ShapeError(f"the reply holds no usable {shaped.field}", shaped.field)
+        path = None if clean.path is None else scrub.text(clean.path)
+        raise ShapeError(scrub.text(str(clean)), clean.field, path, [scrub.text(name) for name in clean.found])
+    data, _, warnings = shaped
+    alike = not isinstance(clean, shape.ShapeMismatch) and (clean[0].keys(), clean[1], len(clean[2])) == (
+        data.keys(),
+        used,
+        len(warnings),
+    )
+    if not isinstance(clean, shape.ShapeMismatch) and alike:
+        warnings = clean[2]
+    else:  # the scrubbed reply reads differently, so it would say something untrue about the real one
+        warnings = [NO_SOURCES if warning.startswith(NO_SOURCES) else warning for warning in warnings]
+    return data, used, [scrub.text(warning) for warning in warnings]
 
 
 class HttpConnector:
@@ -269,15 +350,13 @@ class HttpConnector:
         if body is None:
             raise InputError(f"stage {stage.name!r}: the inputs and args have to be JSON values")
 
-        parts = urlsplit(stage.url)
-        url = parts._replace(netloc=parts.netloc.rpartition("@")[2]).geturl()  # for messages
         headers, scrub = _headers(stage)
         request = urllib.request.Request(stage.url, body.encode(), headers, method="POST")
         started = time.perf_counter()
-        reply = _send(request, url, stage.cold_timeout_s if cold else stage.timeout_s, scrub)
+        reply = _send(request, stage.url, stage.cold_timeout_s if cold else stage.timeout_s, scrub)
         seconds = time.perf_counter() - started
-        _check_status(reply, url, scrub)
-        data, used, warnings = _read(stage.kind, _parse(reply, url, scrub), mapping, detect, scrub)
+        _check_status(reply, stage.url, scrub)
+        data, used, warnings = _read(stage.kind, _parse(reply, stage.url, scrub), mapping, detect, scrub)
         self._warm.add(stage.name)
         return StageOutput.model_validate(
             {**data, "mapping": used, "seconds": seconds, "cold": cold, "warnings": warnings}
