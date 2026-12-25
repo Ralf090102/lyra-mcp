@@ -36,8 +36,8 @@ EMPTY = dict.fromkeys(Mapping.model_fields)
 class Worker:
     """One running worker. Every line it writes to stdout has to be JSON."""
 
-    def __init__(self, root: Path, stderr: Path, env: dict[str, str]) -> None:
-        self.stderr = stderr
+    def __init__(self, root: Path, stderr: Path, env: dict[str, str], patience: float = REPLY_S) -> None:
+        self.stderr, self.patience = stderr, patience
         with stderr.open("wb") as errors:
             self.process = subprocess.Popen(
                 [PYTHON, str(WORKER)],
@@ -63,7 +63,8 @@ class Worker:
         self.process.stdin.write(line + b"\n")
         self.process.stdin.flush()
 
-    def line(self, within: float = REPLY_S) -> bytes:
+    def line(self, within: float | None = None) -> bytes:
+        within = within or self.patience
         try:
             return self.lines.get(timeout=within)
         except queue.Empty:
