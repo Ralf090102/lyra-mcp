@@ -9,6 +9,7 @@ import signal
 import subprocess
 import sys
 import tomllib
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,8 @@ from lyra.manifest import load_manifest
 from lyra.scan import PLACEHOLDER_QUERY
 from tests.toy import TOY_ROOT, events, make_home
 from tests.unit.test_process import exists, wait_for
+
+pytestmark = pytest.mark.timeout(240)  # some tests run the command four times, and every run starts a worker
 
 LYRA = Path(sys.executable).with_name("lyra.exe" if os.name == "nt" else "lyra")
 REPO = Path(__file__).resolve().parents[2]
@@ -113,8 +116,10 @@ query = "q"
 
 
 @pytest.fixture
-def waiting(tmp_path: Path) -> Waiting:
-    return Waiting(tmp_path)
+def waiting(tmp_path: Path) -> Iterator[Waiting]:
+    waiting = Waiting(tmp_path)
+    yield waiting
+    waiting.go.touch()  # whatever a failed test has left running
 
 
 def statuses(home: Path, project: str = "toy") -> dict[str, str]:
@@ -263,6 +268,11 @@ def test_a_new_result_shape_is_recorded_by_the_next_check(tmp_path: Path, toy: P
     assert entry(home, "retrieve")["mapping"]["documents"] == "found"
     assert 'documents = "found"' in done.stdout
 
+    (home / "locks" / "toy.json").write_text("{", encoding="utf-8")
+    unread = lyra(home, "check")
+    assert unread.returncode == 0 and "can't be read" in unread.stdout
+    assert set(statuses(home).values()) == {"checked"}
+
 
 def test_a_changed_signature_is_named_without_a_call(tmp_path: Path, toy: Path) -> None:
     """What happened to Orion: its `query` lost a parameter, and only a failing call told. (D9)"""
@@ -270,8 +280,10 @@ def test_a_changed_signature_is_named_without_a_call(tmp_path: Path, toy: Path) 
     unchecked = lyra(home, "check", "--signatures")
     assert unchecked.returncode == 1 and unchecked.stdout.count("never been checked") == 4
     assert lyra(home, "check").returncode == 0
+    edit(home / "projects" / "toy_hooks.py", ("_generators = {}", "_generators = {}  # by model"))
     same = lyra(home, "check", "--signatures")
     assert same.returncode == 0 and "4 ok" in same.stdout
+    assert "hooks have changed since" in same.stdout.partition("toy.generate")[2].partition("toy.evaluate")[0]
 
     edit(toy / "toy" / "search.py", ("min_score", "threshold"))
     # Up to here the check's own calls; from here on objects may be built, and nothing else.
@@ -307,6 +319,15 @@ def test_a_question_that_finds_nothing_fails(tmp_path: Path) -> None:
     done = lyra(home, "check")
     assert done.returncode == 1 and "the check query found nothing; choose one your data answers" in done.stdout
     assert set(statuses(home).values()) == {"unchecked"}
+
+
+def test_a_reranker_that_drops_everything_proves_nothing(tmp_path: Path) -> None:
+    home = make_home(tmp_path)
+    mapped = 'documents = "search_results" }'
+    edit(home / "projects" / "toy.toml", (mapped, mapped + "\nargs = { top_k = 0 }"))
+    done = lyra(home, "check")
+    assert done.returncode == 1 and "kept none of the documents" in done.stdout and "3 ok" in done.stdout
+    assert statuses(home)["rerank"] == "unchecked"
 
 
 def test_a_broken_manifest_does_not_stop_the_others(tmp_path: Path) -> None:
@@ -447,13 +468,13 @@ import types
 
 
 def main(home):
-    print(home, flush=True)
     try:
-        while {interrupted}:
+        print(home, flush=True)
+        for _ in range(6000 if {interrupted} else 0):
             time.sleep(0.01)
     finally:
         print("stopped", flush=True)
-        while {hangs}:
+        for _ in range(6000 if {hangs} else 0):
             time.sleep(0.01)
 
 

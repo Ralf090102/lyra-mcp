@@ -1,6 +1,6 @@
 """The `lyra` command: `init` drafts a manifest, `check` proves it on the real target, `serve` runs the MCP server.
 
-What takes long to import is imported inside the commands, where Ctrl+C is already taken care of.
+What takes long to import is imported where it is used: by then Ctrl+C is taken care of.
 """
 
 from __future__ import annotations
@@ -15,11 +15,8 @@ import signal
 import sys
 import textwrap
 import threading
-import tomllib
-import traceback
 from collections import Counter
 from collections.abc import Callable, Iterator
-from importlib.metadata import version
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -86,6 +83,8 @@ class _Console:
             text = f"unexpected {type(error).__name__}: {error}" + ("" if self.debug else ". --debug shows where")
         with contextlib.suppress(OSError):  # there is nowhere left to say it
             if self.debug:
+                import traceback
+
                 traceback.print_exception(error)
             print(_printable(f"lyra: {text}"), file=sys.stderr, flush=True)
 
@@ -136,6 +135,8 @@ def _write(path: Path, data: bytes) -> None:
 
 
 def _init(args: argparse.Namespace, console: _Console) -> int:
+    import tomllib
+
     from lyra.manifest import lyra_home
     from lyra.scan import draft
 
@@ -377,6 +378,14 @@ def _folder(text: str) -> Path:
     return Path(os.path.abspath(os.path.expanduser(text)))
 
 
+class _Version(argparse.Action):
+    def __call__(self, parser: argparse.ArgumentParser, *rest: object) -> None:
+        from importlib.metadata import version
+
+        print("lyra", version("lyra-mcp"))
+        parser.exit()
+
+
 def _parser() -> argparse.ArgumentParser:
     plain: dict[str, Any] = {"color": False} if sys.version_info >= (3, 14) else {}
     common = argparse.ArgumentParser(add_help=False)
@@ -384,7 +393,7 @@ def _parser() -> argparse.ArgumentParser:
     common.add_argument("--debug", action="store_true", help="show Python's traceback with an error")
 
     parser = argparse.ArgumentParser(prog="lyra", description="Runs the stages of any RAG pipeline.", **plain)
-    parser.add_argument("--version", action="version", version=f"lyra {version('lyra-mcp')}")
+    parser.add_argument("--version", action=_Version, nargs=0, help="show Lyra's version")
     commands = parser.add_subparsers(dest="command", required=True, metavar="command")
 
     init = commands.add_parser("init", parents=[common], help="draft the manifest of a repo, without running its code")
