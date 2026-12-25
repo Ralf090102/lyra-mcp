@@ -160,10 +160,14 @@ def test_what_the_worker_reports_becomes_lyras_errors(make: Make) -> None:
     assert [param.name for param in bind.value.params] == ["query", "times"]
     with pytest.raises(StageFailed, match="torch_xyz"):  # D2
         run(connector, "broken:anything")
-    deep: list[Any] = []
-    for _ in range(100_000):
-        deep = [deep]
-    for unsendable in (object(), deep):
+
+    class TooDeep(dict[str, Any]):
+        """How deep a value may go before JSON gives up differs by Python and system."""
+
+        def items(self) -> Any:
+            raise RecursionError
+
+    for unsendable in (object(), TooDeep(a=1)):
         with pytest.raises(InputError, match="JSON"):
             run(connector, "echo", times=unsendable)
     assert connector.worker_id() is not None and run(connector, "echo").cold

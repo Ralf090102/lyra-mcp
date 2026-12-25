@@ -9,6 +9,7 @@ import ast
 import json
 import os
 import queue
+import socket
 import subprocess
 import sys
 import threading
@@ -224,10 +225,13 @@ FORKS = pytest.mark.skipif(not hasattr(os, "fork"), reason="this system has no f
 @pytest.mark.parametrize("name", ["leaves_a_child", pytest.param("leaves_a_fork", marks=FORKS)])
 def test_a_child_that_outlives_the_worker_does_not_hold_its_pipes(start: Start, tmp_path: Path, name: str) -> None:
     """In a venv that Python itself made, as most targets have: on Windows its `python.exe` hands every pipe on
-    twice. Those that uv makes don't."""
+    twice. Those that uv makes don't. The pipes have the numbers that they got here, after 1100 others."""
     folder = tmp_path / "venv"
     subprocess.run([PYTHON, "-m", "venv", "--without-pip", str(folder)], check=True, timeout=50)
+    others = [socket.socket() for _ in range(1100 if os.name == "nt" else 0)]
     worker = start(python=str(folder / ("Scripts/python.exe" if os.name == "nt" else "bin/python")))
+    for other in others:
+        other.close()
     stop = tmp_path / "stop"
     worker.good("call", f"noisy:{name}", input={"query": str(stop)})
     try:

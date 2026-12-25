@@ -230,8 +230,15 @@ def disinherit_spares() -> None:
 
         kernel32 = ctypes.WinDLL("kernel32")
         kernel32.SetHandleInformation.argtypes = (ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong)
-        for handle in range(4, 4096, 4):  # all there can be so early; a number that is no handle is refused
-            kernel32.SetHandleInformation(handle, 1, 0)  # HANDLE_FLAG_INHERIT
+        kernel32.GetProcessHandleCount.argtypes = (ctypes.c_void_p, ctypes.c_void_p)
+        left = ctypes.c_ulong(0)
+        kernel32.GetProcessHandleCount(-1, ctypes.byref(left))  # -1: this process
+        # An inherited handle keeps the number it has in Lyra, which is high when Lyra has many. The end of the range
+        # is for a handle that is closed meanwhile, and so never found.
+        for handle in range(4, 1 << 18, 4):
+            left.value -= bool(kernel32.SetHandleInformation(handle, 1, 0))  # HANDLE_FLAG_INHERIT; 0: no such handle
+            if not left.value:
+                break
         os.set_inheritable(2, True)
 
 
