@@ -192,7 +192,7 @@ class Retriever:
 
     assert list(load(found, tmp_path).stages) == ["retrieve"]
     assert '# call = "a:Generator().generate"' in found.manifest
-    said = "Generator() needs config, client"
+    said = "Generator() seems to need config, client"
     assert said in found.manifest and "hook" in found.manifest
     assert any(said in note and "hook" in note for note in found.notes)
 
@@ -810,7 +810,7 @@ def test_bases_that_go_in_a_circle_end(tmp_path: Path) -> None:
         (
             "@dataclass\nclass Base:\n    a: int\n    b: int = 1\n@dataclass\nclass Retriever(Base):\n"
             "    b: int\n    a: int = 1\n",
-            ("b",),
+            (),
         ),
         ("@dataclass(init=False)\nclass Retriever:\n    index: str\n", ()),
         (needing("config") + "@dataclass(init=False)\nclass Retriever(Base):\n    index: str\n", ("config",)),
@@ -902,3 +902,206 @@ def test_a_linked_folder_on_the_path_does_not_bring_in_the_repos_git(
 
     assert [candidate.call for candidate in found.candidates["retrieve"]] == ["a:search"]
     assert not list(tmp_path.rglob("git.ran"))
+
+
+# --- a class with an abstract method left can't be built ----------------------------------------------------
+
+BASE_RETRIEVER = """
+from abc import ABC, abstractmethod
+
+class BaseRetriever(ABC):
+    @abstractmethod
+    def _search(self, query): ...
+    def retrieve(self, query): ...
+"""
+DENSE_RETRIEVER = """
+from rag.base import BaseRetriever
+
+class DenseRetriever(BaseRetriever):
+    def _search(self, query): ...
+    def retrieve(self, query): ...
+"""
+
+
+def test_a_concrete_class_ranks_above_its_abstract_base(tmp_path: Path) -> None:
+    root = repo(tmp_path, {"rag/base.py": BASE_RETRIEVER, "rag/dense.py": DENSE_RETRIEVER})
+
+    found = draft(root, python=sys.executable)
+
+    assert load(found, tmp_path).stages["retrieve"].call == "rag.dense:DenseRetriever().retrieve"
+    assert "# also possible: rag.base:BaseRetriever().retrieve" in found.manifest
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        "class Retriever(ABC):\n    @abstractmethod\n    def _search(self): ...\n",
+        "class Retriever(abc.ABC):\n    @abc.abstractmethod\n    def _search(self): ...\n",
+        "class Retriever(ABC):\n    @property\n    @abstractmethod\n    def index(self): ...\n",
+        "class Retriever(metaclass=ABCMeta):\n    @abstractmethod\n    def _search(self): ...\n",
+        "class Top(ABC):\n    @abstractmethod\n    def _search(self): ...\nclass Middle(Top):\n    pass\n"
+        "class Retriever(Middle):\n",
+        "class Top(ABC):\n    @abstractmethod\n    def _search(self): ...\nclass Mixin:\n    pass\n"
+        "class Retriever(Mixin, Top):\n",
+    ],
+    ids=["plain", "abc.", "property", "metaclass", "two levels up", "one of two bases"],
+)
+def test_an_abstract_class_alone_is_commented_out_and_said_why(tmp_path: Path, header: str) -> None:
+    found = draft(repo(tmp_path, {"r.py": header + RETRIEVES}), python=sys.executable)
+
+    assert '# call = "r:Retriever().retrieve"' in found.manifest
+    said = "seems to have abstract methods left"
+    for text in (found.manifest, "\n".join(found.notes)):
+        line = next(line for line in text.splitlines() if said in line)
+        assert "lyra check" in line
+    assert any("won't load" in note for note in found.notes)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "class Retriever(Top):\n    def _search(self): ...\n",
+        "class Retriever(Top):\n    _search = shared\n",
+        "class Mixin:\n    def _search(self): ...\nclass Retriever(Mixin, Top):\n",
+    ],
+    ids=["a method", "an assignment", "a mixin"],
+)
+def test_an_abstract_method_that_is_written_somewhere_is_not_left(tmp_path: Path, body: str) -> None:
+    top = "class Top(ABC):\n    @abstractmethod\n    def _search(self): ...\n"
+
+    found = draft(repo(tmp_path, {"r.py": top + body + RETRIEVES}), python=sys.executable)
+
+    assert "abstract methods" not in found.manifest
+    assert load(found, tmp_path).stages["retrieve"].call == "r:Retriever().retrieve"
+
+
+def test_a_static_method_of_an_abstract_class_needs_nothing_built(tmp_path: Path) -> None:
+    text = "class Retriever(ABC):\n    @abstractmethod\n    def _x(self): ...\n    @staticmethod\n    def search(query): ..."
+
+    found = draft(repo(tmp_path, {"r.py": text}), python=sys.executable)
+
+    assert load(found, tmp_path).stages["retrieve"].call == "r:Retriever.search"
+
+
+# --- constructors, again ------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        "from pydantic.dataclasses import dataclass\n@dataclass\n",
+        "import pydantic\n@pydantic.dataclasses.dataclass\n",
+        "from pydantic import dataclasses\n@dataclasses.dataclass\n",
+    ],
+    ids=["from", "import", "module"],
+)
+def test_a_pydantic_dataclass_reads_the_annotated_default(tmp_path: Path, header: str) -> None:
+    source = header + "class Retriever:\n    top_k: Annotated[int, Field(default=5)]\n" + RETRIEVES
+
+    found = draft(repo(tmp_path, {"r.py": source}), python=sys.executable)
+
+    assert found.candidates["retrieve"][0].needs == ()
+    assert found.candidates["retrieve"][0].unread is None
+
+
+DATACLASS_PAIR = "@dataclass\nclass Base:\n    {base}\n@dataclass\nclass Retriever(Base):\n    top_k: int\n"
+MODEL_PAIR = "from pydantic import BaseModel\nclass Base(BaseModel):\n    top_k: int = 5\nclass Retriever(Base):\n    top_k: int\n"
+
+
+@pytest.mark.parametrize(
+    ("source", "needs"),
+    [
+        (DATACLASS_PAIR.format(base="top_k: int = 5"), ()),
+        (DATACLASS_PAIR.format(base="top_k: int"), ("top_k",)),
+        (MODEL_PAIR, ("top_k",)),
+        ("class Retriever:\n    def __init__(self, *, store, k=5): ...\n", ("store",)),
+        ("class Retriever(ABC):\n    def __init__(self, top_k=5, **kwargs): ...\n", ()),
+        ("class Retriever(abc.ABC, Generic[T]):\n    def __init__(self, *args): ...\n", ()),
+        # What a name was before the class line is what its base is.
+        ("from pkg.one import Base\nclass Retriever(Base):\n    pass\nBase = None\nclass Retriever(Base):\n", None),
+        ("from pkg.one import Base\nclass Retriever(Base):\n" + RETRIEVES + "Base = None\nclass Other:\n", ("one",)),
+    ],
+    ids=[
+        "redeclared over a default",
+        "redeclared over none",
+        "redeclared in a model",
+        "keyword only",
+        "kwargs under ABC",
+        "args under ABC and Generic",
+        "rebound before",
+        "rebound after",
+    ],
+)
+def test_what_the_source_says_about_a_constructor(tmp_path: Path, source: str, needs: tuple[str, ...] | None) -> None:
+    root = repo(tmp_path, {**TWO_BASES, "r.py": source + RETRIEVES})
+
+    best = draft(root, python=sys.executable).candidates["retrieve"]
+    ours = next(candidate for candidate in best if candidate.call == "r:Retriever().retrieve")
+
+    assert (
+        (ours.needs, ours.unread is None) == ((), False)
+        if needs is None
+        else (ours.needs, ours.unread) == (needs, None)
+    )
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "@registry.add\n@dataclass\nclass Base:\n    a: int\n@dataclass\nclass Retriever(Base):\n",
+        "from pydantic import BaseModel\nclass Base(BaseModel):\n    def __new__(cls): ...\nclass Retriever(Base):\n",
+    ],
+    ids=["dataclass", "pydantic"],
+)
+def test_a_doubt_about_a_base_reaches_the_fields_that_come_from_it(tmp_path: Path, source: str) -> None:
+    assert_unsure(tmp_path, {"r.py": source + RETRIEVES}, "lyra check")
+
+
+def test_every_claim_about_a_constructor_is_a_guess_that_names_the_test(tmp_path: Path) -> None:
+    files = {
+        "a.py": "class Retriever:\n    def __init__(self, config): ...\n    def retrieve(self, query): ...\n",
+        "b.py": "class Retriever:\n    def __init__(self, store): ...\n    def retrieve(self, query): ...\n",
+        "c.py": "class Reranker(Outside):\n    def rerank(self, query, documents): ...\n",
+    }
+
+    found = draft(repo(tmp_path, files), python=sys.executable)
+
+    claims = [line for line in [*found.manifest.splitlines(), *found.notes] if "Retriever()" in line and "need" in line]
+    claims += [line for line in [*found.manifest.splitlines(), *found.notes] if "Reranker() may" in line]
+    assert claims
+    assert all(("seems to need" in line or "may need" in line) and "lyra check" in line for line in claims)
+    assert "seems to need store" in next(line for line in found.manifest.splitlines() if "also possible" in line)
+
+
+def test_a_method_is_inherited_from_the_base_the_import_names(tmp_path: Path) -> None:
+    files = {
+        "a.py": "class Base:\n    def search(self, query): ...\n",
+        "b.py": "class Base:\n    pass\n",
+        "from_b.py": "from b import Base\nclass Plain(Base):\n    pass\n",
+        "from_a.py": "from a import Base as Root\nclass Store(Root):\n    pass\n",
+    }
+
+    said = "\n".join(draft(repo(tmp_path, files), python=sys.executable).notes)
+
+    assert "Store inherits search from Base" in said
+    assert "Plain inherits" not in said
+
+
+def test_a_src_layout_is_not_called_unscanned(tmp_path: Path) -> None:
+    files = {"src/rag/base.py": "class Base: ...\n", "src/rag/r.py": "from rag.base import Base\n" + SUB}
+
+    assert_unsure(tmp_path, files, "rag.base.Base")
+    found = draft(tmp_path / "target", python=sys.executable)
+    assert "isn't in the scanned files" not in found.manifest
+    assert "module path from the root" in found.manifest
+
+
+@pytest.mark.timeout(30)
+def test_a_very_long_chain_of_bases_does_not_hang(tmp_path: Path) -> None:
+    text = "class C0:\n    def search(self, query): ...\n"
+    text += "".join(f"class C{i}(C{i - 1}):\n    def search(self, query): ...\n" for i in range(1, 3000))
+
+    found = draft(repo(tmp_path, {"a.py": text}), python=sys.executable)
+
+    last = next(candidate for candidate in found.candidates["retrieve"] if candidate.class_name == "C2999")
+    assert last.unread and "too many" in last.unread

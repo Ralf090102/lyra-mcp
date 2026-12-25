@@ -28,6 +28,8 @@ MAX_BYTES = 1_000_000
 SKIPPED_FOLDERS = frozenset(("tests", "test", "docs", "doc", "examples", "example", "migrations"))
 UNWALKED_FOLDERS = frozenset(("venv", "env", "node_modules", "site-packages", "build", "dist", "__pycache__"))
 RUNNERS_UP = 3
+# How far up a class's bases are followed. Real chains are short, and each class walks its own.
+MAX_BASES = 50
 # Bases that put nothing into a constructor.
 EMPTY_BASES = frozenset(("object", "ABC", "Generic", "Protocol"))
 # Class decorators that leave the constructor as the class body shows it.
@@ -81,6 +83,7 @@ class Candidate:
     params: tuple[Parameter, ...]
     needs: tuple[str, ...] = ()  # what its constructor requires
     unread: str | None = None  # why the source doesn't settle what the constructor takes
+    abstract: tuple[str, ...] = ()  # abstract methods that seem to be left unwritten
 
 
 @dataclass(frozen=True)
@@ -93,7 +96,9 @@ class _Class:
     methods: frozenset[str]
     doubt: str | None  # why its body can't be taken for what its constructor is
     init: tuple[str, ...] | None  # what its own `__init__` requires; None: it has none
-    fields: tuple[tuple[str, bool, bool], ...]  # name, required in a dataclass, required in a pydantic model
+    fields: tuple[tuple[str, bool, bool, bool], ...]  # name, required in a dataclass, in a model, bare
+    written: frozenset[str]  # every name the body gives a value
+    abstract: frozenset[str]  # those it declares abstract
     is_dataclass: bool
     generates: bool  # a dataclass that writes `__init__`
 
@@ -139,6 +144,7 @@ def _takes_dicts(candidate: Candidate) -> int:
 # Candidates are compared by these rules in order; an earlier one outweighs all that follow.
 # A higher number is better. Equal candidates stay in file and line order.
 RULES: tuple[tuple[str, Callable[[Candidate], int]], ...] = (
+    ("has no abstract method left, so it can be built", lambda c: not c.abstract),
     ("takes the documents as Lyra sends them: dicts", _takes_dicts),
     ("has one of the kind's exact names", lambda c: c.function in NAMES[c.kind][0]),
     ("its class is named for the kind", lambda c: WORDS[c.kind] in (c.class_name or "")),
@@ -346,7 +352,7 @@ def _targets(node: ast.stmt) -> list[ast.expr]:
 
 def _doubt(node: ast.ClassDef) -> str | None:
     """What in the class itself keeps the source from saying how it is built."""
-    if any(word.arg == "metaclass" for word in node.keywords):
+    if any(word.arg == "metaclass" and _last_name(word.value) != "ABCMeta" for word in node.keywords):
         return "it has a metaclass"
     for decorator in node.decorator_list:
         if _last_name(decorator) not in KNOWN_DECORATORS:
@@ -372,35 +378,56 @@ def _doubt(node: ast.ClassDef) -> str | None:
             return "its `__init__` has only overload stubs"
         return f"its `__init__` is decorated with {name or 'an expression'}"
     forwards = (last.args.vararg or last.args.kwarg) and not _required_by(last)
-    if forwards and any(_dotted(base) != "object" for base in node.bases):
+    if forwards and any(_dotted(base).rpartition(".")[2] not in EMPTY_BASES for base in node.bases):
         return "its `__init__` passes its arguments on to a base"
     return None
 
 
-def _class(node: ast.ClassDef, module: str, file: str) -> _Class:
-    inits = [item for item in node.body if isinstance(item, ast.FunctionDef) and item.name == "__init__"]
-    fields = []
-    for item in node.body:
-        if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name) and _is_field(item.annotation):
-            required = _is_required(item.value)
-            fields.append((item.target.id, required, required and not _annotated_default(item.annotation)))
+def _from_pydantic(decorator: ast.expr, bound: dict[str, list[tuple[int, str, str]]]) -> bool:
+    """`pydantic.dataclasses.dataclass`, however it was imported."""
+    head, _, rest = _dotted(decorator.func if isinstance(decorator, ast.Call) else decorator).partition(".")
+    return any(
+        how == "import" and f"{imported}.{rest}".startswith("pydantic.") for _, how, imported in bound.get(head, ())
+    )
+
+
+def _class(node: ast.ClassDef, module: str, file: str, bound: dict[str, list[tuple[int, str, str]]]) -> _Class:
+    functions = [item for item in node.body if isinstance(item, _Function)]
+    inits = [item for item in functions if item.name == "__init__" and isinstance(item, ast.FunctionDef)]
     decorators = [decorator for decorator in node.decorator_list if _last_name(decorator) == "dataclass"]
+    pydantic = any(_from_pydantic(decorator, bound) for decorator in decorators)
     switched_off = any(
         word.arg == "init" and isinstance(word.value, ast.Constant) and not word.value.value
         for decorator in decorators
         if isinstance(decorator, ast.Call)
         for word in decorator.keywords
     )
+    fields = []
+    for item in node.body:
+        if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name) and _is_field(item.annotation):
+            required = _is_required(item.value)
+            in_model = required and not _annotated_default(item.annotation)
+            required = in_model if pydantic else required
+            fields.append((item.target.id, required, in_model, required and item.value is None))
+    written = {function.name for function in functions}
+    for statement, _ in _statements(node.body):
+        written.update(target.id for target in _targets(statement) if isinstance(target, ast.Name))
     return _Class(
         node.name,
         module,
         file,
         node.lineno,
         tuple(_dotted(base) for base in node.bases),
-        frozenset(item.name for item in node.body if isinstance(item, _Function)),
+        frozenset(function.name for function in functions),
         _doubt(node),
         _required_by(inits[-1]) if inits else None,
         tuple(fields),
+        frozenset(written),
+        frozenset(
+            function.name
+            for function in functions
+            if any(_last_name(decorator).startswith("abstract") for decorator in function.decorator_list)
+        ),
         bool(decorators),
         bool(decorators) and not switched_off,
     )
@@ -496,7 +523,7 @@ def _read(path: Path, file: str, module: str) -> _Source:
         warnings.simplefilter("ignore", SyntaxWarning)
         tree = ast.parse(path.read_bytes(), filename=file)
     bindings = _bindings(tree, module, file.endswith("__init__.py"))
-    classes = {node.name: _class(node, module, file) for node in tree.body if isinstance(node, ast.ClassDef)}
+    classes = {n.name: _class(n, module, file, bindings) for n in tree.body if isinstance(n, ast.ClassDef)}
     for name, found in classes.items():
         if any(line > found.line for line, _, _ in bindings[name]):
             classes[name] = replace(found, doubt="it is replaced or changed in code further down")
@@ -582,7 +609,7 @@ def _resolve(
         raise _Unsure(f"{dotted} is made or changed in code")
     full = f"{imported}.{rest}" if rest else imported
     where, _, name = full.rpartition(".")
-    if where not in modules or (where, name) in seen:
+    if where not in modules or (where, name) in seen or len(seen) > MAX_BASES:
         return full
     return _resolve(name, where, modules, seen=seen | {(where, name)})
 
@@ -602,10 +629,12 @@ def _lineage(built: _Class, modules: dict[str, _Module]) -> tuple[list[_Class], 
         if len(real) > 1:
             return chain, False, "it has more than one base class"
         base = real[0]
+        if len(chain) > MAX_BASES:
+            return chain, False, "it has too many bases above it to follow"
         if isinstance(base, str):
             if base.startswith("pydantic.") and base.endswith(".BaseModel"):
                 return chain, True, None
-            return chain, False, f"its base {base} isn't in the scanned files"
+            return chain, False, f"its base {base} doesn't match a module path from the root"
         if base in chain:
             return chain, False, "its bases go in a circle"
         chain.append(base)
@@ -627,33 +656,63 @@ def _constructor(built: _Class, modules: dict[str, _Module]) -> tuple[tuple[str,
             fields: dict[str, bool] = {}
             for ancestor in reversed(above):
                 if ancestor.is_dataclass or model:
-                    for name, in_dataclass, in_model in ancestor.fields:
-                        fields[name] = in_model if model else in_dataclass
+                    for name, in_dataclass, in_model, bare in ancestor.fields:
+                        if model:
+                            fields[name] = in_model
+                        elif not (bare and name in fields):  # the inherited class attribute is its default
+                            fields[name] = in_dataclass
             needs = tuple(name for name, required in fields.items() if required and not (model and name[0] == "_"))
             return needs, None
     return (), stopped
 
 
-def _inherited(classes: list[_Class], candidates: dict[StageKind, list[Candidate]]) -> Iterator[str]:
+def _follow(dotted: str, current: _Class, modules: dict[str, _Module]) -> _Class | str | None:
+    """`_resolve` for one of a class's bases; None when the source doesn't say which it is."""
+    try:
+        return _resolve(dotted, current.module, modules, current.line)
+    except _Unsure:
+        return None
+
+
+def _left_abstract(built: _Class, modules: dict[str, _Module]) -> tuple[str, ...]:
+    """Abstract methods that no class reached from this one writes. Bases that can't be followed are left out."""
+    family = [built]
+    for current in family:  # grows while it is walked
+        if len(family) > MAX_BASES:
+            break
+        for dotted in current.bases:
+            base = _follow(dotted, current, modules)
+            if isinstance(base, _Class) and base not in family:
+                family.append(base)
+    declared = set().union(*(found.abstract for found in family))
+    written = set().union(*(found.written - found.abstract for found in family))
+    return tuple(sorted(declared - written))
+
+
+def _inherited(modules: dict[str, _Module], candidates: dict[StageKind, list[Candidate]]) -> Iterator[str]:
     """Methods a class only gets from a base: said, not followed."""
+    classes = [found for module in modules.values() for found in module.classes.values()]
     defined = {found.name for found in classes}
+    drafted: dict[tuple[StageKind, str, str | None], set[str]] = {}
+    for kind, ranked in candidates.items():
+        for candidate in ranked:
+            drafted.setdefault((kind, candidate.file, candidate.class_name), set()).add(candidate.function)
     for found in classes:
-        for base in (dotted.rpartition(".")[2] for dotted in found.bases):
+        where = f"{found.file}:{found.line}: {found.name}"
+        for dotted in found.bases:
+            base = _follow(dotted, found, modules)
             for kind in KINDS:
-                theirs = sorted({c.function for c in candidates[kind] if c.class_name == base} - found.methods)
-                if theirs:
-                    yield (
-                        f"{found.file}:{found.line}: {found.name} inherits {', '.join(theirs)} from {base}; "
-                        "an inherited method isn't drafted"
-                    )
+                if isinstance(base, _Class):
+                    theirs = sorted(drafted.get((kind, base.file, base.name), set()) - found.methods)
+                    if theirs:
+                        yield f"{where} inherits {', '.join(theirs)} from {base.name}; an inherited method isn't drafted"
+                    continue
+                name = (base or dotted).rpartition(".")[2]
                 word = WORDS[kind]
                 # A base from a library, named for the kind, as its class is.
-                if base not in defined and word in base and word in found.name:
-                    if not any(c.class_name == found.name for c in candidates[kind]):
-                        yield (
-                            f"{found.file}:{found.line}: {found.name} has no {kind} method of its own; "
-                            f"what it inherits from {base} isn't followed"
-                        )
+                if (base or name not in defined) and word in name and word in found.name:
+                    if (kind, found.file, found.name) not in drafted:
+                        yield f"{where} has no {kind} method of its own; what it inherits from {name} isn't followed"
 
 
 def _candidates(root: Path, notes: list[str]) -> dict[StageKind, list[Candidate]]:
@@ -665,10 +724,11 @@ def _candidates(root: Path, notes: list[str]) -> dict[StageKind, list[Candidate]
         for candidate, built in source.found:
             if built:
                 needs, unread = _constructor(built, modules)
-                candidate = replace(candidate, needs=needs, unread=unread)
+                left = _left_abstract(built, modules)
+                candidate = replace(candidate, needs=needs, unread=unread, abstract=left)
             by_call[candidate.kind, candidate.call] = candidate
     ranked = {kind: sorted((c for (of, _), c in by_call.items() if of == kind), key=_rank) for kind in KINDS}
-    notes += _inherited([found for source in sources for found in source.module.classes.values()], ranked)
+    notes += _inherited(modules, ranked)
     return ranked
 
 
@@ -731,20 +791,35 @@ def _section(kind: StageKind, ranked: list[Candidate], notes: list[str]) -> tupl
         lines.append(_comment(f"check {flagged}: it can change the shape of the result"))
         notes.append(f"{kind}: check {flagged} of {best.call}; it can change the shape of the result")
     stage = _stage(best)
+    built = f"{best.class_name}()"
     if best.unread:
-        why = f"{best.class_name}() may need arguments: its constructor couldn't be read, since {best.unread}"
+        why = (
+            f"{built} may need arguments: its constructor couldn't be read, since {best.unread}; `lyra check` will tell"
+        )
         lines.append(_comment(why))
         notes.append(f"{kind}: {best.call}: {why}")
+    blockers = []
+    if best.abstract:
+        left = ", ".join(best.abstract)
+        blockers.append(f"{built} seems to have abstract methods left ({left}), so this likely takes a hook")
     if best.needs:
-        why = f"{best.class_name}() needs {', '.join(best.needs)}, so this takes a hook"
+        blockers.append(f"{built} seems to need {', '.join(best.needs)}, so this likely takes a hook")
+    for blocker in blockers:
+        why = f"{blocker}; `lyra check` is the test"
         lines.append(_comment(why))
         notes.append(f"{kind}: {best.call} ({best.file}:{best.line}) is commented out: {why}")
+    if blockers:
         stage = [_comment(line.removeprefix("# ")) for line in stage]
     lines += stage
     for other in rest[:RUNNERS_UP]:
-        needs = f", needs {', '.join(other.needs)} to be built" if other.needs else ""
-        lines.append(_comment(f"also possible: {other.call} ({other.file}:{other.line}){needs}"))
-    return lines, not best.needs
+        guesses = []
+        if other.abstract:
+            guesses.append("seems to have abstract methods left")
+        if other.needs:
+            guesses.append(f"seems to need {', '.join(other.needs)} to be built")
+        guess = f", {' and '.join(guesses)}; `lyra check` is the test" if guesses else ""
+        lines.append(_comment(f"also possible: {other.call} ({other.file}:{other.line}){guess}"))
+    return lines, not blockers
 
 
 TEMPLATE = """
