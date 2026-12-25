@@ -332,12 +332,20 @@ def _dotted(node: ast.expr) -> str:
     return node.id if isinstance(node, ast.Name) else ""
 
 
+def _is_false_on_import(test: ast.expr) -> bool:
+    """`if TYPE_CHECKING:` and `if __name__ == "__main__":`"""
+    if isinstance(test, ast.Compare):
+        return _last_name(test.left) == "__name__" and isinstance(test.ops[0], ast.Eq)
+    return _last_name(test) == "TYPE_CHECKING"
+
+
 def _statements(body: list[ast.stmt], top: bool = True) -> Iterator[tuple[ast.stmt, bool]]:
     """Every statement that runs with this body, and whether it always does: `if`, `try` and the like don't."""
     for node in body:
         yield node, top
         if not isinstance(node, _Function | ast.ClassDef):
-            for inner in ("body", "orelse", "finalbody"):
+            not_imported = isinstance(node, ast.If) and _is_false_on_import(node.test)
+            for inner in ("orelse",) if not_imported else ("body", "orelse", "finalbody"):
                 yield from _statements(getattr(node, inner, []), False)
             for part in (*getattr(node, "handlers", ()), *getattr(node, "cases", ())):
                 yield from _statements(part.body, False)
@@ -531,9 +539,7 @@ def _read(path: Path, file: str, module: str) -> _Source:
         if any(line > found.line for line, _, _ in bindings[name]):
             classes[name] = replace(found, doubt="it is replaced or changed in code further down")
     source = _Source(module, _Module(classes, bindings), [], [])
-    # Of several under one name, as in `if` and `else`, the last one stands for all.
-    definitions = {definition[0]: definition for definition in _definitions(tree, module)}
-    for call, function, owner, bound in definitions.values():
+    for call, function, owner, bound in _definitions(tree, module):
         for kind in _kinds(function.name):
             params = _parameters(function, bound)
             named = tuple(param for param in params if not param.positional_only)

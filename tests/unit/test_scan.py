@@ -193,6 +193,39 @@ class Generator:
     assert "also possible" not in found.manifest
 
 
+@pytest.mark.parametrize(
+    "source",
+    [
+        "def retrieve(query): ...\nif fast:\n    def retrieve(*args, **kwargs): ...\n",
+        "try:\n    def retrieve(query): ...\nexcept ImportError:\n    def retrieve(*args, **kwargs): ...\n",
+        "@overload\ndef retrieve(query: str): ...\ndef retrieve(*args, **kwargs): ...\n",
+        "try:\n    class R:\n        def retrieve(self, query): ...\nexcept ImportError:\n"
+        "    class R:\n        def retrieve(self, *args, **kwargs): ...\n",
+    ],
+    ids=["if", "try", "overload", "class"],
+)
+def test_a_stand_in_does_not_hide_the_real_definition(tmp_path: Path, source: str) -> None:
+    found = draft(repo(tmp_path, {"r.py": source}), python=sys.executable)
+
+    [candidate] = found.candidates["retrieve"]
+    assert candidate.call in ("r:retrieve", "r:R().retrieve") and candidate.call in found.manifest
+
+
+def test_what_an_import_does_not_define_is_no_candidate(tmp_path: Path) -> None:
+    source = """
+if TYPE_CHECKING:
+    def retrieve(query): ...
+if __name__ == "__main__":
+    def retrieve(query): ...
+else:
+    def invoke(query): ...
+def search(query): ...
+"""
+    found = draft(repo(tmp_path, {"r.py": source}), python=sys.executable)
+
+    assert {candidate.call for candidate in found.candidates["retrieve"]} == {"r:invoke", "r:search"}
+
+
 def test_the_list_of_runners_up_says_how_many_it_leaves_out(tmp_path: Path) -> None:
     source = "\n".join(f"def similarity_search_{number}(query): ..." for number in range(60))
 
