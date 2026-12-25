@@ -27,5 +27,5 @@ class HttpConnector:
     def worker_id(self) -> int | None:
         raise NotImplementedError
 
-    def stop(self, *, after_current_call: bool = False) -> bool:
+    def stop(self) -> bool:
         raise NotImplementedError

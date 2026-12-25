@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import subprocess
 import sys
 from dataclasses import asdict, dataclass, field
@@ -298,6 +299,16 @@ def test_an_id_too_long_to_write_is_replaced() -> None:
     mapping, _ = detect("retrieve", [{"text": "a", "id": HUGE}])
     data, _ = apply("retrieve", [{"text": "a", "id": HUGE}], mapping)
     assert len(data["documents"][0]["id"]) == 16
+
+
+def test_a_set_of_strings_comes_out_in_one_order() -> None:
+    """Its own order differs between processes, and a default that is a set would look changed after each restart."""
+    code = "from lyra.worker.shape import to_json_safe; print(to_json_safe({'pdf', 'txt', 'md', 'html', 'csv'}))"
+    runs = [
+        subprocess.run([sys.executable, "-c", code], env={**os.environ, "PYTHONHASHSEED": seed}, capture_output=True)
+        for seed in ("1", "2")
+    ]
+    assert runs[0].stdout == runs[1].stdout != b""
 
 
 def test_json_safe_text_of_an_object_is_the_same_twice() -> None:

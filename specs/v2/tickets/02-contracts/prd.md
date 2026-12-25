@@ -146,7 +146,7 @@ class Connector(Protocol):
     def call(self, stage: Stage, input: dict[str, Any], args: dict[str, Any], mapping: Mapping, detect: bool) -> StageOutput: ...
     def state(self) -> Literal["stopped", "running", "busy"]: ...   # HTTP is always "running"
     def worker_id(self) -> int | None: ...   # changes whenever a new worker process starts; HTTP: constant
-    def stop(self, *, after_current_call: bool = False) -> bool: ...   # whether something was running
+    def stop(self) -> bool: ...   # for good: waiting and later calls get a WorkerError; whether something was running; never raises
 
 ConnectorFactory = Callable[[Manifest], Connector]
 ```

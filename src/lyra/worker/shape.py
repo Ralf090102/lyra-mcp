@@ -363,7 +363,9 @@ def _safe(value: Any, depth: int) -> Any:
         return _text(value) if not isinstance(value, (dict, list, tuple, set)) else "..."
     if isinstance(value, dict):
         return {_utf8(str(key)): to_json_safe(item, depth + 1) for key, item in list(value.items())}
-    if isinstance(value, (list, tuple, set, frozenset)):
+    if isinstance(value, (set, frozenset)):  # in an order that is the same in every process
+        return sorted((to_json_safe(item, depth + 1) for item in value), key=repr)
+    if isinstance(value, (list, tuple)):
         return [to_json_safe(item, depth + 1) for item in list(value)]
     number = _plain_number(value)
     if number is not value:
