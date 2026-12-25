@@ -7,8 +7,9 @@ import os
 import queue
 import sys
 import threading
+import traceback
 from types import ModuleType
-from typing import Any, BinaryIO, Dict, Tuple
+from typing import Any, BinaryIO, Callable, Dict, List, Tuple
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -20,37 +21,77 @@ def load(name: str, path: str) -> ModuleType:
         assert spec and spec.loader
         module = importlib.util.module_from_spec(spec)
         sys.modules[name] = module
-        spec.loader.exec_module(module)
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            del sys.modules[name]  # so that the next request tries again
+            raise
     return sys.modules[name]
 
 
 class Worker:
+    """Turns request lines into reply lines."""
+
     def __init__(self) -> None:
         self.shape = load("_lyra_shape", os.path.join(HERE, "shape.py"))
         self.resolve = load("_lyra_resolve", os.path.join(HERE, "resolve.py"))
+        self.kept: Dict[str, Any] = {}  # what the `()` in a call built
+
+    def enter(self, phase: str) -> None:
+        self.phase = phase
 
     def answer(self, line: bytes) -> bytes:
-        request = json.loads(line)
-        data = {"describe": self.describe, "call": self.call}[request["op"]](request)
-        return json.dumps({"id": request["id"], "ok": True, "data": data}).encode() + b"\n"
+        reply: Dict[str, Any] = {"id": None, "ok": True}
+        self.enter("resolve")
+        self.params: List[Dict[str, Any]] = []
+        try:
+            request = json.loads(line)
+            reply["id"] = request["id"]
+            reply["data"] = {"describe": self.describe, "call": self.call}[request["op"]](request)
+            return encode(reply)
+        except KeyboardInterrupt:
+            raise
+        except BaseException as error:  # noqa: BLE001 - the target's error, `sys.exit()` included, is the answer
+            return encode({"id": reply["id"], "ok": False, "error": self.error(error)})
 
-    def function(self, stage: Dict[str, Any]) -> Any:
+    def error(self, error: BaseException) -> Dict[str, Any]:
+        trace = "".join(traceback.format_exception(type(error), error, error.__traceback__))
+        told = {"phase": self.phase, "type": type(error).__name__, "message": str(error), "traceback": trace[-2000:]}
+        if self.phase == "bind":
+            told["params"] = self.params
+        return told
+
+    def function(self, stage: Dict[str, Any]) -> Tuple[Callable[..., Any], inspect.Signature]:
+        self.enter("import")
         name = stage["call"].partition(":")[0]
         module = load("_lyra_hooks", stage["hooks"]) if name == "hooks" else importlib.import_module(name)
-        return self.resolve.walk(module, stage["call"])
+        function = self.resolve.walk(module, stage["call"], self.kept, self.enter)
+        return function, self.resolve.signature(function, stage)
 
     def describe(self, request: Dict[str, Any]) -> Any:
-        stage = request["stage"]
-        return self.resolve.describe(inspect.signature(self.function(stage)), stage["input"])
+        _, signature = self.function(request["stage"])
+        return self.shape.to_json_safe(self.resolve.describe(signature, request["stage"]["input"]))
 
     def call(self, request: Dict[str, Any]) -> Dict[str, Any]:
         stage = request["stage"]
-        function = self.function(stage)
+        function, signature = self.function(stage)
+        self.enter("bind")
         arguments = {stage["input"][name]: value for name, value in request["input"].items()}
-        result = function(**arguments, **request["args"])
+        arguments.update(request["args"])
+        misfit = self.resolve.misfit(signature, arguments)
+        if misfit:
+            self.params = self.shape.to_json_safe(self.resolve.describe(signature, stage["input"]))["params"]
+            raise TypeError(f"{stage['call']} {misfit}")
+        self.enter("call")
+        result = function(**arguments)
+        self.enter("shape")
         mapping, warnings = self.shape.detect(stage["kind"], result, request["mapping"])
         data, more = self.shape.apply(stage["kind"], result, mapping)
         return {**data, "mapping": mapping, "warnings": warnings + more}
+
+
+def encode(message: Dict[str, Any]) -> bytes:
+    return json.dumps(message).encode() + b"\n"
 
 
 def take_pipes() -> Tuple[BinaryIO, BinaryIO]:
@@ -82,7 +123,7 @@ def main() -> None:
     worker = Worker()
     lines: "queue.SimpleQueue[bytes]" = queue.SimpleQueue()
     threading.Thread(target=read, args=(requests, lines), daemon=True).start()
-    line = json.dumps({"ready": True, "python": ".".join(map(str, sys.version_info[:3]))}).encode() + b"\n"
+    line = encode({"ready": True, "python": sys.version.split()[0]})
     while True:
         replies.write(line)
         replies.flush()

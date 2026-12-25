@@ -19,7 +19,7 @@ from typing import Any
 import pytest
 
 from lyra.manifest import Manifest, load_manifest
-from lyra.models import StageDescription
+from lyra.models import Param, StageDescription
 from tests.toy import make_home
 
 pytestmark = pytest.mark.worker_compat
@@ -240,3 +240,120 @@ def wait_for(file: Path) -> None:
             return
         time.sleep(0.05)
     pytest.fail(f"{file.name} never appeared")
+
+
+def test_one_process_survives_every_kind_of_failure(start: Start, tmp_path: Path) -> None:
+    """D2 and D4: the cause reaches the caller, and the loaded models stay."""
+    counter = tmp_path / "counter"
+    worker = start(COUNTER=str(counter), MODEL_FILE=str(tmp_path / "missing"))
+    good = {"input": {"query": "hi"}}
+
+    error = worker.bad("call", "failing_import:search", **good)
+    assert (error["phase"], error["type"], error["message"]) == ("import", "ImportError", "no module named torch_xyz")
+    assert "failing_import.py" in error["traceback"]
+
+    error = worker.bad("call", "rag:NeedsConfig().query", **good)
+    assert (error["phase"], error["type"]) == ("construct", "TypeError")
+    assert "config" in error["message"]
+
+    error = worker.bad("call", "rag:Retriever().query", **good, args={"enable_timing": True})
+    assert (error["phase"], error["type"]) == ("bind", "TypeError")
+
+    error = worker.bad("call", "rag:Retriever().query", **good, args={"way": "raise"})
+    assert (error["phase"], error["type"]) == ("call", "LookupError")
+    assert error["message"] == "the index is empty: 日本語"
+
+    data = worker.good("call", "rag:Retriever().query", **good, args={"way": "datetime"})
+    assert data["documents"][0]["metadata"] == {"when": "2026-12-25T12:00:00"}
+
+    error = worker.bad("call", "rag:Retriever().query", **good, args={"way": "exit"})
+    assert (error["phase"], error["type"], error["message"]) == ("call", "SystemExit", "3")
+
+    assert contents(worker.good("call", "rag:Retriever().query", **good)) == ["hi"]
+    assert counter.read_text().splitlines() == ["build"]
+
+
+def test_a_bind_error_names_what_does_not_fit_and_lists_what_does(start: Start, tmp_path: Path) -> None:
+    """D9: both removed parameters at once, and a renamed input."""
+    worker = start(COUNTER=str(tmp_path / "counter"))
+    args = {"enable_timing": True, "formatted": False}
+    error = worker.bad("call", "rag:Retriever().query", input={"query": "hi"}, takes={"query": "text"}, args=args)
+    assert error["phase"] == "bind"
+    assert error["message"] == (
+        "rag:Retriever().query has no parameter 'text', 'enable_timing', 'formatted' and needs 'query'"
+    )
+    assert [Param.model_validate(param).name for param in error["params"]] == ["query", "way", "metadata"]
+
+
+@pytest.mark.parametrize(
+    ("call", "phase", "words"),
+    [
+        ("no_such_module:search", "import", "no_such_module"),
+        ("rag:Retreiver().query", "resolve", "Retreiver"),
+        ("rag:Retriever().ask", "resolve", "ask"),
+        ("rag:WAYS", "resolve", "rag:WAYS can't be called: it is a dict"),
+        ("rag:WAYS().query", "resolve", "rag:WAYS can't be called: it is a dict"),
+        ("odd_signatures:unreadable", "resolve", "hook"),
+        ("odd_signatures:positional", "resolve", "hook"),
+    ],
+)
+@pytest.mark.parametrize("op", ["describe", "call"])
+def test_a_call_that_leads_nowhere(start: Start, tmp_path: Path, op: str, call: str, phase: str, words: str) -> None:
+    error = start(COUNTER=str(tmp_path / "counter")).bad(op, call, input={"query": "hi"})
+    assert error["phase"] == phase and words in error["message"], error
+
+
+def test_describe_gives_types_as_text_and_defaults_as_json(start: Start) -> None:
+    data = start().good("describe", "odd_signatures:annotated", takes={"query": "query"})
+    assert [(param["name"], param["type"], param["required"], param["default"]) for param in data["params"]] == [
+        ("query", "str", True, None),
+        ("limit", "Optional[int]", False, None),
+        ("since", "datetime.date", False, "2026-01-01"),
+        ("untyped", "Any", False, "<object object>"),
+        ("fast", "bool", False, True),
+    ]
+    assert data["accepts_extra"]
+
+
+def test_describe_copes_with_types_that_have_no_name(start: Start) -> None:
+    worker = start()
+    types = [
+        param["type"]
+        for name in ("injected", "lazy")
+        for param in worker.good("describe", f"odd_signatures:{name}")["params"]
+    ]
+    assert types[0] == types[2] == "str" and types[3] == "Index"
+    assert "Annotated[str, " in types[1] and " at 0x" not in types[1]
+
+
+def test_describe_leaves_self_out(start: Start, tmp_path: Path) -> None:
+    data = start(COUNTER=str(tmp_path / "counter")).good("describe", "rag:Retriever.warm")
+    assert [param["name"] for param in data["params"]] == ["query"]
+
+
+def test_extra_arguments_reach_a_function_that_accepts_them(start: Start) -> None:
+    data = start().good("call", "odd_signatures:annotated", input={"query": "hi"}, args={"verbose": 1})
+    assert contents(data) == ["hi", "verbose"]
+
+
+def test_functions_of_one_object_share_it(start: Start, tmp_path: Path) -> None:
+    counter = tmp_path / "counter"
+    worker = start(COUNTER=str(counter))
+    worker.good("describe", "rag:Retriever().warm")
+    worker.good("call", "rag:Retriever().warm", input={"query": "hi"})
+    worker.good("call", "rag:Retriever().query", input={"query": "hi"})
+    assert counter.read_text().splitlines() == ["build"]
+
+
+def test_what_failed_to_load_is_tried_again(start: Start, tmp_path: Path) -> None:
+    counter, model = tmp_path / "counter", tmp_path / "model"
+    hooks = tmp_path / "hooks.py"
+    hooks.write_text("from failing_import import search", encoding="utf-8")
+    calls = {"failing_import:search": "import", "hooks:search": "import", "rag:NeedsModel().query": "construct"}
+    worker = start(COUNTER=str(counter), MODEL_FILE=str(model))
+    for call, phase in calls.items():
+        assert worker.bad("call", call, hooks=str(hooks), input={"query": "hi"})["phase"] == phase
+    model.touch()
+    for call in calls:
+        assert contents(worker.good("call", call, hooks=str(hooks), input={"query": "hi"})) == ["hi"]
+    assert counter.read_text().splitlines() == ["try", "try"]
