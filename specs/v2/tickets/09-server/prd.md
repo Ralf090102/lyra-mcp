@@ -18,7 +18,8 @@
 5. **Starting never fails because of a manifest.** With no projects, or only broken ones, the server starts and `list_projects` says what to do (`lyra init <repo>`).
 6. All workers stop when the session ends, a running call included. Tools are async and run the engine through `anyio.to_thread.run_sync(..., abandon_on_cancel=True)`: with plain sync tools, the SDK's shutdown waits for the running call, up to its full time limit.
 7. Every tool returns a typed model with named fields, so its output schema means something.
-8. Tool descriptions are written for a model that has never seen Lyra: what to call first, what `documents_from` is for, that a cold call can take minutes.
+8. No engine call runs on the main thread or the event loop's thread (06).
+9. Tool descriptions are written for a model that has never seen Lyra: what to call first, what `documents_from` is for, that a cold call can take minutes.
 
 ## Decisions
 - `run_stage` and `run_pipeline` carry `read_only_hint=False`, since Lyra can't know what a target does. `list_projects` and `describe_stage` are read-only.
