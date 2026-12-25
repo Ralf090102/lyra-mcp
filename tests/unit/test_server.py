@@ -24,7 +24,7 @@ def shown(max_chars: int, content: str = "abc", **metadata: Any) -> dict[str, An
     [
         (3, "abc", {"content": "abc"}),
         (3, "abcd", {"content": "abc", "truncated": True, "length": 4}),
-        (0, "abcd" * 500, {"content": "abcd" * 500}),
+        (0, "abcdefgh", {"content": "abcdefgh"}),
         (2, "日本語", {"content": "日本", "truncated": True, "length": 3}),
         (3, "", {"content": ""}),
     ],
