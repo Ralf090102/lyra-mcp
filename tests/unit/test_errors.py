@@ -20,3 +20,9 @@ def test_a_timeout_says_whether_the_stage_ran() -> None:
     waiting, running = str(errors.StageTimeout(3.0, 0)), str(errors.StageTimeout(0, 61.0))
     assert "busy" in waiting and "nothing was run" in waiting
     assert "61.0 s" in running and "cold" in running
+
+
+def test_a_timeout_of_a_service_doesnt_claim_that_a_worker_was_ended() -> None:
+    text = str(errors.StageTimeout(0, 61.0, worker_ended=False))
+    assert "61.0 s" in text and "may still be working" in text
+    assert "worker" not in text and "cold" not in text

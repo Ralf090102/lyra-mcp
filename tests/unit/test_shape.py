@@ -4,16 +4,20 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import subprocess
 import sys
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from uuid import UUID
 
 import pytest
 
+from lyra.models import StageOutput
 from lyra.worker import shape
 from lyra.worker.shape import ShapeMismatch, apply, detect, to_json_safe
 
@@ -247,11 +251,72 @@ def test_json_safe_never_raises_and_always_dumps() -> None:
     assert safe["data"]["doc"]["page_content"] == "x"
 
 
+HUGE = 10**5000  # json refuses to write it, and 10**400 fits no float
+
+
+@pytest.mark.parametrize(
+    ("kind", "result", "expected"),
+    [
+        ("retrieve", [{"text": "a", "id": "1", "score": 10**400}], {"score": None}),
+        ("retrieve", [{"text": "a", "id": "1", "metadata": {"n": HUGE}}], {"metadata": {"n": None}}),
+        ("retrieve", [{"text": "a\ud800b", "id": "1"}], {"content": "a?b"}),
+        ("retrieve", [{"text": "a", "id": "x\ud800"}], {"id": "x?"}),
+        ("retrieve", [{"text": "a", "metadata": {"k\udce9": "v\udce9"}}], {"metadata": {"k?": "v?"}}),
+        ("generate", {"answer": "x\ud83d"}, {"answer": "x?"}),
+        ("evaluate", {"a": 10**400, "b": Decimal("1e400"), "c": 1}, {"scores": {"a": None, "b": None, "c": 1}}),
+    ],
+)
+def test_what_json_or_utf8_cannot_hold(kind: str, result: Any, expected: dict[str, Any]) -> None:
+    """Text taken from PDFs often holds half a surrogate pair, which can't be sent to a client."""
+    mapping, _ = detect(kind, result)
+    data, _ = apply(kind, result, mapping)
+    output = StageOutput.model_validate({**data, "mapping": mapping, "seconds": 1, "cold": False})
+    json.loads(output.model_dump_json())
+    seen = data["documents"][0] if kind == "retrieve" else data
+    assert {key: seen[key] for key in expected} == expected
+
+
+def test_a_database_row_with_decimal_and_uuid_values() -> None:
+    key = UUID("12345678-1234-5678-1234-567812345678")
+    row = {"id": key, "text": "a", "score": Decimal("0.9"), "metadata": {"owner": key}}
+    assert read("retrieve", [row])["documents"][0] == {
+        "id": str(key),
+        "content": "a",
+        "score": 0.9,
+        "metadata": {"owner": str(key)},
+    }
+
+
+@pytest.mark.parametrize("key", ["\u00b2", "9" * 5000, "\u0663"])
+def test_a_key_that_only_looks_like_a_position(key: str) -> None:
+    """str.isdigit() accepts more than int() does."""
+    assert read("retrieve", {key: 1, "results": [{"content": "a"}]})["documents"][0]["content"] == "a"
+    with pytest.raises(ShapeMismatch):
+        apply("retrieve", [["a"]], {"documents": key})
+
+
+def test_an_id_too_long_to_write_is_replaced() -> None:
+    mapping, _ = detect("retrieve", [{"text": "a", "id": HUGE}])
+    data, _ = apply("retrieve", [{"text": "a", "id": HUGE}], mapping)
+    assert len(data["documents"][0]["id"]) == 16
+
+
+def test_a_set_of_strings_comes_out_in_one_order() -> None:
+    """Its own order differs between processes, and a default that is a set would look changed after each restart."""
+    code = "from lyra.worker.shape import to_json_safe; print(to_json_safe({'pdf', 'txt', 'md', 'html', 'csv'}))"
+    runs = [
+        subprocess.run([sys.executable, "-c", code], env={**os.environ, "PYTHONHASHSEED": seed}, capture_output=True)
+        for seed in ("1", "2")
+    ]
+    assert runs[0].stdout == runs[1].stdout != b""
+
+
 def test_json_safe_text_of_an_object_is_the_same_twice() -> None:
     """A default like `object()` is stored in the lock; its memory address must not look like a change."""
     assert to_json_safe(object()) == to_json_safe(object())
 
 
+@pytest.mark.frameworks
 def test_numpy_values() -> None:
     numpy = pytest.importorskip("numpy")
     assert to_json_safe({"a": numpy.float32(0.5), "b": numpy.arange(3)}) == {"a": 0.5, "b": [0, 1, 2]}
