@@ -281,9 +281,11 @@ def test_a_new_result_shape_is_recorded_by_the_next_check(tmp_path: Path, toy: P
     assert entry(home, "retrieve")["mapping"]["documents"] == "found"
     assert 'documents = "found"' in done.stdout
 
+    edit(toy / "toy" / "search.py", ("self.content = content", 'self.content, self.text = content, "a title"'))
     (home / "locks" / "toy.json").write_text("{", encoding="utf-8")
     unread = lyra(home, "check")
     assert unread.returncode == 0 and "can't be read" in unread.stdout
+    assert "warning: content is read from" in unread.stdout
     assert set(statuses(home).values()) == {"checked"}
 
 
@@ -385,19 +387,18 @@ def test_a_manifest_removed_during_its_check_does_not_stop_the_others(waiting: W
     assert statuses(waiting.home, "later") == {"find": "checked"} and not any(map(exists, workers))
 
 
-@pytest.mark.parametrize("edited_during", ["import", "call"])
-def test_a_stage_edited_during_its_check_is_not_recorded(waiting: Waiting, edited_during: str) -> None:
-    """An entry with one version's parameters and another's result would pass for a proof of both."""
+def check_while_edited(waiting: Waiting, waits_in: str) -> tuple[int, str]:
+    """`lyra check`, during which the stage gets another function. The first one waits in its import or its call."""
     wait = f'find("", {str(waiting.pids)!r}, {str(waiting.go)!r})'
     code = f"""from target import find
 
 def first(query):
-    {wait if edited_during == "call" else "pass"}
+    {wait if waits_in == "call" else "pass"}
     return [{{"id": "1", "content": "a"}}]
 
 def second(query, extra=0): return [{{"id": "1", "content": "a"}}]
 
-{wait if edited_during == "import" else ""}
+{wait if waits_in == "import" else ""}
 """
     (waiting.go.parent / "slow.py").write_text(code, encoding="utf-8")
     edit(waiting.manifest, ("target:find", "slow:first"), ("args = {", "# args = {"))
@@ -405,10 +406,37 @@ def second(query, extra=0): return [{{"id": "1", "content": "a"}}]
     edit(waiting.manifest, ("slow:first", "slow:second"))
     waiting.go.touch()
     out, _ = process.communicate(timeout=50)
-    assert process.returncode == 1 and "its parameters changed during the check" in out
+    return process.returncode, out
+
+
+def test_a_stage_edited_before_its_call_is_not_recorded(waiting: Waiting) -> None:
+    """An entry with one version's parameters and another's result would pass for a proof of both."""
+    code, out = check_while_edited(waiting, "import")
+    assert code == 1 and "edited during the check" in out
     assert statuses(waiting.home, "demo") == {"find": "unchecked"}
     assert lyra(waiting.home, "check").returncode == 0
     assert lyra(waiting.home, "check", "--signatures").returncode == 0
+
+
+def test_a_stage_edited_during_its_call_is_recorded_as_it_ran(waiting: Waiting) -> None:
+    code, out = check_while_edited(waiting, "call")
+    assert code == 0, out
+    assert statuses(waiting.home, "demo") == {"find": "stale"}
+    changed = lyra(waiting.home, "check", "--signatures")
+    assert changed.returncode == 1 and "`extra` is new" in changed.stdout
+    assert lyra(waiting.home, "check").returncode == 0
+    assert lyra(waiting.home, "check", "--signatures").returncode == 0
+
+
+def test_a_function_that_changes_its_own_default_can_be_checked(tmp_path: Path, toy: Path) -> None:
+    home = make_home(tmp_path, toy)
+    source = toy / "toy" / "search.py"
+    edit(source, ("formatted: bool = False)", "formatted: bool = False, seen: list[str] = [])"))
+    edit(source, ('count("query")', 'count("query")\n        seen.append(query_text)'))
+    done = lyra(home, "check", "--stage", "retrieve")
+    assert done.returncode == 0, done.stdout
+    same = lyra(home, "check", "--stage", "retrieve", "--signatures")
+    assert same.returncode == 0, same.stdout
 
 
 def test_a_traceback_is_shown_when_it_leads_into_the_target(tmp_path: Path, toy: Path) -> None:
@@ -433,12 +461,14 @@ def test_names_that_do_not_exist(tmp_path: Path) -> None:
     assert project.returncode == 2 and "unknown project 'tyo'. Known: toy" in project.stderr
     stage = lyra(home, "check", "--stage", "rrank")
     assert stage.returncode == 2 and "'rrank'. Known: retrieve, rerank, generate, evaluate" in stage.stderr
+    unset = lyra(home, "check", "--stage", "")  # as from a variable that is empty
+    assert unset.returncode == 2 and "unknown stage ''" in unset.stderr
     assert not events(home) and not project.stdout and not stage.stdout
 
 
 def test_one_stage_is_checked_with_what_supplies_it(tmp_path: Path) -> None:
     home = make_home(tmp_path)
-    done = lyra(home, "check", "--stage", "rerank")
+    done = lyra(home, "check", "toy", "toy", "--stage", "rerank")
     assert done.returncode == 0 and "1 ok" in done.stdout and "documents: 2" in done.stdout
     assert statuses(home) == {
         "retrieve": "unchecked",
@@ -483,6 +513,11 @@ args = { k = 1 }
     # `narrow` comes after `rerank` in the file, and still runs before it.
     before, _, rerank = named_by_a_pipeline.stdout.partition("toy.rerank")
     assert named_by_a_pipeline.returncode == 0 and "toy.narrow" in before and "documents: 1\n" in rerank
+
+    edit(manifest, ('"narrow", "rerank"]', '"rerank", "narrow"]'))
+    named_after_it = lyra(home, "check", "--stage", "rerank")
+    assert named_after_it.returncode == 0 and "toy.narrow" not in named_after_it.stdout
+    assert "documents: 2\n" in named_after_it.stdout.partition("toy.rerank")[2]
 
 
 def test_a_service_has_no_signature_to_compare(tmp_path: Path) -> None:
@@ -575,6 +610,8 @@ import types
 def main(home):
     try:
         print(home, flush=True)
+        if {fails}:
+            raise RuntimeError("the client is gone")
         for _ in range(6000 if {interrupted} else 0):
             time.sleep(0.01)
     finally:
@@ -590,12 +627,14 @@ sys.exit(lyra())
 """
 
 
-def serve(home: Path, *args: str, interrupted: bool = False, hangs: bool = False) -> subprocess.Popen[str]:
+def serve(
+    home: Path, *args: str, interrupted: bool = False, hangs: bool = False, fails: bool = False
+) -> subprocess.Popen[str]:
     """`lyra serve` with a stand-in for `lyra.server`, which tests/integration/test_stdio.py runs for real.
 
     Like the real one it cleans up when it is interrupted, and may then wait for a client that says nothing.
     """
-    code = SERVER.format(interrupted=interrupted, hangs=hangs)
+    code = SERVER.format(interrupted=interrupted, hangs=hangs, fails=fails)
     return start([sys.executable, "-c", code, "serve", *args], home)
 
 
@@ -604,6 +643,13 @@ def test_serve_runs_the_server_for_its_home(tmp_path: Path) -> None:
     assert given.communicate(timeout=50) == (f"{tmp_path / 'given'}\nstopped\n", "") and given.returncode == 0
     default = serve(tmp_path)
     assert default.communicate(timeout=50) == ("None\nstopped\n", "") and default.returncode == 0
+
+
+def test_a_server_that_fails_says_why(tmp_path: Path) -> None:
+    process = serve(tmp_path, fails=True)
+    out, err = process.communicate(timeout=50)
+    assert (process.returncode, out) == (1, "None\nstopped\n") and "Traceback" not in err
+    assert err.startswith("lyra: unexpected RuntimeError: the client is gone")
 
 
 @pytest.mark.parametrize("hangs", [False, True])

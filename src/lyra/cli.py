@@ -265,15 +265,15 @@ class _Check:
             return self.end("skipped", f"there is nothing to give it as {' or '.join(missing)}")
         project = self.manifest.name
         try:
-            before = self.engine.describe(project, stage.name, live=True).description
+            seen = self.engine.describe(project, stage.name, live=True)
             run = self.engine.run_stage(project, stage.name, given, documents_from=documents_from, use_lock=False)
             if stage.kind in NOTHING and not run.output.documents:
                 return self.end("failed", NOTHING[stage.kind])
             if record:
-                # An edit meanwhile: the lock would get the parameters of one version and the result of another.
-                if self.engine.describe(project, stage.name, live=True).description != before:
-                    return self.end("failed", "its parameters changed during the check, so nothing was recorded")
-                self.engine.record_check(project, stage.name, before, run)
+                # The lock would get the parameters of one version and the result of another.
+                if seen.definition != run.definition:
+                    return self.end("failed", "it was edited during the check, so nothing was recorded")
+                self.engine.record_check(project, stage.name, seen.description, run)
         except LyraError as error:
             return self.end("failed", _why(error, self.console.debug))
         self.runs[stage.name] = run
@@ -339,7 +339,7 @@ def _check(engine: Engine, args: argparse.Namespace, console: _Console) -> int:
     stages = dict.fromkeys(
         stage for project in chosen for stage in (project.manifest.stages if project.manifest else ())
     )
-    if args.stage and args.stage not in stages and all(project.manifest for project in chosen):
+    if args.stage is not None and args.stage not in stages and all(project.manifest for project in chosen):
         raise NotFoundError("stage", args.stage, stages)
 
     results: list[str] = []

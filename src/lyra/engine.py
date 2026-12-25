@@ -102,6 +102,7 @@ class StageView:
     checked_at: datetime | None  # when the lock entry was written, a stale one included
     description: StageDescription
     live: bool  # whether the target was asked, or the lock answered
+    definition: str  # which version of the stage this is, as in `StageRun`
     warnings: list[str]
 
     @property
@@ -231,6 +232,7 @@ class Engine:
                 checked_at=entry.checked_at if entry else None,
                 description=description,
                 live=locked is None,
+                definition=target.definition(config),
                 warnings=[target.lock_problem] if target.lock_problem else [],
             )
             return copy.deepcopy(view)  # the caller's to change
