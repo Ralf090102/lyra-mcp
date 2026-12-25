@@ -571,6 +571,18 @@ def test_the_workers_end_with_the_session_even_if_the_client_stops_reading(tmp_p
         wait_for(lambda: not exists(worker), 10)
 
 
+def test_the_workers_end_when_a_reply_cannot_be_written(tmp_path: Path) -> None:
+    """The SDK then cancels the session, and what ends the workers must not be cancelled with it."""
+    home = add_project(tmp_path / "home", "demo", SLOW)
+    with plain_server(home) as (server, _):
+        ask(server, 1, "run_stage", **slow(tmp_path / "started"))
+        [worker] = lines(tmp_path / "started", 1)
+        assert exists(worker) and server.stdout
+        server.stdout.close()
+        ask(server, 2, "list_projects")
+        wait_for(lambda: not exists(worker), 10)  # stdin is still open
+
+
 def test_ctrl_c_ends_a_server_whose_client_is_still_there(tmp_path: Path) -> None:
     """The signal is raised inside the server. A real Ctrl+C needs a console, but arrives by the same way."""
     pressed = tmp_path / "pressed"

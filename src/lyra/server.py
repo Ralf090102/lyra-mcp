@@ -60,7 +60,7 @@ def build(engine: Engine) -> MCPServer:
         try:
             yield
         finally:
-            with anyio.CancelScope(shield=True):
+            with anyio.CancelScope(shield=True):  # a reply that can't be written cancels the session
                 await _on_a_thread(engine.close)
 
     server = _Server(
