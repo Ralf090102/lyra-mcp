@@ -22,6 +22,7 @@ if sys.platform == "win32":
     _MEMBER_IDS = 3
     _SYNCHRONIZE = 0x00100000
     _KILL_ON_JOB_CLOSE = 0x00002000
+    _WAIT_TIMEOUT = 0x00000102
 
     class _BasicLimits(ctypes.Structure):
         _fields_ = (
@@ -69,6 +70,7 @@ if sys.platform == "win32":
     _kernel32.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
     _kernel32.TerminateJobObject.argtypes = (wintypes.HANDLE, wintypes.UINT)
     _kernel32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    _kernel32.WaitForSingleObject.restype = wintypes.DWORD
     _kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
     _ntdll = ctypes.WinDLL("ntdll")
     _ntdll.NtResumeProcess.argtypes = (wintypes.HANDLE,)
@@ -101,17 +103,29 @@ if sys.platform == "win32":
         finally:
             _kernel32.CloseHandle(process)
 
-    def _end_job(job: int, process: subprocess.Popen[bytes], deadline: float) -> None:
-        """Waits for each member: a venv's `python.exe` is gone before the interpreter it started, and a job counts
-        no processes any more a moment before they really are gone."""
+    def _members(job: int) -> list[int]:
+        """A handle to wait on for each process in the job."""
         members = _Members()
         size = ctypes.sizeof(members)
         _kernel32.QueryInformationJobObject(job, _MEMBER_IDS, ctypes.byref(members), size, None)
         handles = [_kernel32.OpenProcess(_SYNCHRONIZE, False, pid) for pid in members.Ids[: members.Listed]]
+        return [handle for handle in handles if handle]
+
+    def _there(member: int) -> bool:
+        return bool(_kernel32.WaitForSingleObject(member, 0) == _WAIT_TIMEOUT)
+
+    def _let_go(members: list[int]) -> None:
+        for member in members:
+            _kernel32.CloseHandle(member)
+
+    def _end_job(job: int, process: subprocess.Popen[bytes], deadline: float) -> None:
+        """Waits for each member: a venv's `python.exe` is gone before the interpreter it started, and a job counts
+        no processes any more a moment before they really are gone."""
+        members = _members(job)
         _kernel32.TerminateJobObject(job, 1)
-        for handle in filter(None, handles):
-            _kernel32.WaitForSingleObject(handle, max(0, int((deadline - time.monotonic()) * 1000)))
-            _kernel32.CloseHandle(handle)
+        for member in members:
+            _kernel32.WaitForSingleObject(member, max(0, int((deadline - time.monotonic()) * 1000)))
+        _let_go(members)
         _kernel32.CloseHandle(job)
 
     def _drop_job(job: int) -> None:
@@ -132,6 +146,15 @@ else:
     def _enter_job(job: int, pid: int) -> None:
         pass
 
+    def _members(job: int) -> list[int]:
+        return []  # the process itself is the interpreter
+
+    def _there(member: int) -> bool:
+        return True
+
+    def _let_go(members: list[int]) -> None:
+        pass
+
     def _end_job(job: int, process: subprocess.Popen[bytes], deadline: float) -> None:
         with contextlib.suppress(ProcessLookupError, PermissionError):
             os.killpg(process.pid, signal.SIGKILL)
@@ -148,6 +171,8 @@ else:
 
     def _running(process: subprocess.Popen[bytes]) -> bool:
         """Leaves a dead process unwaited-for: until then its id, which names the group, can't go to another."""
+        if process.returncode is not None:
+            return False
         try:
             return os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None
         except ChildProcessError:
@@ -164,6 +189,7 @@ class ProcessTree:
         """Raises OSError if it can't be started."""
         self._first = threading.Lock()  # held for good by the first call of `end`
         self._over = threading.Event()
+        self._needed: list[int] = []
         self._job = _new_job()
         try:
             self.process = subprocess.Popen(
@@ -186,9 +212,24 @@ class ProcessTree:
             self.end()
             raise
 
+    def is_complete(self) -> None:
+        """From now on the tree counts as running only while all that are in it now are there.
+
+        A venv's `python.exe` is there a few milliseconds longer than the interpreter it started.
+        """
+        self._needed = _members(self._job)
+
     def running(self) -> bool:
-        """Whether the process itself is there."""
-        return _running(self.process)
+        return _running(self.process) and all(map(_there, self._needed))
+
+    def ends(self, within: float) -> bool:
+        """Whether it ends by itself in that time."""
+        deadline = time.monotonic() + within
+        while _running(self.process):
+            if time.monotonic() > deadline:
+                return False
+            time.sleep(0.005)
+        return True
 
     def end(self) -> None:
         """Ends the tree and returns once all of it is gone, or after GONE_WITHIN_S.
@@ -201,4 +242,6 @@ class ProcessTree:
         _end_job(self._job, self.process, time.monotonic() + GONE_WITHIN_S)
         with contextlib.suppress(subprocess.TimeoutExpired):
             self.process.wait(1)
+        needed, self._needed = self._needed, []
+        _let_go(needed)
         self._over.set()

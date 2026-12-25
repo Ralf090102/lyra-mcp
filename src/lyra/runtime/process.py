@@ -8,7 +8,6 @@ import json
 import os
 import queue
 import signal
-import subprocess
 import sys
 import threading
 import time
@@ -86,7 +85,7 @@ class _Worker:
         try:
             _start(self._listener)
             _start(threading.Thread(target=self._read, name="lyra-worker-stdout", daemon=True))
-        except WorkerError:
+        except BaseException:
             self._tree.end()
             raise
 
@@ -110,6 +109,7 @@ class _Worker:
         line = self.exchange(b"", READY_WITHIN_S)
         with contextlib.suppress(ValueError, TypeError, KeyError):
             if json.loads(line)["ready"] is True:
+                self._tree.is_complete()  # the target hasn't started anything yet
                 return
         if self.why_ended == "late":
             raise WorkerError(f"the worker didn't get ready within {READY_WITHIN_S:g} s", self.last_words())
@@ -161,13 +161,12 @@ class _Worker:
 
     def failure(self, when: str) -> WorkerError:
         """Why there was no usable reply."""
+        by_itself = self._tree.ends(within=1.0)
         if self.why_ended == "stopped":
             return WorkerError(f"the worker was stopped {when}")
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            self._process.wait(1.0)
-        code = self._process.poll()
         self.end()  # whatever it left running
-        if code is None:
+        code = self._process.returncode
+        if not by_itself or code is None:
             return WorkerError(
                 f"the worker sent something that isn't a reply {when}, so it was ended", self.last_words()
             )
@@ -275,12 +274,14 @@ class PythonConnector:
                 self._cancel_idle()
             yield time.perf_counter() - arrived
         finally:
-            with self._books:
-                self._busy = False
-                if self._worker and self._worker.alive() and self.manifest.idle_timeout_s:
-                    with contextlib.suppress(WorkerError):  # no thread for it: then it runs until the next call
-                        self._idle = _timer(self.manifest.idle_timeout_s, self._idle_over, self._worker)
-            self._turn.release()
+            try:
+                with self._books:
+                    self._busy = False
+                    if self._worker and self._worker.alive() and self.manifest.idle_timeout_s:
+                        with contextlib.suppress(WorkerError):  # no thread for it: then it runs until the next call
+                            self._idle = _timer(self.manifest.idle_timeout_s, self._idle_over, self._worker)
+            finally:
+                self._turn.release()
 
     def _live_worker(self) -> _Worker:
         """The worker, or a new one if it is gone. Only for the caller whose turn it is."""

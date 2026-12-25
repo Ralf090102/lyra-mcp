@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+import venv
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -360,15 +361,65 @@ def test_a_worker_that_died_between_calls_is_replaced(make: Make) -> None:
     assert pid_of(run(connector, "echo")) != old and connector.worker_id() not in (None, number)
 
 
-def test_a_worker_that_died_a_moment_ago_is_replaced(make: Make) -> None:
-    """A venv's `python.exe` is there a few milliseconds longer than the interpreter it started."""
-    connector = make()
+@pytest.mark.parametrize("kind", ["as the tests", "venv"])
+def test_a_worker_that_died_a_moment_ago_is_replaced(make: Make, tmp_path: Path, kind: str) -> None:
+    """On Windows a venv's `python.exe` is there a few milliseconds longer than the interpreter it started. The one
+    that Python's own venv makes also keeps the pipes open, so that a request seems to be sent."""
+    python = Path(sys.executable)
+    if kind == "venv":
+        venv.create(tmp_path / "venv", symlinks=os.name != "nt")
+        python = tmp_path / "venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    connector = make(python=str(python))
     for _ in range(8):
         old = pid_of(run(connector, "echo"))
         end(old)
         while exists(old):
             pass
         assert pid_of(run(connector, "echo")) != old
+
+
+def test_an_answer_that_comes_as_the_limit_strikes(make: Make, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The caller gets the answer, and the next one a worker that isn't about to be ended."""
+    connector, start, limits, real_end = make(), process._timer, [], process._Worker.end
+
+    def recorded(seconds: float, action: Any, *args: Any) -> threading.Timer:
+        limits.append(lambda: action(*args))
+        return start(seconds, action, *args)
+
+    def slowly(worker: Any, why: Any = "") -> None:
+        if why == "late":
+            time.sleep(0.6)
+        real_end(worker, why)
+
+    monkeypatch.setattr(process, "_timer", recorded)
+    monkeypatch.setattr(process._Worker, "end", slowly)
+    call = in_background(lambda: run(connector, "slow", seconds=0.3, started=str(tmp_path / "started")))
+    [old] = lines(tmp_path / "started", 1)
+    striking = in_background(limits[-1])
+    assert pid_of(call()) == old
+    assert pid_of(run(connector, "slow", seconds=1)) != old
+    striking()
+
+
+@pytest.mark.parametrize("during", ["lyra-worker-stdout", "idle"])
+def test_an_interruption_beside_a_call_holds_nothing(make: Make, monkeypatch: pytest.MonkeyPatch, during: str) -> None:
+    connector, real, trees, begin = make(idle_timeout_s=77), threading.Thread.start, [], process.ProcessTree
+    pending = [True]
+
+    def start(thread: threading.Thread) -> None:
+        name = "idle" if getattr(thread, "interval", None) == 77 else thread.name
+        if name == during and pending:
+            pending.clear()
+            raise KeyboardInterrupt
+        real(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", start)
+    monkeypatch.setattr(process, "ProcessTree", lambda *how: (trees.append(begin(*how)), trees[-1])[1])
+    with pytest.raises(KeyboardInterrupt):
+        run(connector, "echo")
+    if during != "idle":
+        assert not exists(trees[0].process.pid)
+    assert run(connector, stage("echo", 5, 5)).documents
 
 
 def test_the_end_of_a_long_stderr_is_shown(make: Make) -> None:
@@ -599,6 +650,22 @@ print(time.perf_counter() - asked)
 """
     done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60, check=True)
     assert float(done.stdout) < 2
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows ends a job, not a process id")
+def test_a_crashed_worker_keeps_its_id_until_its_group_is_ended(make: Make, monkeypatch: pytest.MonkeyPatch) -> None:
+    connector, real_end, there = make(), jobs._end_job, []
+
+    def ending(job: int, process: subprocess.Popen[bytes], deadline: float) -> None:
+        there.append(process.returncode is None and Path(f"/proc/{process.pid}").exists())
+        real_end(job, process, deadline)
+
+    monkeypatch.setattr(jobs, "_end_job", ending)
+    with pytest.raises(WorkerError, match="exit code 7"):
+        run(connector, "crash")
+    assert there == [True]
+    monkeypatch.setattr(os, "waitid", lambda *_: None)  # its id now belongs to another process of Lyra's
+    assert connector.state() == "stopped"
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Windows ends a job, not a process id")
