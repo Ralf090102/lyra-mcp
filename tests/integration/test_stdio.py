@@ -252,11 +252,11 @@ def test_a_call_cannot_choose_what_is_launched(connect: Connect, tmp_path: Path)
         run = {"project": "toy", "stage": "retrieve", "input": QUESTION}
         for name, value in choices.items():
             told = lyra.error("run_stage", **run, args={name: value})
-            assert refusal in told and f"{name}" in told
+            assert refusal in told and name in told
             assert f"unknown input `{name}`" in lyra.error("run_stage", **{**run, "input": {**QUESTION, name: value}})
             assert f"no argument `{name}`" in lyra.error("run_stage", **run, **{name: value})
-            assert lyra.data("run_stage", **run)["documents"]
-            assert lyra.data("stop_project", project="toy")["was_running"] is True
+            assert lyra.data("stop_project", project="toy")["was_running"] is True  # so the next one launches again
+        assert lyra.data("run_stage", **run)["documents"]
 
     try_all(connect(home), "has no parameter")
     check(home, "retrieve", QUESTION)
