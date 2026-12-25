@@ -431,6 +431,27 @@ def test_a_connection_outlives_a_policy_that_another_module_sets(start: Start, f
     assert found == ["hi", "hi", "a loop of the policy", "hi", "hi"]
 
 
+def test_a_policy_that_a_call_sets_does_not_count_for_the_module_imported_next(start: Start) -> None:
+    worker, client = start(), "aio.latecomer:client.search"
+    assert answers(worker, "aio.sets_while_running:search", client, client) == ["hi", *["on its own loop"] * 2]
+    assert answers(worker, "aio.policy_second:generate") == ["a loop of the policy"]  # it does choose
+
+
+def test_a_closed_loop_is_replaced_by_one_of_its_kind(start: Start) -> None:
+    calls = "aio.sets_while_running:undo", "loops:closes_the_loop", "aio.policy_first:generate"
+    assert answers(start(), "aio.policy_first:generate", *calls) == [
+        "a loop of the policy",
+        "hi",
+        "hi",
+        "a loop of the policy",
+    ]
+
+
+@pytest.mark.parametrize("client", ["client", "Client()"])
+def test_a_loop_that_a_module_closes_again_is_not_its_choice(start: Start, client: str) -> None:
+    assert answers(start(), f"aio.closes_own_loop:{client}.search") == ["on its own loop"]
+
+
 def test_a_module_gets_the_loop_it_makes_and_so_do_modules_after_it(start: Start) -> None:
     calls = "loops:client.search", "aio.own_loop:client.search", "aio.uses_own_loop:client.search"
     assert answers(start(), *calls, *calls) == ["on its own loop"] * 6

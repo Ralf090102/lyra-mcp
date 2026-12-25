@@ -130,12 +130,15 @@ class Worker:
                 told["shape"] = {"field": error.field, "path": error.path, "found": error.found}
         return told
 
-    def choose_loop(self) -> Loop:
-        """The loop for what was just imported, and for later modules. Those from before keep theirs."""
+    def choose_loop(self, before: Any) -> Loop:
+        """The loop for what was just imported, and for later modules. Those from before keep theirs.
+
+        `before` was the policy when the import began: a call may have set it, which is no choice of this module.
+        """
         policy = loop_policy()
         loop = current_loop(policy)
         if loop is self.shared.loop or loop is None or loop.is_closed():
-            if type(policy) is type(self.shared.policy):
+            if policy is before or type(policy) is type(self.shared.policy):
                 return self.shared
             loop = None  # the module chose another kind, and leaves it to us to make one
         self.shared = Loop(loop, policy)
@@ -148,11 +151,12 @@ class Worker:
         new, before = known not in self.loops, set(sys.modules)
         self.loop = self.loops.get(known, self.shared)
         self.loop.use()
+        policy = loop_policy()
         try:
             module = load(known, stage["hooks"]) if name == "hooks" else importlib.import_module(name)
         finally:  # after a failed import too: the modules it did load stay, and so do their clients
             if new:
-                self.loop = self.choose_loop()
+                self.loop = self.choose_loop(policy)
                 self.loops.update(dict.fromkeys(set(sys.modules) - before, self.loop))
         self.loops[known] = self.loop
         self.loop.use()
