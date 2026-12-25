@@ -116,6 +116,9 @@ class _Worker:
             if self.why_ended:
                 return b""
             raise _Unsent from error
+        except BaseException:  # interrupted: the answer would reach the next caller
+            self.end("stopped")
+            raise
         finally:
             watchdog.cancel()
 
@@ -164,8 +167,7 @@ class PythonConnector:
         self._books = threading.Lock()  # for the fields below; never held while waiting for anything
         self._worker: _Worker | None = None
         self._busy = False
-        self._end_after_call = False
-        self._stops = 0  # how often `stop` was called; whoever arrived before one gets no new worker
+        self._stopped = False
         self._idle: threading.Timer | None = None
 
     def describe(self, stage: Stage) -> StageDescription:
@@ -189,13 +191,10 @@ class PythonConnector:
         with self._books:
             return self._worker.id if self._worker and self._worker.alive() else None
 
-    def stop(self, *, after_current_call: bool = False) -> bool:
+    def stop(self) -> bool:
         with self._books:
-            if after_current_call and self._busy:
-                self._end_after_call = True
-                return True
+            self._stopped = True
             worker, self._worker = self._worker, None
-            self._stops += 1
             self._cancel_idle()
             running = worker is not None and worker.alive()
         if worker:
@@ -213,10 +212,10 @@ class PythonConnector:
             raise InputError(f"stage {stage.name!r}: the inputs and args have to be JSON values: {error}") from error
         key = (stage.name, stage.call)
         with self._books:
-            stops, worker = self._stops, self._worker
+            worker = self._worker
             warm = op == "call" and worker is not None and worker.alive() and key in worker.warm
-        with self._my_turn(stage.timeout_s if warm else stage.cold_timeout_s, stops) as waited:
-            worker, reply, ran, cold = self._exchange(line, stage, op, key, stops)
+        with self._my_turn(stage.timeout_s if warm else stage.cold_timeout_s) as waited:
+            worker, reply, ran, cold = self._exchange(line, stage, op, key)
             if not reply and worker.why_ended == "late":
                 raise StageTimeout(waited, ran)
             data = _read_reply(reply, number, worker)
@@ -225,11 +224,11 @@ class PythonConnector:
             return data, {"seconds": ran, "waited": waited, "cold": cold}
 
     def _exchange(
-        self, line: bytes, stage: Stage, op: str, key: tuple[str, str | None], stops: int
+        self, line: bytes, stage: Stage, op: str, key: tuple[str, str | None]
     ) -> tuple[_Worker, bytes, float, bool]:
         """Sends the request to a live worker: which one, its reply, the seconds it took, and whether it was cold."""
         for _ in range(2):  # a worker may die between being looked at and being written to
-            worker = self._live_worker(stops)
+            worker = self._live_worker()
             cold = key not in worker.warm
             within = stage.cold_timeout_s if cold or op == "describe" else stage.timeout_s
             started = time.perf_counter()
@@ -238,7 +237,7 @@ class PythonConnector:
         raise worker.failure("before it took the request, twice")
 
     @contextmanager
-    def _my_turn(self, limit: float, stops: int) -> Iterator[float]:
+    def _my_turn(self, limit: float) -> Iterator[float]:
         """Waits until the worker is free and yields how long that took."""
         arrived = time.perf_counter()
         if not self._turn.acquire(timeout=min(limit, threading.TIMEOUT_MAX)):
@@ -247,27 +246,15 @@ class PythonConnector:
             with self._books:
                 self._busy = True
                 self._cancel_idle()
-            self._check_stops(stops)
             yield time.perf_counter() - arrived
         finally:
             with self._books:
-                worker, ending = self._worker, self._end_after_call
-                self._busy = self._end_after_call = False
-                if ending:
-                    self._worker = None
-                elif worker and worker.alive() and self.manifest.idle_timeout_s:
-                    self._idle = _timer(self.manifest.idle_timeout_s, self._idle_over, worker)
+                self._busy = False
+                if self._worker and self._worker.alive() and self.manifest.idle_timeout_s:
+                    self._idle = _timer(self.manifest.idle_timeout_s, self._idle_over, self._worker)
             self._turn.release()
-            if ending and worker:
-                worker.end("stopped")
 
-    def _check_stops(self, stops: int) -> None:
-        with self._books:
-            stopped = self._stops != stops
-        if stopped:
-            raise WorkerError(f"{self.manifest.name} was stopped before this call could run")
-
-    def _live_worker(self, stops: int) -> _Worker:
+    def _live_worker(self) -> _Worker:
         """The worker, or a new one if it is gone. Only for the caller whose turn it is."""
         with self._books:
             worker = self._worker
@@ -275,13 +262,16 @@ class PythonConnector:
             return worker
         if worker:
             worker.end()  # what it started may still be there
-        self._check_stops(stops)
+        with self._books:
+            stopped = self._stopped
+        if stopped:
+            raise WorkerError(f"{self.manifest.name} was stopped before this call could run")
         worker = _Worker(self.manifest)
         with self._books:
-            wanted = self._stops == stops
-            if wanted:
+            stopped = self._stopped
+            if not stopped:
                 self._worker = worker  # before it is ready, so that `stop` can reach it
-        if not wanted:
+        if stopped:
             worker.end("stopped")
         worker.wait_until_ready()
         return worker
@@ -295,7 +285,8 @@ class PythonConnector:
         with self._books:
             if self._idle is not threading.current_thread():  # cancelled while it went off
                 return
-            self._idle = self._worker = None
+            self._idle = None
+            worker.why_ended = "stopped"  # it stays in its place, so that a new call waits for its end
         worker.end("stopped")
 
 

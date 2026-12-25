@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import random
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -276,6 +277,23 @@ def test_each_stage_is_cold_until_it_has_succeeded(make: Make) -> None:
         run(connector, slow, seconds=0.5)
 
 
+@pytest.mark.skipif(os.name == "nt", reason="on Windows a waiting main thread can't be interrupted")
+def test_the_answer_to_an_interrupted_call_reaches_nobody_else(make: Make, tmp_path: Path) -> None:
+    connector, started = make(), tmp_path / "started"
+
+    def interrupt() -> None:
+        lines(started, 1)
+        os.kill(os.getpid(), signal.SIGINT)
+
+    interrupting = in_background(interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        run(connector, "slow", "first", seconds=0.5, started=str(started))
+        time.sleep(10)
+    [document] = run(connector, "echo", "second").documents or []
+    assert document.content == "second"
+    interrupting()
+
+
 # --- death and replacement -----------------------------------------------------------------------------------
 
 
@@ -297,25 +315,42 @@ def test_a_worker_that_dies_during_a_call_fails_that_call_once(make: Make, tmp_p
 
 
 def test_a_late_cleanup_cannot_hit_the_replacement(make: Make, monkeypatch: pytest.MonkeyPatch) -> None:
-    """D5. The end of worker A hangs until B, its replacement, is busy with a call."""
-    connector, b_is_busy, real_end = make(), threading.Event(), jobs.ProcessTree.end
+    """D5. The cleanup after a timeout hangs until the replacement is busy with a call."""
+    connector, busy, real_end, first = make(), threading.Event(), jobs.ProcessTree.end, threading.Lock()
     old = pid_of(run(connector, "echo"))
-    first = threading.Lock()
 
     def held_back(tree: jobs.ProcessTree) -> None:
         if first.acquire(blocking=False):
-            b_is_busy.wait(20)
+            busy.wait(20)
         real_end(tree)
 
     monkeypatch.setattr(jobs.ProcessTree, "end", held_back)
-    stopping = in_background(connector.stop)
-    wait_for(lambda: connector.state() == "stopped")
+    with pytest.raises(StageTimeout):
+        run(connector, stage("slow", cold=0.3), seconds=60)
     call = in_background(lambda: run(connector, "slow", seconds=1))
     wait_for(lambda: connector.state() == "busy" and connector.worker_id())
-    b_is_busy.set()
-    assert stopping() is True
+    busy.set()
     assert pid_of(call()) != old
     wait_for(lambda: not exists(old))
+
+
+def test_a_new_worker_waits_until_the_idle_one_is_gone(make: Make, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two at once would hold two sets of loaded models."""
+    connector, real_end = make(idle_timeout_s=0.2), jobs.ProcessTree.end
+    old = pid_of(run(connector, "echo"))
+    ending = threading.Event()
+
+    def slowly(tree: jobs.ProcessTree) -> None:
+        ending.set()
+        time.sleep(0.5)
+        real_end(tree)
+
+    monkeypatch.setattr(jobs.ProcessTree, "end", slowly)
+    assert ending.wait(10)
+    starting, start = [], process.ProcessTree
+    monkeypatch.setattr(process, "ProcessTree", lambda *how: (starting.append(exists(old)), start(*how))[1])
+    assert pid_of(run(connector, "echo")) != old
+    assert starting == [False]
 
 
 # --- the whole tree ------------------------------------------------------------------------------------------
@@ -382,7 +417,8 @@ def test_stop_ends_a_running_call_and_turns_the_waiting_ones_away(make: Make, tm
     assert isinstance(waiting(), WorkerError) and "stopped before" in str(waiting())
     assert not exists(worker) and connector.state() == "stopped"
     assert connector.stop() is False
-    assert run(connector, "echo").cold  # a call made after the stop is a new beginning
+    with pytest.raises(WorkerError, match="stopped before"):
+        run(connector, "echo")
 
 
 def test_stop_while_the_worker_starts(make: Make, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -400,17 +436,12 @@ def test_stop_while_the_worker_starts(make: Make, tmp_path: Path, monkeypatch: p
     assert not exists(worker)
 
 
-def test_stop_after_the_current_call(make: Make, tmp_path: Path) -> None:
-    connector, started = make(), tmp_path / "started"
-    running = in_background(lambda: run(connector, "slow", seconds=0.6, started=str(started)))
-    [worker] = lines(started, 1)
-    assert connector.stop(after_current_call=True) is True
-    assert exists(worker)
-    assert running().documents
-    wait_for(lambda: not exists(worker))
+def test_nothing_starts_after_a_stop(make: Make) -> None:
+    connector = make()
+    assert connector.stop() is False
+    with pytest.raises(WorkerError, match="stopped before"):
+        connector.describe(stage("echo"))
     assert connector.state() == "stopped"
-    run(connector, "echo")
-    assert connector.stop(after_current_call=True) is True and connector.state() == "stopped"
 
 
 def test_an_idle_worker_is_stopped_but_never_during_a_call(make: Make) -> None:

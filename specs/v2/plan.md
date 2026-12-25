@@ -83,4 +83,5 @@ A fresh critic returned 36 points; the surprising ones were checked against the 
 - *Drop the owner's check in 05.* Kept beside the new fixture: it is the only run on real code.
 
 ## Amendments
-(none)
+- 2026-12-25 (02, 06, 07): `Connector.stop()` is final and has no `after_current_call`; the engine already waits for a worker's users and never reuses a stopped connector. Found in 07's review: a call waiting during `close()` could start a new worker.
+- 2026-12-25 (07): editing `idle_timeout_s` replaces the worker, since a running one would never see it; an unreadable manifest no longer ends the worker, since editors save in steps.

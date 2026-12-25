@@ -87,7 +87,7 @@ class BrokenManifest:
 
 def lyra_home() -> Path:
     home = os.environ.get("LYRA_HOME")
-    return Path(home).expanduser() if home else Path.home() / ".lyra"
+    return Path(os.path.abspath(Path(home).expanduser())) if home else Path.home() / ".lyra"
 
 
 def split_call(call: str) -> tuple[str, list[tuple[str, bool]]]:
