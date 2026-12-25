@@ -150,7 +150,7 @@ Texts are cut to `max_chars` (500 unless you say otherwise, 0 for all of it), an
 
 ```json
 {"status": "ok",
-  "result": {"run_id": "r3", "stage": "rerank", "seconds": 0.0, "cold": false,
+  "result": {"run_id": "r3", "stage": "rerank", "seconds": 0.0, "cold": true,
     "documents": [{"id": "dog", "score": 1.0, "content": "Dogs bark at strangers. A dog learns its name within days.",
       "metadata": {"length": 58, "source": "dog.txt"}}]},
   "earlier_steps": [{"run_id": "r2", "stage": "retrieve", "seconds": 0.001, "cold": false,
