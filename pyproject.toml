@@ -27,6 +27,7 @@ Repository = "https://github.com/Ralf090102/lyra-mcp"
 Issues = "https://github.com/Ralf090102/lyra-mcp/issues"
 
 [project.scripts]
+lyra = "lyra.cli:main"
 lyra-mcp = "lyra.server:main"
 
 [dependency-groups]
