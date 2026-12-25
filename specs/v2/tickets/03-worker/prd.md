@@ -14,7 +14,7 @@ One script, run by the target's own interpreter, that serves any Python target t
 8. A `ShapeMismatch` becomes a `shape` error with its `shape` object.
 9. A generator or async generator result is refused in the `shape` phase, with a message pointing to a hook.
 10. An object whose construction failed isn't kept; the next request tries again.
-11. **Event loops.** All modules share one loop, current while they are imported, built and called, and kept for the worker's lifetime. A module that sets a loop of its own, or an event loop policy of another kind, while it is imported gets that loop (a new one of that kind if it set none), and earlier modules keep theirs. Setting a policy of the same kind again changes nothing. A coroutine for a loop that the target runs in a thread is handed to that thread. A closed loop is replaced before the next use.
+11. **Event loops.** All modules share one loop, current while they are imported, built and called, and kept for the worker's lifetime. A module that sets a loop of its own, or an event loop policy of another kind, while it is imported gets that loop (a new one of that kind if it set none), and so does what is imported after it; earlier modules keep theirs. Setting a policy of the same kind again changes nothing. A coroutine for a loop that the target runs in a thread is handed to that thread. A closed loop is replaced before the next use.
 
 ## Decisions
 - Standard library only, Python 3.9 or newer; an older interpreter gets one clear line on stderr and exit code 3.
@@ -24,7 +24,7 @@ One script, run by the target's own interpreter, that serves any Python target t
 - A function defined in a hooks file can't be sent to a process pool where children are spawned (Windows, macOS); put it in a module of the target.
 - Where the target's root holds a file named like a standard library module, such as `queue.py`, the library's wins.
 - A stage that closes the loop it was given breaks the connections that earlier stages keep on it.
-- Two modules with loops of different kinds can't share one async client.
+- Two modules with loops of different kinds can't share one async client, and a client built before the same module sets a policy of another kind is on the wrong loop (as it is without Lyra).
 - On Python 3.10 and older, forked children share the worker's event loop.
 
 ## Non-goals
