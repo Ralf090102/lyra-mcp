@@ -24,8 +24,11 @@ One script, run by the target's own interpreter, that serves any Python target t
 - A function defined in a hooks file can't be sent to a process pool where children are spawned (Windows, macOS); put it in a module of the target.
 - Where the target's root holds a file named like a standard library module, such as `queue.py`, the library's wins.
 - A stage that closes the loop it was given breaks the connections that earlier stages keep on it.
-- Two modules with loops of different kinds can't share one async client, and a client built before the same module sets a policy of another kind is on the wrong loop (as it is without Lyra).
-- On Python 3.10 and older, forked children share the worker's event loop.
+- Two modules can't share one async client if either of them, or a module imported between them, sets a loop of its own or a policy of another kind. A client built before the same module sets a policy of another kind is on the wrong loop, as it is without Lyra.
+- A loop or a policy that a constructor or a function sets isn't used for that object's `async def` methods. Set it at the top of the module, or write a hook.
+- A module that a function imports while it runs, and that is a stage of its own later, gets the loop of the time it became a stage. A policy set by such an import isn't seen as the choice of modules that rely on it later.
+- A coroutine on a loop that the target runs in a thread hangs until the time limit if that loop stops meanwhile.
+- On Python 3.13 and older on Linux, an async stage that starts subprocesses fails once another module or a function picks uvloop; on 3.10 and older, forked children share the worker's event loop.
 
 ## Non-goals
 Process lifecycle and timeouts (06), parallel requests, reloading changed target code (stop the project instead).

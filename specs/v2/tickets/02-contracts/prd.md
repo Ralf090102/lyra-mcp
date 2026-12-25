@@ -128,7 +128,7 @@ Runs both in Lyra (HTTP) and inside targets (03), so it imports nothing from Lyr
 ## Wire format (Lyra ↔ worker)
 One JSON object per line, UTF-8, on the worker's original stdin and stdout.
 ```
-<- {"ready": true, "python": "3.12.6"}                       once, at start
+<- {"ready": true, "python": "3.12.6", "pid": 4711}          once, at start
 -> {"id": 7, "op": "describe", "stage": {STAGE}}
 -> {"id": 8, "op": "call", "stage": {STAGE}, "input": {canonical: value}, "args": {...}, "mapping": {...}, "detect": true}
 <- {"id": 7, "ok": true, "data": {StageDescription}}
