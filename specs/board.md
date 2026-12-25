@@ -1,6 +1,6 @@
 # Board
 
-## v2: planning
+## v2: building (orchestrated)
 
 | Ticket | Status | Depends on | Wave | Account | Evidence |
 |---|---|---|---|---|---|
@@ -10,7 +10,7 @@
 | 04-http-connector | ready | 02 | 3 | any | |
 | 05-scan | ready | 02 | 3 | any (one check: owner) | |
 | 06-process | ready | 03 | 4 | any | |
-| 07-engine | ready | 02 | 4 | any | |
+| 07-engine | ready | 02 (03, 04, 06 for the merged-wave test) | 4 | any | |
 | 08-cli | ready | 05, 06, 07 | 5 | any | |
 | 09-server | ready | 04, 06, 07 | 5 | any | |
 | 10-real-projects | ready | 08, 09 | 6 | owner | |

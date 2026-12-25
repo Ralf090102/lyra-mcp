@@ -17,6 +17,9 @@ The reason to use Lyra: answer "is this config better?" with numbers.
 - Connectors for command-line tools and for other MCP servers.
 - Publishing to PyPI. Why: the user decides after v2 has been used for a while.
 
+- `lyra init` writing hook files and recognising `src` layouts. Why: no current target needs either.
+- One model server shared by several Claude sessions. Why: v2 stops idle workers after 15 minutes instead.
+
 ## Dropped from the old project note (2026-12-25)
 - Re-measuring the worker speedup: it was for client claims that are no longer planned.
 - Moving `eval_runner.py`'s Ollama setup: the runner goes away, and a hook decides for itself.

@@ -4,13 +4,14 @@ One script, run by the target's own interpreter, that serves any Python target t
 
 ## Behaviour
 1. Started as `<target python> <path>/src/lyra/worker/main.py` with the target's root as working directory.
-2. Before anything else it copies the real stdout, points file descriptor 1 at stderr for good, and prints the `ready` line on the copy. Whatever a target prints at any time goes to stderr.
+2. Before anything else it moves the protocol off the standard descriptors: private, non-inheritable copies of 0 and 1, then 0 is pointed at the null device and 1 at stderr. The `ready` line goes out on the copy. Whatever a target prints goes to stderr, and a child process a target starts can neither read a request nor hang on the pipe.
+   Requests are read on their own thread. When stdin closes, the process ends at once with `os._exit(0)`, even during a call, so a worker never outlives Lyra.
 3. The target's root is `sys.path[0]`. No Lyra folder stays on `sys.path`, and Lyra's helper modules are loaded by file path under names starting `_lyra_`, so a target's own `shape.py` or `main.py` is never shadowed.
-4. **describe**: import the module, resolve the call, read `inspect.signature`, and return the parameters. `self`, `*args` and `**kwargs` aren't listed; `**kwargs` sets `accepts_extra`. Annotations and defaults are turned into text or JSON-safe values. Constructing an object (`Class()`) happens here too, since the bound method needs it.
-5. **call**: resolve; `signature.bind` with input + args before calling, and a mismatch is a `bind` error with the parameter list (D9); call; await a coroutine on one event loop kept for the worker's lifetime; shape the result through `shape.apply`, detecting when no mapping is given.
+4. **describe**: import the module, resolve the call, read `inspect.signature`, and return the parameters. `self`, `*args` and `**kwargs` aren't listed; `**kwargs` sets `accepts_extra`. Annotations and defaults are turned into text or JSON-safe values. Constructing an object (`Class()`) happens here too, since the bound method needs it. A callable without a readable signature, or a mapped parameter that is positional-only, is a `resolve` error that suggests a hook.
+5. **call**: resolve; `signature.bind` with input + args before calling, and a mismatch is a `bind` error with the parameter list (D9); call; await a coroutine on one event loop kept for the worker's lifetime; run `shape.detect` with the request's `mapping` as `given` when `detect` is true; then `shape.apply`.
 6. Objects built by `()` are kept per call-expression prefix, so `Retriever().query` and `Retriever().warm` share one `Retriever`.
 7. **Every** exception while serving a request becomes an error reply with its phase, and the worker goes on serving. That includes import errors (D2), results that won't serialise (D4), `SystemExit` raised by a target, and a request line that isn't valid JSON (reply with `id: null`). `KeyboardInterrupt` ends the worker.
-8. stdin closing ends the worker with exit code 0.
+8. A `ShapeMismatch` becomes a `shape` error with its `shape` object.
 9. A generator or async generator result is refused in the `shape` phase, with a message pointing to a hook.
 10. An object whose construction failed isn't kept; the next request tries again.
 

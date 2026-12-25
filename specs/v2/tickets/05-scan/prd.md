@@ -8,17 +8,18 @@ The library behind `lyra init`. The command line is 08.
 3. Candidates are module-level functions and public methods of module-level classes, ranked per kind:
    - *name*: retrieve: `retrieve`, `query`, `search`, `similarity_search*`, `invoke`; rerank: `rerank*`; generate: `generate*`, `answer`, `ask`; evaluate: `evaluate*`, `score*`. Exact names rank above prefixes.
    - *class name* containing `Retriev`, `Rerank`, `Generat` or `Evaluat` for its own kind ranks up. A path holding the kind's word ranks up.
-   - *first parameter* named `query`, `question`, `query_text`, `text`, `input` or `str_or_query_bundle` ranks up; a function with no such parameter isn't a retrieve or generate candidate. A rerank candidate needs a second parameter for documents (`documents`, `search_results`, `results`, `nodes`, `docs`, `passages`).
+   - *first parameter* named `query`, `question`, `query_text`, `text`, `input` or `str_or_query_bundle` ranks up; a function with no such parameter isn't a retrieve or generate candidate. A rerank candidate needs a second parameter for documents (`documents`, `search_results`, `results`, `nodes`, `docs`, `passages`); one annotated as holding dicts ranks above one that takes the target's own class, since Lyra sends dicts. An evaluate candidate needs a parameter for the answer (`answer`, `response`, `prediction`). A candidate that lacks a parameter for any required input of its kind is dropped.
    - *constructor*: a class that can be built with no arguments ranks above one that can't.
-4. The draft is TOML text that `load_manifest` accepts whenever at least one stage was found. The best candidate per kind is an active stage; up to three others follow as comments with file and line. `args` holds nothing, and a comment lists the parameters that could go there with their defaults.
-5. A best candidate whose class needs constructor arguments is written as a commented stage, with a hook skeleton in `Draft.hooks` that shows the class, its arguments and where to build it.
+4. The draft is TOML text that `load_manifest` accepts whenever at least one stage was found and the target's Python exists (`python` given, or `root/.venv`); without one, `notes` says to pass `--python`. The best candidate per kind is an active stage; up to three others follow as comments with file and line. `args` holds nothing, and a comment lists the parameters that could go there with their defaults.
+5. A best candidate whose class needs constructor arguments is written as a commented stage that names the class and those arguments and says it needs a hook.
 6. Parameters that could trip the result shape, named `formatted`, `return_*`, `include_*`, `as_*` or `stream`, are pointed out in a comment beside the stage.
 7. `retrieve` and `rerank` both found: a `query` pipeline is added. `[check] query` is a placeholder the check refuses, so nobody records a meaningless question.
-8. `Draft` holds `manifest`, `hooks` (text or None), `notes` (what was skipped, what needs a decision) and `candidates`.
+8. `Draft` holds `manifest`, `notes` (what was skipped, what needs a decision) and `candidates`.
 
 ## Decisions
 - Ranking is a fixed table with a test per rule. A wrong first guess is acceptable; a guess that hides the runner-up isn't.
-- Import path: relative to the root when packages resolve there; for a `src` layout with an installed package (`pyproject.toml` with `where = ["src"]` or `packages = ["src/..."]`), relative to `src`.
+- Import paths are relative to the root. Files whose path isn't made of identifiers are skipped and noted.
+- No hook files and no `src`-layout detection (backlog): neither current target needs them, and the README shows both by hand.
 
 ## Non-goals
 Finding HTTP routes, JavaScript or TypeScript repos, choosing argument values.

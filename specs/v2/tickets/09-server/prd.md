@@ -16,13 +16,14 @@
 3. **Every failure reaches the client as text** (D1): any `LyraError` as its own message; anything else as the exception's type and message, with the traceback on stderr. A failed pipeline is a normal result with `status: "failed"`, since it carries finished steps (D7).
 4. **Nothing in a tool call chooses a program, path, URL, header or hook** (D8). Those come from the manifest only, and `describe_stage` shows header names, never values.
 5. **Starting never fails because of a manifest.** With no projects, or only broken ones, the server starts and `list_projects` says what to do (`lyra init <repo>`).
-6. All workers stop when the session ends.
-7. Tool descriptions are written for a model that has never seen Lyra: what to call first, what `documents_from` is for, that a cold call can take minutes.
+6. All workers stop when the session ends, a running call included. Tools are async and run the engine through `anyio.to_thread.run_sync(..., abandon_on_cancel=True)`: with plain sync tools, the SDK's shutdown waits for the running call, up to its full time limit.
+7. Every tool returns a typed model with named fields, so its output schema means something.
+8. Tool descriptions are written for a model that has never seen Lyra: what to call first, what `documents_from` is for, that a cold call can take minutes.
 
 ## Decisions
 - `run_stage` and `run_pipeline` carry `read_only_hint=False`, since Lyra can't know what a target does. `list_projects` and `describe_stage` are read-only.
 - `describe_stage` answers from the lock when the stage is `checked`, so it is instant; otherwise it starts the worker.
 
-**May touch:** `src/lyra/server.py`, `src/lyra/mcp_models.py`, `tests/unit/test_server.py`, `tests/integration/test_stdio.py`
+**May touch:** `pyproject.toml` (lint exclusions for `server.py` and `mcp_models.py` only), `src/lyra/server.py`, `src/lyra/mcp_models.py`, `tests/unit/test_server.py`, `tests/integration/test_stdio.py`
 
-**Must not touch:** `src/lyra/engine.py`, `src/lyra/cli.py`, `src/lyra/models.py`, `src/lyra/registry.py`, `pyproject.toml`
+**Must not touch:** `src/lyra/engine.py`, `src/lyra/cli.py`, `src/lyra/models.py`, `src/lyra/registry.py`

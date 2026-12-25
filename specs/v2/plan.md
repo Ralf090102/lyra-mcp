@@ -1,6 +1,6 @@
 ---
 version: 2
-status: planning
+status: building
 build: orchestrated
 ---
 
@@ -74,8 +74,13 @@ Closing v2 merges `v2/build` into `main` on the user's word. PyPI is a separate 
 - **Canonical name:** `query`, `documents`, `answer`, `reference` or `scores`; what stages exchange, whatever the target calls them.
 - **Mapping:** where in a target's result each canonical field sits.
 - **Lock:** what `lyra check` last saw: signature and mapping.
-- **Cold call:** the first call of a stage in a worker, which pays for loading models.
+- **Cold call:** a call of a stage that hasn't yet succeeded in the current worker process; it pays for loading models.
 - **Owner's account:** the Claude account that may read Orion and WiQAS.
+
+## Spec review (2026-12-25)
+A fresh critic returned 36 points; the surprising ones were checked against the targets and by experiment. All were taken except:
+- *Put `args` in the lock's definition hash.* Rejected: tuning `k` would mark a stage stale each time. The lock records the args instead, and a shape error names the ones that differ.
+- *Drop the owner's check in 05.* Kept beside the new fixture: it is the only run on real code.
 
 ## Amendments
 (none)

@@ -1,14 +1,14 @@
 # 04 HTTP connector
 
-The same stages against a RAG that runs as a service.
+The same stages against a RAG that runs as a service. Replaces the stub from 02.
 
 ## Behaviour
-1. `call` sends `POST <url>` with a JSON object: the mapped inputs plus `args`. The reply's JSON goes through `lyra.worker.shape` like any Python result.
+1. `call` sends `POST <url>` with a JSON object: the mapped inputs plus `args`. The reply's JSON goes through `lyra.worker.shape` like any Python result, with the same `mapping` and `detect` rules as the wire format.
 2. `${VAR}` in a header is read from the environment at call time. An unset variable is an `InputError` naming the variable and the stage, never its value.
-3. Failures: a connection refused or DNS error is `StageFailed(phase="call")` saying the service isn't reachable at that URL; a status of 400 or above is `StageFailed` with the status and the first 2,000 characters of the body; a body that isn't JSON is `ShapeError`; exceeding the time limit is `StageTimeout`.
+3. Failures: a connection refused or DNS error is `StageFailed(phase="call")` saying the service isn't reachable at that URL; a status of 400 or above is `StageFailed` with the status and the first 2,000 characters of the body; a body that isn't JSON is `ShapeError`; a redirect is `StageFailed` naming the status and the target host. The time limit is a deadline for the whole exchange, so a reply that trickles in also ends in `StageTimeout`.
 4. Header values never appear in an error, a warning or a log line, including when the service echoes them back.
 5. `describe` returns no parameters and `accepts_extra=True`. `state()` is always `running`; `stop()` does nothing.
-6. `cold` is true for the first successful call per stage since Lyra started.
+6. `cold` and the choice of time limit follow 02's definition, with the connector's lifetime as the process.
 
 ## Decisions
 - Standard library `urllib.request`; no new dependency.
