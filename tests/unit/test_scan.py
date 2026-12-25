@@ -365,3 +365,303 @@ def test_a_repo_git_cannot_list_is_walked_and_the_notes_say_so(tmp_path: Path) -
 
     assert [candidate.call for candidate in found.candidates["retrieve"]] == ["a:search"]
     assert any("git" in note for note in found.notes)
+
+
+# --- the repo can't get anything run ------------------------------------------------------------------------
+
+
+def git(root: Path, *command: str) -> None:
+    subprocess.run(["git", "-C", str(root), *command], check=True, capture_output=True)
+
+
+def git_repo(tmp_path: Path) -> Path:
+    """One tracked and one untracked file: only a real git listing leaves the second out."""
+    root = repo(tmp_path, {"a.py": "def search(query): ...", "untracked.py": "def search(query): ..."})
+    git(root, "init", "-q")
+    git(root, "add", "a.py")
+    return root
+
+
+def plant_git(folder: Path) -> None:
+    """A `git` of the repo's own. On Windows a harmless program that fails on git's arguments."""
+    folder.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        shutil.copy(Path(os.environ["SystemRoot"]) / "System32" / "whoami.exe", folder / "git.exe")
+    else:
+        program = folder / "git"
+        program.write_text(f'#!/bin/sh\ntouch "{folder}/git.ran"\nexit 1\n', encoding="utf-8")
+        program.chmod(0o755)
+
+
+@pytest.mark.parametrize("entry", ["", ".", "bin", "{root}", "{root}/bin", "{cwd}"])
+def test_a_git_planted_in_the_repo_is_not_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entry: str) -> None:
+    root = git_repo(tmp_path)
+    cwd = tmp_path / "elsewhere" if entry == "{cwd}" else root
+    for folder in (root, root / "bin", cwd):
+        plant_git(folder)
+    monkeypatch.chdir(cwd)
+    monkeypatch.delenv("NoDefaultCurrentDirectoryInExePath", raising=False)  # when set, it hides the problem
+    monkeypatch.setenv("PATH", entry.format(root=root, cwd=cwd) + os.pathsep + os.environ["PATH"])
+
+    found = draft(root, python=sys.executable)
+
+    assert [candidate.call for candidate in found.candidates["retrieve"]] == ["a:search"]
+    assert not list(tmp_path.rglob("git.ran"))
+
+
+def test_without_a_git_on_the_path_the_folder_is_walked(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = git_repo(tmp_path)
+    monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+
+    found = draft(root, python=sys.executable)
+
+    assert len(found.candidates["retrieve"]) == 2
+    assert any("no git on PATH" in note for note in found.notes)
+
+
+def test_the_repos_own_fsmonitor_program_is_not_run(tmp_path: Path) -> None:
+    root = git_repo(tmp_path)
+    git(root, "config", "core.fsmonitor", "echo ran > fsmonitor.marker; false")
+
+    draft(root, python=sys.executable)
+
+    assert not (root / "fsmonitor.marker").exists()
+
+
+# --- one bad file or folder never stops the draft -----------------------------------------------------------
+
+GOOD = "def search(query): ..."
+
+
+@pytest.mark.skipif(getattr(os, "geteuid", lambda: 0)() == 0, reason="needs permissions that bind the user")
+def test_a_folder_that_cannot_be_read_is_skipped_and_counted(tmp_path: Path) -> None:
+    root = repo(tmp_path, {"a.py": GOOD, "data/b.py": GOOD, ".venv/pyvenv.cfg": ""})
+    for folder in ("data", ".venv"):
+        (root / folder).chmod(0)
+    try:
+        found = draft(root, python=sys.executable)
+        draft(root)  # looking for the target's own interpreter mustn't fail either
+    finally:
+        for folder in ("data", ".venv"):
+            (root / folder).chmod(0o755)
+
+    assert [candidate.call for candidate in found.candidates["retrieve"]] == ["a:search"]
+    assert any("1 folder(s)" in note and "data" in note for note in found.notes)
+
+
+@pytest.mark.parametrize(
+    "source",
+    ["def search(query, n=" + "+".join(["1"] * 500) + "): ...", "x = " + "-" * 100_000 + "1"],
+    ids=["deep default", "deep expression"],
+)
+def test_a_file_too_deep_to_read_is_skipped_and_counted(tmp_path: Path, source: str) -> None:
+    root = repo(tmp_path, {"deep.py": source, "good.py": GOOD})
+
+    found = draft(root, python=sys.executable)
+
+    assert [candidate.call for candidate in found.candidates["retrieve"]] == ["good:search"]
+    assert any("deep.py" in note for note in found.notes)
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="no named pipes among files here")
+@pytest.mark.timeout(10)
+def test_a_named_pipe_is_not_opened(tmp_path: Path) -> None:
+    root = repo(tmp_path, {"a.py": GOOD})
+    os.mkfifo(root / "z.py")
+
+    found = draft(root, python=sys.executable)
+
+    assert [candidate.call for candidate in found.candidates["retrieve"]] == ["a:search"]
+    assert any("z.py" in note and "regular" in note for note in found.notes)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlinks to devices are a POSIX matter")
+def test_a_tracked_link_to_a_device_is_not_opened(tmp_path: Path) -> None:
+    root = repo(tmp_path, {"a.py": GOOD})
+    (root / "z.py").symlink_to(os.devnull)  # stands for any device; a regression with /dev/zero would never end
+    git(root, "init", "-q")
+    git(root, "add", "a.py", "z.py")
+
+    found = draft(root, python=sys.executable)
+
+    assert any("z.py" in note and "regular" in note for note in found.notes)
+
+
+# --- constructors -------------------------------------------------------------------------------------------
+
+USES_BASE = "class Retriever(Base):\n    def retrieve(self, query): ..."
+NEEDS_CONFIG = "class Base:\n    def __init__(self, config): ...\n"
+
+
+@pytest.mark.parametrize(
+    ("files", "needs"),
+    [
+        ({"a.py": NEEDS_CONFIG + USES_BASE}, ("config",)),
+        ({"a.py": "from z import Base\n" + USES_BASE, "z.py": NEEDS_CONFIG}, ("config",)),
+        # The base in the same file is the one meant.
+        ({"a.py": NEEDS_CONFIG, "m.py": "class Base:\n    pass\n" + USES_BASE}, ()),
+        (
+            {"a.py": NEEDS_CONFIG + "class Middle(Base):\n    pass\n" + USES_BASE.replace("(Base)", "(Middle)")},
+            ("config",),
+        ),
+        (
+            {"a.py": NEEDS_CONFIG.replace("Base:", "Base(Generic[T]):") + USES_BASE.replace("(Base)", "(Base[int])")},
+            ("config",),
+        ),
+        (
+            {
+                "a.py": "@dataclass\nclass Base:\n    index: str\n    size: int\n@dataclass\nclass Retriever(Base):\n    size: int = 1\n    def retrieve(self, query): ..."
+            },
+            ("index",),
+        ),
+        ({"a.py": "@dataclass\nclass Base:\n    index: str\n" + USES_BASE}, ("index",)),
+    ],
+    ids=["same file", "other file", "same file first", "two levels", "generic", "dataclass", "child of a dataclass"],
+)
+def test_a_constructor_inherited_from_a_scanned_class_counts(
+    tmp_path: Path, files: dict[str, str], needs: tuple[str, ...]
+) -> None:
+    found = draft(repo(tmp_path, files), python=sys.executable)
+
+    assert found.candidates["retrieve"][0].needs == needs
+
+
+def test_a_pydantic_field_without_a_default_is_a_constructor_argument(tmp_path: Path) -> None:
+    text = """
+class Settings(BaseModel):
+    index: str
+    tag: str = Field(...)
+    note: str = Field(description="x")
+
+class Retriever(Settings):
+    k: int = 5
+    size: int = Field(5)
+    many: list = Field(default_factory=list)
+    _cache: dict
+    def retrieve(self, query): ...
+"""
+    found = draft(repo(tmp_path, {"a.py": text}), python=sys.executable)
+
+    assert found.candidates["retrieve"][0].needs == ("index", "tag", "note")
+
+
+def test_a_constructor_a_library_holds_is_said_to_be_unread(tmp_path: Path) -> None:
+    text = "class Retriever(LibraryStore):\n    def retrieve(self, query): ..."
+
+    found = draft(repo(tmp_path, {"a.py": text}), python=sys.executable)
+
+    assert list(load(found, tmp_path).stages) == ["retrieve"]
+    line = next(line for line in found.manifest.splitlines() if "couldn't be read" in line)
+    assert line.startswith("#") and "LibraryStore" in line
+    assert any("LibraryStore" in note and "couldn't be read" in note for note in found.notes)
+
+
+@pytest.mark.parametrize(
+    "header",
+    ["class Retriever:", "class Retriever(object):", "class Retriever(ABC):", "class Retriever(Generic[T]):"],
+)
+def test_bases_that_take_nothing_are_not_called_unread(tmp_path: Path, header: str) -> None:
+    found = draft(repo(tmp_path, {"a.py": header + "\n    def retrieve(self, query): ..."}), python=sys.executable)
+
+    assert "couldn't be read" not in found.manifest
+
+
+def test_a_class_variable_is_no_constructor_argument(tmp_path: Path) -> None:
+    text = """
+@dataclass
+class Retriever:
+    one: ClassVar[int]
+    two: typing.ClassVar
+    three: "ClassVar[str]"
+    def retrieve(self, query): ...
+"""
+    found = draft(repo(tmp_path, {"a.py": text}), python=sys.executable)
+
+    assert found.candidates["retrieve"][0].needs == ()
+
+
+def test_a_subscripted_protocol_is_no_candidate(tmp_path: Path) -> None:
+    text = "class Retriever(Protocol[T]):\n    def retrieve(self, query): ..."
+
+    assert ranked(repo(tmp_path, {"a.py": text}), "retrieve") == []
+
+
+# --- what is said, and what is written ----------------------------------------------------------------------
+
+
+def test_skipped_folders_are_skipped_in_any_case(tmp_path: Path) -> None:
+    root = repo(tmp_path, {"Tests/a.py": GOOD, "DOCS/a.py": GOOD, "app/a.py": GOOD})
+
+    assert ranked(root, "retrieve") == ["app.a:search"]
+
+
+def test_skipped_folders_are_skipped_below_the_top_level(tmp_path: Path) -> None:
+    root = repo(tmp_path, {"app/tests/a.py": GOOD, "app/sub/docs/a.py": GOOD, "app/a.py": GOOD})
+
+    assert ranked(root, "retrieve") == ["app.a:search"]
+
+
+def test_a_git_repo_that_tracks_nothing_yet_says_so(tmp_path: Path) -> None:
+    root = repo(tmp_path, {"a.py": GOOD})
+    git(root, "init", "-q")
+
+    assert any("git tracks no Python files" in note for note in draft(root, python=sys.executable).notes)
+
+
+@pytest.mark.parametrize(
+    ("kind", "source"),
+    [
+        ("retrieve", "def search(query, /): ..."),
+        ("rerank", "def rerank(query, documents, /): ..."),
+        ("generate", "def generate(question, /, style='x'): ..."),
+    ],
+)
+def test_a_function_dropped_for_a_positional_only_input_is_named(tmp_path: Path, kind: StageKind, source: str) -> None:
+    found = draft(repo(tmp_path, {"a.py": source}), python=sys.executable)
+
+    assert found.candidates[kind] == []
+    name = source.split("(")[0].removeprefix("def ")
+    assert any(f"a:{name}" in note and "hook" in note for note in found.notes)
+
+
+def test_the_notes_say_when_the_manifest_will_not_load_yet(tmp_path: Path) -> None:
+    text = "class Retriever:\n    def __init__(self, config): ...\n    def retrieve(self, query): ..."
+
+    found = draft(repo(tmp_path, {"a.py": text}), python=sys.executable)
+
+    assert any("won't load" in note for note in found.notes)
+
+
+def test_a_generators_documents_are_mapped(tmp_path: Path) -> None:
+    found = draft(repo(tmp_path, {"a.py": "def generate(question, passages=None): ..."}), python=sys.executable)
+
+    assert load(found, tmp_path).stages["generate"].input == {"query": "question", "documents": "passages"}
+
+
+@pytest.mark.parametrize(
+    ("kind", "prefixed", "exact", "params"),
+    [
+        ("rerank", "rerank_all", "rerank", "query, documents"),
+        ("generate", "generate_text", "generate", "query"),
+        ("evaluate", "evaluate_all", "evaluate", "answer"),
+        ("evaluate", "score_all", "score", "answer"),
+    ],
+)
+def test_exact_names_rank_above_prefixes_for_every_kind(
+    tmp_path: Path, kind: StageKind, prefixed: str, exact: str, params: str
+) -> None:
+    root = repo(tmp_path, {"a.py": f"def {prefixed}({params}): ...", "b.py": f"def {exact}({params}): ..."})
+
+    assert ranked(root, kind) == [f"b:{exact}", f"a:{prefixed}"]
+
+
+def test_text_from_the_repo_cannot_break_the_toml(tmp_path: Path) -> None:
+    # A format spec is the one place `ast.unparse` leaves a control character as it is.
+    root = tmp_path / ("o'dd" if os.name == "nt" else 'a "b" \\ c\nd')
+    root.mkdir()
+    source = "def search(query, sep='\"\\'\\\\\\n', pad=f'{x:\\x1b}', end=f'{x:\\r}'): ..."
+    (root / "a.py").write_text(source, encoding="utf-8")
+
+    found = draft(root, python=sys.executable)
+
+    assert load(found, tmp_path).root == root
