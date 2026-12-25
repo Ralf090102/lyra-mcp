@@ -11,6 +11,7 @@ import errno
 import io
 import json
 import os
+import re
 import signal
 import sys
 import textwrap
@@ -20,7 +21,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from lyra.errors import InputError, LyraError, ManifestError, NotFoundError
+from lyra.errors import InputError, LyraError, ManifestError, NotFoundError, StageFailed
 
 if TYPE_CHECKING:
     from lyra.engine import Engine, StageRun
@@ -134,6 +135,12 @@ def _write(path: Path, data: bytes) -> None:
         raise
 
 
+def _unused(path: Path) -> Path:
+    """`<name>.bak`, or with a number: an earlier copy may be the only one with the user's own edits."""
+    names = (path.with_name(f"{path.name}.bak{number}") for number in ("", *range(2, 1000)))
+    return next(name for name in names if not name.exists())
+
+
 def _init(args: argparse.Namespace, console: _Console) -> int:
     import tomllib
 
@@ -144,7 +151,7 @@ def _init(args: argparse.Namespace, console: _Console) -> int:
     told = tomllib.loads(drafted.manifest)
     name = told["name"]
     path = (args.home or lyra_home()) / "projects" / f"{name}.toml"
-    old = path.with_name(f"{path.name}.bak") if path.exists() else None
+    old = _unused(path) if path.exists() else None
     if old and not args.force:
         raise InputError(f"{path} exists already. --force replaces it, and keeps it as {old.name}")
     console.go_on()
@@ -195,6 +202,16 @@ def _needs(manifest: Manifest, name: str) -> set[str]:
     stage = manifest.stages[name]
     direct = {supplier for canonical in stage.input if (supplier := _supplier(manifest, stage, canonical))}
     return direct.union(*(_needs(manifest, supplier) for supplier in direct))
+
+
+def _why(error: LyraError, debug: bool) -> str:
+    """The error's text, without a traceback in which no line is the target's, as after a typo in `call`."""
+    if isinstance(error, StageFailed) and not debug:
+        files = re.findall(r'File "(.+?)", line \d', error.detail)
+        others = ("<frozen importlib", str(Path(__file__).parent))  # Python's import and Lyra itself
+        if files and all(file.startswith(others) or Path(file).parent.name == "importlib" for file in files):
+            return str(StageFailed(error.phase, error.type, error.message))
+    return str(error)
 
 
 def _short(text: str) -> str:
@@ -248,14 +265,15 @@ class _Check:
             return self.end("skipped", f"there is nothing to give it as {' or '.join(missing)}")
         project = self.manifest.name
         try:
-            description = self.engine.describe(project, stage.name, live=True).description
+            self.engine.describe(project, stage.name, live=True)
             run = self.engine.run_stage(project, stage.name, given, documents_from=documents_from, use_lock=False)
             if stage.kind in NOTHING and not run.output.documents:
                 return self.end("failed", NOTHING[stage.kind])
-            if record:
+            if record:  # described again: an edit since the first time may have made the run call another function
+                description = self.engine.describe(project, stage.name, live=True).description
                 self.engine.record_check(project, stage.name, description, run)
         except LyraError as error:
-            return self.end("failed", str(error))
+            return self.end("failed", _why(error, self.console.debug))
         self.runs[stage.name] = run
         for line in _seen(run):
             self.console.say(f"  {line}")
@@ -291,7 +309,7 @@ class _Check:
             view = self.engine.describe(self.manifest.name, stage.name, live=True)
             changes = self.engine.compare(self.manifest.name, stage.name, view.description)
         except LyraError as error:
-            return self.end("failed", str(error))
+            return self.end("failed", _why(error, self.console.debug))
         if changes:
             return self.end("failed", "\n".join(changes))
         since = ", though the manifest or its hooks have changed since" if view.status == "stale" else ""
@@ -319,7 +337,7 @@ def _check(engine: Engine, args: argparse.Namespace, console: _Console) -> int:
     stages = dict.fromkeys(
         stage for project in chosen for stage in (project.manifest.stages if project.manifest else ())
     )
-    if args.stage and stages and args.stage not in stages:
+    if args.stage and args.stage not in stages and all(project.manifest for project in chosen):
         raise NotFoundError("stage", args.stage, stages)
 
     results: list[str] = []
@@ -343,7 +361,8 @@ def _check(engine: Engine, args: argparse.Namespace, console: _Console) -> int:
             results.append("unusable")
         else:
             results += check.stages(wanted)
-        engine.stop(project.name)  # so that its models are gone before the next project loads its own
+        with contextlib.suppress(NotFoundError):  # its manifest was removed meanwhile, and that has ended the worker
+            engine.stop(project.name)  # so that its models are gone before the next project loads its own
     console.say("\n" + ", ".join(f"{count} {result}" for result, count in Counter(results).items()))
     return UNUSABLE if "unusable" in results else FAILED if "failed" in results else OK
 

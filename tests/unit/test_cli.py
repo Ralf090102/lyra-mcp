@@ -194,6 +194,12 @@ def test_init_replaces_a_manifest_only_when_forced(tmp_path: Path, toy: Path) ->
     assert kept.read_bytes() == edited and load_manifest(path).name == "mine"
     assert sorted(file.name for file in path.parent.iterdir()) == ["mine.toml", "mine.toml.bak"]
 
+    # As after "pass --python": the first copy is the only one with the user's own edits.
+    drafted = path.read_bytes()
+    again = lyra(tmp_path, "init", toy, "--name", "mine", "--force")
+    assert again.returncode == 0 and str(path.with_name("mine.toml.bak2")) in again.stdout
+    assert kept.read_bytes() == edited and path.with_name("mine.toml.bak2").read_bytes() == drafted
+
 
 def test_init_refuses_what_it_cannot_do(tmp_path: Path, toy: Path) -> None:
     nowhere = lyra(tmp_path / "home", "init", tmp_path / "gone")
@@ -222,6 +228,8 @@ def test_home_wins_over_the_variable(tmp_path: Path, toy: Path) -> None:
     assert done.returncode == 0 and (tmp_path / "given" / "projects" / "toy-rag.toml").is_file()
     assert not (tmp_path / "variable").exists()
     assert f'lyra check toy-rag --home "{tmp_path / "given"}"' in done.stdout
+    checked = lyra(tmp_path / "variable", "check", "toy-rag", "--home", tmp_path / "given")
+    assert checked.returncode == 2 and "placeholder" in checked.stderr
 
 
 # --- check ---------------------------------------------------------------------------------------------------
@@ -296,6 +304,10 @@ def test_a_changed_signature_is_named_without_a_call(tmp_path: Path, toy: Path) 
     assert "build retriever" in later and all(event.startswith("build") for event in later)
     assert entry(home, "retrieve") == locked
 
+    assert lyra(home, "check").returncode == 0
+    recorded = lyra(home, "check", "--signatures")
+    assert recorded.returncode == 0 and "4 ok" in recorded.stdout
+
 
 def test_a_failed_stage_keeps_its_old_entry_and_supplies_nothing(tmp_path: Path, toy: Path) -> None:
     home = make_home(tmp_path, toy)
@@ -337,8 +349,58 @@ def test_a_broken_manifest_does_not_stop_the_others(tmp_path: Path) -> None:
     assert done.returncode == 2 and "4 ok" in done.stdout
     assert "nope: unknown key" in done.stderr and "stages: at least one is needed" in done.stderr
     assert set(statuses(home).values()) == {"checked"}
+    # Nobody can say whether the broken one has the stage.
+    stage = lyra(home, "check", "--stage", "search")
+    assert stage.returncode == 2 and "nope: unknown key" in stage.stderr and "unknown stage" not in stage.stderr
+    assert "toy: it has no stage 'search'" in stage.stdout
     alone = lyra(home, "check", "toy", "--signatures")
     assert alone.returncode == 0 and not alone.stderr
+
+
+def test_a_manifest_removed_during_its_check_does_not_stop_the_others(waiting: Waiting) -> None:
+    later = waiting.manifest.with_name("later.toml")
+    later.write_text(waiting.manifest.read_text(encoding="utf-8").replace('"demo"', '"later"'), encoding="utf-8")
+    process = waiting.start("check")
+    workers = waiting.workers()
+    waiting.manifest.unlink()
+    waiting.go.touch()
+    out, err = process.communicate(timeout=50)
+    assert (process.returncode, err) == (1, "") and "FAILED: unknown project 'demo'" in out and "1 ok" in out
+    assert statuses(waiting.home, "later") == {"find": "checked"} and not any(map(exists, workers))
+
+
+def test_an_edit_during_a_check_leaves_no_mixed_entry(waiting: Waiting) -> None:
+    """The target is still being imported when its manifest gets another function."""
+    slow = f"""from target import find
+
+def first(query): return [{{"id": "1", "content": "a"}}]
+def second(query, extra=0): return [{{"id": "1", "content": "a"}}]
+
+find("", {str(waiting.pids)!r}, {str(waiting.go)!r})
+"""
+    (waiting.go.parent / "slow.py").write_text(slow, encoding="utf-8")
+    edit(waiting.manifest, ("target:find", "slow:first"), ("args = {", "# args = {"))
+    process = waiting.start("check")
+    edit(waiting.manifest, ("slow:first", "slow:second"))
+    waiting.go.touch()
+    process.communicate(timeout=50)
+    assert process.returncode == 0 and statuses(waiting.home, "demo") == {"find": "checked"}
+    same = lyra(waiting.home, "check", "--signatures")
+    assert same.returncode == 0, same.stdout
+
+
+def test_a_traceback_is_shown_when_it_leads_into_the_target(tmp_path: Path, toy: Path) -> None:
+    home = make_home(tmp_path, toy)
+    typos = [("Retriever().query", "Retriever().qury"), ("toy.answer:evaluate", "toy.anwser:evaluate")]
+    edit(home / "projects" / "toy.toml", *typos)
+    edit(toy / "toy" / "search.py", ("class Reranker:", "class Reranker:\n    broken = property(lambda self: 1 / 0)"))
+    edit(home / "projects" / "toy.toml", ("Reranker().rerank", "Reranker().broken"))
+    plain, debug = (lyra(home, "check", "--signatures", *more) for more in ([], ["--debug"]))
+    assert plain.returncode == debug.returncode == 1
+    for told in ("AttributeError during resolve", "'qury'", "ModuleNotFoundError during import", "'toy.anwser'"):
+        assert told in plain.stdout
+    assert plain.stdout.count("Traceback") == 1 and 'search.py", line' in plain.stdout
+    assert debug.stdout.count("Traceback") == 3
 
 
 def test_names_that_do_not_exist(tmp_path: Path) -> None:
@@ -363,6 +425,12 @@ def test_one_stage_is_checked_with_what_supplies_it(tmp_path: Path) -> None:
         "evaluate": "unchecked",
     }
     assert events(home) == ["build retriever", "query", "build reranker", "rerank"]
+
+    edit(home / "projects" / "toy.toml", (', documents = "contexts" }', " }"))
+    last = lyra(home, "check", "--stage", "evaluate")  # needs only the answer, whose stage needs the documents
+    assert last.returncode == 0 and "1 ok" in last.stdout and statuses(home)["evaluate"] == "checked"
+    assert "toy.retrieve, only for its result" in last.stdout and "toy.rerank" not in last.stdout
+
     edit(home / "projects" / "toy.toml", ("{ k = 3 }", "{ k = 3, gone = 1 }"))
     broken = lyra(home, "check", "--stage", "rerank")
     assert broken.returncode == 1 and "no parameter 'gone'" in broken.stdout
