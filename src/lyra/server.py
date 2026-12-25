@@ -49,7 +49,7 @@ class _Server(MCPServer):
         for tool in await self.list_tools():
             known = tool.input_schema["properties"]
             unknown = [f"`{argument}`" for argument in arguments if argument not in known]
-            if tool.name == name and unknown:
+            if tool.name == name and known and unknown:  # some clients always send one to a tool that has none
                 raise ToolError(_sendable(f"{name} has no argument {', '.join(unknown)}. It takes {', '.join(known)}"))
         return await super().call_tool(name, arguments, context)
 
@@ -63,7 +63,9 @@ def build(engine: Engine) -> MCPServer:
             with anyio.CancelScope(shield=True):
                 await _on_a_thread(engine.close)
 
-    server = _Server("lyra", instructions=INSTRUCTIONS, version=version("lyra-mcp"), lifespan=session)
+    server = _Server(
+        "lyra", instructions=INSTRUCTIONS, version=version("lyra-mcp"), lifespan=session, log_level="WARNING"
+    )
 
     @server.tool(annotations=READS)
     async def list_projects() -> ProjectList:
@@ -108,7 +110,7 @@ def build(engine: Engine) -> MCPServer:
         documents -> answer. evaluate: answer and what else it takes -> scores.
 
         To hand on documents, leave them out of `input` and give their run's `run_id` as `documents_from`: the stage
-        then gets their whole text, while you see it shortened. The last 20 runs are kept.
+        then gets their whole text, while you see it shortened. Only recent runs are kept.
 
         The first call of a stage loads its models and can take minutes.
         """
@@ -212,7 +214,7 @@ def _aside(work: Callable[[], None]) -> None:
 
     threading.Thread(target=run, daemon=True).start()
     while not done.done():
-        futures.wait([done], 0.2)
+        futures.wait([done], 0.5)
     done.result()
 
 

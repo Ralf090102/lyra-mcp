@@ -163,6 +163,7 @@ def test_a_wrong_call_is_explained(connect: Connect, tmp_path: Path) -> None:
     # The SDK drops such an argument, so the run would look as if `k` had been used.
     told = lyra.error("run_stage", **retrieve, k=1)
     assert "no argument `k`" in told and "args" in told
+    assert lyra.data("list_projects", random_string="x")["projects"]  # some clients send one to a tool without any
     assert events(tmp_path / "lyra home") == []
 
 
