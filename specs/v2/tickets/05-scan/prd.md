@@ -1,0 +1,28 @@
+# 05 Drafting a manifest from a repo
+
+The library behind `lyra init`. The command line is 08.
+
+## Behaviour
+1. `draft(root, name=None, python=None) -> Draft` reads the repo's Python files as text and parses them with `ast`. It never imports or runs target code.
+2. Files: `git ls-files '*.py'` when the root is a git repo, otherwise a walk that skips hidden folders, virtual environments, `node_modules`, `site-packages`, `build` and `dist`. Tests, docs, examples and migrations folders are skipped. Files over 1 MB or with syntax errors are skipped and counted.
+3. Candidates are module-level functions and public methods of module-level classes, ranked per kind:
+   - *name*: retrieve: `retrieve`, `query`, `search`, `similarity_search*`, `invoke`; rerank: `rerank*`; generate: `generate*`, `answer`, `ask`; evaluate: `evaluate*`, `score*`. Exact names rank above prefixes.
+   - *class name* containing `Retriev`, `Rerank`, `Generat` or `Evaluat` for its own kind ranks up. A path holding the kind's word ranks up.
+   - *first parameter* named `query`, `question`, `query_text`, `text`, `input` or `str_or_query_bundle` ranks up; a function with no such parameter isn't a retrieve or generate candidate. A rerank candidate needs a second parameter for documents (`documents`, `search_results`, `results`, `nodes`, `docs`, `passages`).
+   - *constructor*: a class that can be built with no arguments ranks above one that can't.
+4. The draft is TOML text that `load_manifest` accepts whenever at least one stage was found. The best candidate per kind is an active stage; up to three others follow as comments with file and line. `args` holds nothing, and a comment lists the parameters that could go there with their defaults.
+5. A best candidate whose class needs constructor arguments is written as a commented stage, with a hook skeleton in `Draft.hooks` that shows the class, its arguments and where to build it.
+6. Parameters that could trip the result shape, named `formatted`, `return_*`, `include_*`, `as_*` or `stream`, are pointed out in a comment beside the stage.
+7. `retrieve` and `rerank` both found: a `query` pipeline is added. `[check] query` is a placeholder the check refuses, so nobody records a meaningless question.
+8. `Draft` holds `manifest`, `hooks` (text or None), `notes` (what was skipped, what needs a decision) and `candidates`.
+
+## Decisions
+- Ranking is a fixed table with a test per rule. A wrong first guess is acceptable; a guess that hides the runner-up isn't.
+- Import path: relative to the root when packages resolve there; for a `src` layout with an installed package (`pyproject.toml` with `where = ["src"]` or `packages = ["src/..."]`), relative to `src`.
+
+## Non-goals
+Finding HTTP routes, JavaScript or TypeScript repos, choosing argument values.
+
+**May touch:** `src/lyra/scan.py`, `tests/unit/test_scan.py`, `tests/fixtures/scan_repos/`
+
+**Must not touch:** `src/lyra/manifest.py`, `src/lyra/models.py`, `pyproject.toml`

@@ -1,0 +1,22 @@
+# Board
+
+## v2: planning
+
+| Ticket | Status | Depends on | Wave | Account | Evidence |
+|---|---|---|---|---|---|
+| 01-foundation | ready | none | 1 | any | |
+| 02-contracts | ready | 01 | 2 | any | |
+| 03-worker | ready | 02 | 3 | any | |
+| 04-http-connector | ready | 02 | 3 | any | |
+| 05-scan | ready | 02 | 3 | any (one check: owner) | |
+| 06-process | ready | 03 | 4 | any | |
+| 07-engine | ready | 02 | 4 | any | |
+| 08-cli | ready | 05, 06, 07 | 5 | any | |
+| 09-server | ready | 04, 06, 07 | 5 | any | |
+| 10-real-projects | ready | 08, 09 | 6 | owner | |
+| 11-cutover | ready | 10 | 7 | any | |
+| 12-smoke-run | ready | 11 | 8 | owner | |
+
+`ready` = specified and buildable once its dependencies are `done`.
+
+**Account.** `any` tickets need only this repo and its fixtures, so either of the user's Claude accounts can build them. `owner` tickets run Orion and WiQAS, which only the owner's account may read.
