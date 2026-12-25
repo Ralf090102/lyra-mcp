@@ -19,6 +19,10 @@ One script, run by the target's own interpreter, that serves any Python target t
 - Standard library only, Python 3.9 or newer; an older interpreter gets one clear line on stderr and exit code 3.
 - Logging: nothing of Lyra's own unless `LYRA_WORKER_DEBUG=1`, then to stderr.
 
+## Known limits (for the README)
+- A function defined in a hooks file can't be sent to a process pool where children are spawned (Windows, macOS); put it in a module of the target.
+- Where the target's root holds a file named like a standard library module, such as `queue.py`, the library's wins.
+
 ## Non-goals
 Process lifecycle and timeouts (06), parallel requests, reloading changed target code (stop the project instead).
 

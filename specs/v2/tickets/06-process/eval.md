@@ -13,6 +13,6 @@ Real processes, on Windows and Linux in CI. Limits in tests are fractions of a s
 - **Claude-runs:** 20 threads making 200 mixed calls (good, raising, timing out) against one project: every caller gets its own answer or its own error, and no process is left after `stop()`.
 - **Claude-runs:** `VIRTUAL_ENV` and `PYTHONPATH` set in the parent don't reach the target; the manifest's `env` does.
 
-Edge cases: a root with spaces and non-ASCII letters, 1 MB of stderr during one call, `idle_timeout_s = 0`, both kinds of stop during a call.
+Edge cases: a root with spaces and non-ASCII letters, 1 MB of stderr during one call, `idle_timeout_s = 0`, a stop during a call, while the worker starts, and before the first call.
 
 Done when CI is green on both systems, three runs in a row.

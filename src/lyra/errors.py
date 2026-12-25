@@ -64,9 +64,11 @@ class ShapeError(LyraError):
 class StageTimeout(LyraError):
     """A call ran, or waited for a busy worker, longer than its limit."""
 
-    def __init__(self, waited_s: float, ran_s: float) -> None:
+    def __init__(self, waited_s: float, ran_s: float, worker_ended: bool = True) -> None:
         self.waited_s, self.ran_s = waited_s, ran_s
-        if ran_s:
+        if ran_s and not worker_ended:
+            text = f"no complete answer within {ran_s:.1f} s. The service may still be working on it"
+        elif ran_s:
             text = f"stopped after running {ran_s:.1f} s. The worker was ended, so its loaded models are gone and the next call is cold"
         else:
             text = f"the worker was busy with another call for {waited_s:.1f} s; nothing was run"
