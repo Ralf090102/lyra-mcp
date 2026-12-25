@@ -38,10 +38,17 @@ class _Unsent(Exception):
     """The worker was gone before the request reached it, so nothing has run."""
 
 
+def _start(thread: threading.Thread) -> None:
+    try:
+        thread.start()
+    except RuntimeError as error:  # out of threads or memory
+        raise WorkerError(f"the worker can't be watched: {error}") from error
+
+
 def _timer(seconds: float, action: Any, *args: Any) -> threading.Timer:
     timer = threading.Timer(min(seconds, threading.TIMEOUT_MAX), action, args)
     timer.daemon = True  # it must not keep Lyra from ending
-    timer.start()
+    _start(timer)
     return timer
 
 
@@ -68,14 +75,20 @@ class _Worker:
         self.why_ended: Literal["", "stopped", "late"] = ""  # empty while it runs, or when it ended by itself
         try:
             self._tree = ProcessTree([str(manifest.python), str(SCRIPT)], manifest.root, _environment(manifest))
-        except OSError as error:
+        except (OSError, ValueError) as error:  # ValueError: a name in `env` that no system takes
             raise WorkerError(f"the worker couldn't be started with {manifest.python}: {error}") from error
         self._process = self._tree.process
         self._lines: queue.SimpleQueue[bytes] = queue.SimpleQueue()  # b"" once there won't be another
         self._stderr = b""
+        self._watch = threading.Lock()
+        self._watched: object = None  # the exchange that a time limit applies to
         self._listener = threading.Thread(target=self._listen, name="lyra-worker-stderr", daemon=True)
-        self._listener.start()
-        threading.Thread(target=self._read, name="lyra-worker-stdout", daemon=True).start()
+        try:
+            _start(self._listener)
+            _start(threading.Thread(target=self._read, name="lyra-worker-stdout", daemon=True))
+        except WorkerError:
+            self._tree.end()
+            raise
 
     def _read(self) -> None:
         assert self._process.stdout
@@ -91,7 +104,7 @@ class _Worker:
                 self._stderr = (self._stderr + piece)[-4 * KEPT_STDERR :]  # a character has up to 4 bytes
 
     def alive(self) -> bool:
-        return not self.why_ended and self._process.poll() is None
+        return not self.why_ended and self._tree.running()
 
     def wait_until_ready(self) -> None:
         line = self.exchange(b"", READY_WITHIN_S)
@@ -105,7 +118,8 @@ class _Worker:
     def exchange(self, line: bytes, within: float) -> bytes:
         """The next line from the worker, after sending it `line`. Empty if it ended instead, by itself or because
         `within` seconds had passed."""
-        watchdog = _timer(within, self.end, "late")  # covers the sending too, which can block on a full pipe
+        self._watched = this = object()
+        watchdog = _timer(within, self._too_late, this)  # covers the sending too, which can block on a full pipe
         try:
             if line:
                 assert self._process.stdin
@@ -120,7 +134,16 @@ class _Worker:
             self.end("stopped")
             raise
         finally:
+            with self._watch:
+                self._watched = None
             watchdog.cancel()
+
+    def _too_late(self, exchange: object) -> None:
+        with self._watch:
+            if self._watched is not exchange:  # answered while the timer went off
+                return
+            self.why_ended = self.why_ended or "late"
+        self.end("late")
 
     def end(self, why: Literal["", "stopped", "late"] = "") -> None:
         """End it and all it started, and return when that is gone. Any thread, any number of times."""
@@ -166,6 +189,7 @@ class PythonConnector:
         self._turn = threading.Lock()  # held by the caller the worker is working for
         self._books = threading.Lock()  # for the fields below; never held while waiting for anything
         self._worker: _Worker | None = None
+        self._making = threading.Lock()  # held while a process is started, until `stop` can reach it
         self._busy = False
         self._stopped = False
         self._idle: threading.Timer | None = None
@@ -194,11 +218,12 @@ class PythonConnector:
     def stop(self) -> bool:
         with self._books:
             self._stopped = True
-            worker, self._worker = self._worker, None
             self._cancel_idle()
+        with self._making, self._books:
+            worker = self._worker
             running = worker is not None and worker.alive()
         if worker:
-            worker.end("stopped")
+            worker.end("stopped")  # if someone else is ending it, this waits for that
         return running
 
     def _ask(self, stage: Stage, op: Literal["describe", "call"], rest: dict[str, Any]) -> tuple[Any, dict[str, Any]]:
@@ -208,7 +233,7 @@ class PythonConnector:
         told = {"kind": stage.kind, "call": stage.call, "input": stage.input, "hooks": hooks}
         try:
             line = json.dumps({"id": number, "op": op, "stage": told, **rest}).encode() + b"\n"
-        except (TypeError, ValueError) as error:
+        except (TypeError, ValueError, RecursionError) as error:
             raise InputError(f"stage {stage.name!r}: the inputs and args have to be JSON values: {error}") from error
         key = (stage.name, stage.call)
         with self._books:
@@ -232,8 +257,10 @@ class PythonConnector:
             cold = key not in worker.warm
             within = stage.cold_timeout_s if cold or op == "describe" else stage.timeout_s
             started = time.perf_counter()
-            with contextlib.suppress(_Unsent):
+            try:
                 return worker, worker.exchange(line, within), time.perf_counter() - started, cold
+            except _Unsent:
+                worker.end()  # a venv's `python.exe` still runs for a moment when its interpreter is gone
         raise worker.failure("before it took the request, twice")
 
     @contextmanager
@@ -251,7 +278,8 @@ class PythonConnector:
             with self._books:
                 self._busy = False
                 if self._worker and self._worker.alive() and self.manifest.idle_timeout_s:
-                    self._idle = _timer(self.manifest.idle_timeout_s, self._idle_over, self._worker)
+                    with contextlib.suppress(WorkerError):  # no thread for it: then it runs until the next call
+                        self._idle = _timer(self.manifest.idle_timeout_s, self._idle_over, self._worker)
             self._turn.release()
 
     def _live_worker(self) -> _Worker:
@@ -262,18 +290,19 @@ class PythonConnector:
             return worker
         if worker:
             worker.end()  # what it started may still be there
-        with self._books:
-            stopped = self._stopped
-        if stopped:
-            raise WorkerError(f"{self.manifest.name} was stopped before this call could run")
-        worker = _Worker(self.manifest)
-        with self._books:
-            stopped = self._stopped
-            if not stopped:
-                self._worker = worker  # before it is ready, so that `stop` can reach it
-        if stopped:
-            worker.end("stopped")
-        worker.wait_until_ready()
+        with self._making:
+            with self._books:
+                stopped = self._stopped
+            if stopped:
+                raise WorkerError(f"{self.manifest.name} was stopped before this call could run")
+            worker = _Worker(self.manifest)
+            with self._books:
+                self._worker = worker
+        try:
+            worker.wait_until_ready()
+        except BaseException:  # its "ready" would be taken for the next call's answer
+            worker.end()
+            raise
         return worker
 
     def _cancel_idle(self) -> None:
@@ -306,6 +335,6 @@ def _read_reply(line: bytes, number: int, worker: _Worker) -> Any:
             reported = ShapeError(error["message"], **error["shape"])
         else:
             reported = StageFailed(error["phase"], error["type"], error["message"], error["traceback"])
-    except (ValueError, TypeError, KeyError, ValidationError):
+    except (ValueError, TypeError, KeyError, RecursionError, ValidationError):
         raise worker.failure("during the call") from None
     raise reported

@@ -117,6 +117,9 @@ if sys.platform == "win32":
     def _drop_job(job: int) -> None:
         _kernel32.CloseHandle(job)
 
+    def _running(process: subprocess.Popen[bytes]) -> bool:
+        return process.poll() is None
+
 else:
     import signal
 
@@ -133,12 +136,22 @@ else:
         with contextlib.suppress(ProcessLookupError, PermissionError):
             os.killpg(process.pid, signal.SIGKILL)
             while time.monotonic() < deadline:
-                process.poll()  # a dead leader counts until it has been waited for
+                if process.poll() is not None:  # a dead process counts until it has been waited for
+                    with contextlib.suppress(ChildProcessError):  # those it left are ours in a container, as pid 1
+                        while os.waitpid(-process.pid, os.WNOHANG)[0]:
+                            pass
                 os.killpg(process.pid, 0)  # raises once the group is empty
                 time.sleep(0.005)
 
     def _drop_job(job: int) -> None:
         pass
+
+    def _running(process: subprocess.Popen[bytes]) -> bool:
+        """Leaves a dead process unwaited-for: until then its id, which names the group, can't go to another."""
+        try:
+            return os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None
+        except ChildProcessError:
+            return False
 
 
 GONE_WITHIN_S = 5.0
@@ -172,6 +185,10 @@ class ProcessTree:
             self.process.kill()
             self.end()
             raise
+
+    def running(self) -> bool:
+        """Whether the process itself is there."""
+        return _running(self.process)
 
     def end(self) -> None:
         """Ends the tree and returns once all of it is gone, or after GONE_WITHIN_S.

@@ -63,3 +63,8 @@ def chatty(query):
 
 def environment(query):
     return found(query, cwd=os.getcwd(), **os.environ)
+
+
+def long_crash(query):
+    print("start " + "x" * 3000 + " end", file=sys.stderr)
+    os._exit(7)
