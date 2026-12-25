@@ -94,7 +94,7 @@ documents = ["text one", "text two"]  # optional; for a project that has no retr
 `load_manifest(path) -> Manifest` raises `ManifestError` listing **every** problem, each as `<file>: <key path>: <what is wrong>`. `load_all(home) -> list[Manifest | BrokenManifest]` reads `projects/*.toml` in name order; a broken file yields a `BrokenManifest(name, path, problems)` and never stops the others. `lyra_home()` is `LYRA_HOME` or `~/.lyra`.
 
 Checked at load (D6), with no target code run:
-- unknown keys anywhere; unknown kind; exactly one of `call` / `url`; `headers` only with `url`; `python`, `root` and `hooks` needed only when a stage has `call`
+- unknown keys anywhere; unknown kind; exactly one of `call` / `url`; a `url` that isn't an http(s) address or holds a user name or password (they belong in `headers`); `headers` only with `url`; `python`, `root` and `hooks` needed only when a stage has `call`
 - `root`, `hooks` and `python` exist
 - `call` matches the grammar below; `hooks:` calls need `hooks`
 - every required canonical input of the kind is mapped; no canonical name outside the kind; no two mapped to one parameter; no `args` key equal to a mapped parameter
@@ -146,14 +146,14 @@ class Connector(Protocol):
     def call(self, stage: Stage, input: dict[str, Any], args: dict[str, Any], mapping: Mapping, detect: bool) -> StageOutput: ...
     def state(self) -> Literal["stopped", "running", "busy"]: ...   # HTTP is always "running"
     def worker_id(self) -> int | None: ...   # changes whenever a new worker process starts; HTTP: constant
-    def stop(self, *, after_current_call: bool = False) -> bool: ...   # whether something was running
+    def stop(self) -> bool: ...   # for good: waiting and later calls get a WorkerError; whether something was running; never raises
 
 ConnectorFactory = Callable[[Manifest], Connector]
 ```
 This ticket ships `lyra.runtime.process.PythonConnector(manifest)` and `lyra.runtime.http.HttpConnector(manifest)` as typed stubs whose methods raise `NotImplementedError`, so 07 can import them. 04 and 06 fill them in.
 
 ## Errors (`lyra.errors`)
-`LyraError` and, under it: `ManifestError(problems)`, `NotFoundError(what, name, known)`, `InputError(message)`, `ContractError(message, params)` (arguments don't fit the function), `StageFailed(phase, type, message, detail)` (the target raised, or an HTTP error status), `ShapeError(message, field=None, path=None, found=())`, `StageTimeout(waited_s, ran_s)`, `WorkerError(message, stderr_tail)` (didn't start, or died). `str(error)` holds the whole story a caller needs, `detail` or `stderr_tail` included. 04 and 06 turn a `ShapeMismatch` or its wire form into `ShapeError`.
+`LyraError` and, under it: `ManifestError(problems)`, `NotFoundError(what, name, known)`, `InputError(message)`, `ContractError(message, params)` (arguments don't fit the function), `StageFailed(phase, type, message, detail)` (the target raised, or an HTTP error status), `ShapeError(message, field=None, path=None, found=())`, `StageTimeout(waited_s, ran_s, worker_ended=True)` (`worker_ended=False` for an HTTP service, which goes on by itself), `WorkerError(message, stderr_tail)` (didn't start, or died). `str(error)` holds the whole story a caller needs, `detail` or `stderr_tail` included. 04 and 06 turn a `ShapeMismatch` or its wire form into `ShapeError`.
 
 ## Fixed entry points
 `lyra.server.main(home: Path | None = None) -> None` (09) and `lyra.cli.main(argv: list[str] | None = None) -> int` (08). The scripts are `lyra = "lyra.cli:main"` and `lyra-mcp = "lyra.server:main"`.

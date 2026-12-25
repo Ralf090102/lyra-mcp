@@ -13,7 +13,7 @@
 
 1. **Text is cut** to `max_chars` per document and per answer (default 500, 0 for everything), marked `truncated: true` with the full length. Metadata values are cut the same way.
 2. **Cut documents can't be fed back**: a document in `input` with `truncated: true` is an `InputError` that says to use `documents_from` with the run id.
-3. **Every failure reaches the client as text** (D1): any `LyraError` as its own message; anything else as the exception's type and message, with the traceback on stderr. A failed pipeline is a normal result with `status: "failed"`, since it carries finished steps (D7).
+3. **Every failure reaches the client as text** (D1): any `LyraError` as its own message; anything else as the exception's type and message, with the traceback on stderr. Characters that UTF-8 can't hold (half a surrogate pair in a target's message) are replaced, since the client would otherwise get nothing. A failed pipeline is a normal result with `status: "failed"`, since it carries finished steps (D7).
 4. **Nothing in a tool call chooses a program, path, URL, header or hook** (D8). Those come from the manifest only, and `describe_stage` shows header names, never values.
 5. **Starting never fails because of a manifest.** With no projects, or only broken ones, the server starts and `list_projects` says what to do (`lyra init <repo>`).
 6. All workers stop when the session ends, a running call included. Tools are async and run the engine through `anyio.to_thread.run_sync(..., abandon_on_cancel=True)`: with plain sync tools, the SDK's shutdown waits for the running call, up to its full time limit.

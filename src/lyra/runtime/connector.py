@@ -30,8 +30,9 @@ class Connector(Protocol):
         """Changes whenever a new worker process starts; None while there is none. Constant for HTTP."""
         ...
 
-    def stop(self, *, after_current_call: bool = False) -> bool:
-        """End the worker. Returns whether one was running."""
+    def stop(self) -> bool:
+        """End the worker for good, a running call included. That call, those waiting and any later one raise
+        WorkerError. Returns whether a worker was running. Never raises. Does nothing for HTTP."""
         ...
 
 
