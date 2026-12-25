@@ -1,21 +1,9 @@
 {
-  "_comment": "Template only — .mcp.json itself is gitignored (machine-specific absolute paths). Regenerate the real file per-machine with `claude mcp add`, don't hand-copy this one. See README.md's 'Running on a different machine' section for the exact command.",
   "mcpServers": {
     "lyra": {
       "type": "stdio",
-      "command": "<absolute path to uv.exe on this machine — e.g. output of `where uv` / `Get-Command uv`>",
-      "args": [
-        "run",
-        "--project",
-        "<absolute path to this lyra-mcp checkout>",
-        "lyra-mcp"
-      ],
-      "env": {
-        "WIQAS_REPO_ROOT": "<absolute path to a WiQAS checkout on this machine>",
-        "WIQAS_VENV_PYTHON": "<absolute path to that checkout's .venv\\Scripts\\python.exe>",
-        "ORION_REPO_ROOT": "<absolute path to an Orion checkout on this machine, if wrapping Orion too>",
-        "ORION_VENV_PYTHON": "<absolute path to that checkout's .venv\\Scripts\\python.exe>"
-      }
+      "command": "<full path of lyra; `uv tool dir --bin` prints its folder>",
+      "args": ["serve"]
     }
   }
 }
