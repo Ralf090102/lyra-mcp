@@ -68,3 +68,13 @@ def uses_a_spawned_process(query: str) -> list[str]:
     """The new process runs the worker script again, under another `__name__`."""
     with multiprocessing.get_context("spawn").Pool(1) as pool:
         return pool.map(shout, [query])
+
+
+def closes_sys_stderr(query: str) -> list[str]:
+    sys.stderr.close()
+    return [query]
+
+
+def closes_descriptor_2(query: str) -> list[str]:
+    os.close(2)
+    return [query]

@@ -528,3 +528,17 @@ def test_it_logs_only_when_asked(start: Start) -> None:
         logged = worker.errors().splitlines()
         assert len(logged) == wanted
         assert not wanted or ("results:echo" in logged[0] and "ShapeMismatch" in logged[1])
+
+
+@pytest.mark.parametrize("name", ["closes_sys_stderr", "closes_descriptor_2"])
+def test_logging_never_ends_the_worker(start: Start, name: str) -> None:
+    worker = start(LYRA_WORKER_DEBUG="1")
+    for query in ("one", "two"):
+        reply = worker.ask("call", f"noisy:{name}", input={"query": query})
+        assert reply["ok"] or query == "two", reply  # closing the descriptor twice is the target's own error
+
+
+def test_a_target_may_patch_json(start: Start) -> None:
+    worker = start()
+    for query in ("one", "two"):
+        assert contents(worker.good("call", "patched_json:search", input={"query": query})) == [query]

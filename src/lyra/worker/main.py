@@ -5,6 +5,7 @@ This file keeps to syntax that Python 3.6 can read, so that an interpreter which
 """
 
 import asyncio
+import contextlib
 import importlib
 import importlib.util
 import inspect
@@ -56,7 +57,7 @@ class Worker:
         self.enter("resolve")
         self.params: List[Dict[str, Any]] = []
         try:
-            request = json.loads(line)
+            request = DECODER.decode(line.decode("utf-8"))
             reply["id"] = request["id"]
             reply["data"] = {"describe": self.describe, "call": self.call}[request["op"]](request)
             done = encode(reply)
@@ -151,14 +152,20 @@ class Worker:
         return {**data, "mapping": mapping, "warnings": notes + more}
 
 
+# Made here because targets replace `json.dumps` and `json.loads` with faster functions that behave differently.
+ENCODER, DECODER = json.JSONEncoder(ensure_ascii=False), json.JSONDecoder()
+
+
 def encode(message: Dict[str, Any]) -> bytes:
-    # Half a surrogate pair, which PDF extractors leave in text, has no UTF-8 form and becomes a question mark.
-    return json.dumps(message, ensure_ascii=False).encode("utf-8", "replace") + b"\n"
+    # Half a surrogate pair, as an error's text may hold, has no UTF-8 form and becomes a question mark.
+    return ENCODER.encode(message).encode("utf-8", "replace") + b"\n"
 
 
 def log(text: str) -> None:
+    """Written past `sys.stderr`, which targets close and replace. A line that can't be written is lost."""
     if os.environ.get("LYRA_WORKER_DEBUG") == "1":
-        print("lyra worker:", text, file=sys.stderr, flush=True)
+        with contextlib.suppress(OSError):
+            os.write(2, f"lyra worker: {text}\n".encode("utf-8", "replace"))
 
 
 def take_pipes() -> Tuple[BinaryIO, BinaryIO]:
