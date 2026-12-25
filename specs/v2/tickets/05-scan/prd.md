@@ -18,6 +18,8 @@ The library behind `lyra init`. The command line is 08.
 
 ## Decisions
 - Ranking is a fixed table with a test per rule. A wrong first guess is acceptable; a guess that hides the runner-up isn't.
+- What the draft says about constructors is worded as a guess ("seems to need"), and names `lyra check` as the test. Every other candidate stays listed, whatever the guess.
+- A class with an abstract method left ranks below one without, as it can't be built.
 - Import paths are relative to the root. Files whose path isn't made of identifiers are skipped and noted.
 - No hook files and no `src`-layout detection (backlog): neither current target needs them, and the README shows both by hand.
 

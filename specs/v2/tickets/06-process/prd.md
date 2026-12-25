@@ -17,6 +17,7 @@
 
 ## Decisions
 - Threads and blocking pipes, as in v1.
+- Connectors are called from threads other than the main one, so Ctrl+C never lands inside them: the command line (08) and the server (09) run the engine on worker threads and use `stop()` or `close()` to end a call.
 - Windows calls through `ctypes`; no new dependency. The suspended start was tried 10 times on the user's machine: the real interpreter was in the job and died with it every time.
 
 ## Non-goals
