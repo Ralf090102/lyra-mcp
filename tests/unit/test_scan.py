@@ -158,6 +158,41 @@ def test_every_runner_up_is_a_comment_with_file_and_line(tmp_path: Path) -> None
         assert f"# further down: {name}:search ({name}.py:2)" in found.manifest
 
 
+def test_what_is_defined_under_a_condition_is_listed_once(tmp_path: Path) -> None:
+    """As around an import that may be missing. Whether it is there only `lyra check` can tell."""
+    source = """
+try:
+    import torch
+except ImportError:
+    torch = None
+
+if torch:
+    class Reranker:
+        def rerank(self, query, documents): ...
+else:
+    class Reranker:
+        def rerank(self, query, documents): ...
+
+try:
+    pass
+except Exception:
+    def retrieve(query): ...
+
+class Generator:
+    if torch:
+        def generate(self, query): ...
+"""
+    found = draft(repo(tmp_path, {"r.py": source}), python=sys.executable)
+
+    calls = {kind: stage.call for kind, stage in load(found, tmp_path).stages.items()}
+    assert calls == {
+        "retrieve": "r:retrieve",
+        "rerank": "r:Reranker().rerank",
+        "generate": "r:Generator().generate",
+    }
+    assert "also possible" not in found.manifest
+
+
 def test_the_list_of_runners_up_says_how_many_it_leaves_out(tmp_path: Path) -> None:
     source = "\n".join(f"def similarity_search_{number}(query): ..." for number in range(60))
 

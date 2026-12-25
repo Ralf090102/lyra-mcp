@@ -339,8 +339,8 @@ def _statements(body: list[ast.stmt], top: bool = True) -> Iterator[tuple[ast.st
         if not isinstance(node, _Function | ast.ClassDef):
             for inner in ("body", "orelse", "finalbody"):
                 yield from _statements(getattr(node, inner, []), False)
-            for handler in getattr(node, "handlers", []):
-                yield from _statements(handler.body, False)
+            for part in (*getattr(node, "handlers", ()), *getattr(node, "cases", ())):
+                yield from _statements(part.body, False)
 
 
 def _targets(node: ast.stmt) -> list[ast.expr]:
@@ -479,13 +479,13 @@ def _bindings(tree: ast.Module, module: str, is_package: bool) -> dict[str, list
 
 def _definitions(tree: ast.Module, module: str) -> Iterator[tuple[str, _Function, ast.ClassDef | None, bool]]:
     """(call, function, class, is a method of an instance) for every public function and method."""
-    for node in tree.body:
+    for node, _ in _statements(tree.body):
         if isinstance(node, _Function) and not node.name.startswith("_"):
             yield f"{module}:{node.name}", node, None, False
         elif isinstance(node, ast.ClassDef) and not node.name.startswith("_"):
             if "Protocol" in map(_last_name, node.bases):
                 continue
-            for item in node.body:
+            for item, _ in _statements(node.body):
                 if not isinstance(item, _Function) or item.name.startswith("_"):
                     continue
                 decorators = {_last_name(decorator) for decorator in item.decorator_list}
@@ -524,12 +524,16 @@ def _read(path: Path, file: str, module: str) -> _Source:
         warnings.simplefilter("ignore", SyntaxWarning)
         tree = ast.parse(path.read_bytes(), filename=file)
     bindings = _bindings(tree, module, file.endswith("__init__.py"))
-    classes = {n.name: _class(n, module, file, bindings) for n in tree.body if isinstance(n, ast.ClassDef)}
+    classes = {
+        n.name: _class(n, module, file, bindings) for n, _ in _statements(tree.body) if isinstance(n, ast.ClassDef)
+    }
     for name, found in classes.items():
         if any(line > found.line for line, _, _ in bindings[name]):
             classes[name] = replace(found, doubt="it is replaced or changed in code further down")
     source = _Source(module, _Module(classes, bindings), [], [])
-    for call, function, owner, bound in _definitions(tree, module):
+    # Of several under one name, as in `if` and `else`, the last one stands for all.
+    definitions = {definition[0]: definition for definition in _definitions(tree, module)}
+    for call, function, owner, bound in definitions.values():
         for kind in _kinds(function.name):
             params = _parameters(function, bound)
             named = tuple(param for param in params if not param.positional_only)
