@@ -17,8 +17,17 @@ The reason to use Lyra: answer "is this config better?" with numbers.
 - Connectors for command-line tools and for other MCP servers.
 - Publishing to PyPI. Why: the user decides after v2 has been used for a while.
 
-- `lyra init` writing hook files and recognising `src` layouts. Why: no current target needs either.
+- `lyra init` recognising `src` layouts. Why: no current target needs it.
 - One model server shared by several Claude sessions. Why: v2 stops idle workers after 15 minutes instead.
+
+## What `lyra init` left to do by hand
+Found in ticket 10 on Orion and WiQAS. `retrieve` and `rerank` were right as drafted, functions and inputs; these edits were needed:
+- **A hooks file for `generate`, on both.** The class needs a config, which the draft says. It could also write the hooks file: the constructor with a gap for its argument, and the call.
+- **`formatted = false` for WiQAS's `retrieve`.** The draft points at the parameter; it could set it, since with `true` the function returns one text and the check fails.
+- **`enable_reranking = false` for `retrieve`, on both.** The default is `true`, so with the drafted `rerank` stage the documents are reranked twice, and the draft doesn't say so. It could, when both stages are drafted.
+- **Errors returned as an answer, on both.** Orion apologises and sets `metadata.error`, WiQAS returns `[Error: ...`. Nothing in the source's signatures shows it, so it belongs in the guide for wrapping a RAG, not in the draft.
+- **`evaluate` for WiQAS.** Its scorer lies in a folder that no import can name. The draft lists those files, and more can't be had without running them.
+- The arguments, the check's question and its reference: only the user knows them.
 
 ## Dropped from the old project note (2026-12-25)
 - Re-measuring the worker speedup: it was for client claims that are no longer planned.
