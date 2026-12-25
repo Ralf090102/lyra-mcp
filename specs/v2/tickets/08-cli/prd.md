@@ -6,7 +6,7 @@
   - Every stage runs with `use_lock=False` and a live describe, so a stale or wrong lock can't get in the way.
   - Per stage: describe, then a live call with `[check]` values: retrieve first, its documents to rerank and generate, generate's answer to evaluate. With several retrieve or generate stages, the first in the file supplies the others, unless a pipeline names one before the stage being checked. With no earlier stage to supply an input, the value comes from `[check]`; with neither, the stage is `skipped` with the reason.
   - Per stage it prints the result, seconds, the mapping it found, and for documents the count and the first one's id, score and first 80 characters, so a person can see whether the right field was read.
-  - After the call the stage is described once more, and that is what the lock gets: an edit during the check must not mix two versions in one entry.
+  - After the call the stage is described once more. If its parameters differ from those before the call, it fails and nothing is recorded: an edit must not put one version's parameters and another's result in one entry.
   - A manifest removed during its check fails its stages; the other projects are still checked.
   - `--stage` with a name that no readable manifest has is unknown only if every chosen manifest can be read; otherwise the broken one is reported.
   - A stage that passes is written to the lock. A failed stage leaves its old lock entry alone.
