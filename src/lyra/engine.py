@@ -4,16 +4,16 @@ from __future__ import annotations
 
 import copy
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import ValidationError
 
-from lyra.errors import ContractError, InputError, ManifestError, NotFoundError, ShapeError
+from lyra.errors import ContractError, InputError, LyraError, ManifestError, NotFoundError, ShapeError
 from lyra.lock import (
     LockStatus,
     Sample,
@@ -30,6 +30,7 @@ from lyra.runtime.connector import Connector, ConnectorFactory
 from lyra.runtime.http import HttpConnector
 from lyra.runtime.process import PythonConnector
 
+KEPT_RUNS = 20
 # How each canonical input is given, for people who got it wrong.
 FORMS = {
     "query": "text",
@@ -50,6 +51,24 @@ class StageRun:
     args: dict[str, Any]  # as used: the manifest's, with this run's over them
     warnings: list[str]  # the engine's, then the connector's own from `output.warnings`
     definition: str  # which version of the stage ran; `record_check` puts it in the lock
+
+
+@dataclass(frozen=True)
+class StepError:
+    type: str  # the name of a class in `lyra.errors`
+    text: str
+
+
+@dataclass(frozen=True)
+class PipelineRun:
+    """One run of a pipeline. `steps` holds the finished ones, each usable in `documents_from`."""
+
+    project: str
+    pipeline: str
+    status: Literal["ok", "failed"]
+    steps: list[StageRun]
+    failed_step: str | None = None
+    error: StepError | None = None
 
 
 @dataclass(frozen=True)
@@ -122,6 +141,11 @@ class _Project:
     def hooks_stamp(self) -> _Stamp:
         return _stamp(self.manifest.hooks) if self.manifest.hooks else None
 
+    def steps(self, pipeline: str) -> list[Stage]:
+        if pipeline not in self.manifest.pipelines:
+            raise NotFoundError("pipeline", pipeline, self.manifest.pipelines)
+        return [self.manifest.stages[step] for step in self.manifest.pipelines[pipeline].steps]
+
     def definition(self, stage: Stage) -> str:
         return definition(stage, self.hooks)
 
@@ -151,6 +175,7 @@ class Engine:
         self._factory = connectors
         self._lock = threading.Lock()  # for bookkeeping and reading small files; never held while a connector works
         self._known: dict[str, _Project] = {}
+        self._runs: dict[str, StageRun] = {}  # the last ones, the oldest first
         self._count = 0
 
     def describe(self, project: str, stage: str, live: bool = False) -> StageView:
@@ -180,18 +205,47 @@ class Engine:
         stage: str,
         input: dict[str, Any],
         args: dict[str, Any] | None = None,
+        documents_from: str | None = None,
         use_lock: bool = True,
     ) -> StageRun:
         """Run one stage. `input` is in canonical names; `args` go over the manifest's for this run only.
 
-        `use_lock=False` ignores what the last check recorded and detects the shape of the result.
+        `documents_from` is the id of an earlier run whose documents are the input. `use_lock=False` ignores what the
+        last check recorded and detects the shape of the result.
         """
         with self._using(project) as target:
             config = target.stage(stage)
-            values, merged = _prepare(
-                target, f"{project}.{stage}", [config], input, {stage: args or {}}, use_lock=use_lock
-            )
+            if documents_from is not None:
+                if "documents" in input:
+                    raise InputError(f"{project}.{stage}: give `documents` or `documents_from`, not both")
+                input = {**input, "documents": self._documents_of(documents_from)}
+            values, merged = _prepare(target, f"{project}.{stage}", [config], input, {stage: args or {}}, use_lock)
             return self._run(target, config, values, merged[stage], use_lock)
+
+    def run_pipeline(
+        self, project: str, pipeline: str, input: dict[str, Any], args: dict[str, dict[str, Any]] | None = None
+    ) -> PipelineRun:
+        """Run a pipeline's steps in order. `args` are per step: {step: {name: value}}.
+
+        What is wrong with any step's input or args is raised before the first one runs. After that nothing is raised:
+        a step that fails ends the run, and the result holds the error and every finished step.
+        """
+        with self._using(project) as target:
+            steps = target.steps(pipeline)
+            values, merged = _prepare(target, f"{project}.{pipeline}", steps, input, args or {})
+            self._confirm_args(target, steps, merged)
+            finished: list[StageRun] = []
+            for stage in steps:
+                given = {name: values[name] for name in stage.input if name in values}
+                try:
+                    run = self._run(target, stage, given, merged[stage.name])
+                except LyraError as error:
+                    reason = StepError(type(error).__name__, str(error))
+                    return PipelineRun(project, pipeline, "failed", finished, stage.name, reason)
+                finished.append(run)
+                # Only what the kind must return: the documents of a generate step are often shortened previews.
+                values.update(run.output.model_dump(include={KIND_RETURNS[stage.kind]}))
+            return PipelineRun(project, pipeline, "ok", finished)
 
     def record_check(self, project: str, stage: str, description: StageDescription, run: StageRun) -> None:
         """Write what a check saw into the lock: a live description and a run of the stage without the lock."""
@@ -246,19 +300,53 @@ class Engine:
                 raise
             message = f"{error}\n{_since_check(target.name, entry, args)}"
             raise ShapeError(message, error.field, error.path, error.found) from error
+        kept = output.model_copy(deep=True)  # the caller may change what it gets
         with self._lock:
             self._count += 1
-            run_id = f"r{self._count}"
-        warnings += output.warnings
-        return StageRun(run_id, target.name, stage.name, output, args, warnings, target.definition(stage))
+            run = StageRun(
+                run_id=f"r{self._count}",
+                project=target.name,
+                stage=stage.name,
+                output=output,
+                args=args,
+                warnings=warnings + output.warnings,
+                definition=target.definition(stage),
+            )
+            self._runs[run.run_id] = replace(run, output=kept)
+            if len(self._runs) > KEPT_RUNS:
+                del self._runs[next(iter(self._runs))]
+        return run
+
+    def _documents_of(self, run_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            run, known = self._runs.get(run_id), list(self._runs)
+        if run is None:
+            raise NotFoundError("run", run_id, known)
+        if run.output.documents is None:
+            raise InputError(f"run {run_id} ({run.project}.{run.stage}) returned no documents")
+        return [document.model_dump() for document in run.output.documents]
+
+    def _confirm_args(self, target: _Project, steps: list[Stage], args: dict[str, dict[str, Any]]) -> None:
+        """Refuse the args no step takes. One the lock doesn't know may be new, so the target is asked."""
+        refused: list[ContractError] = []
+        for stage in steps:
+            entry = target.checked(stage)
+            if entry and _unknown(args[stage.name], entry):
+                try:
+                    self._fitting_signature(target, stage, entry, list(args[stage.name]))
+                except ContractError as error:
+                    refused.append(error)
+        if len(refused) == 1:
+            raise refused[0]
+        if refused:
+            raise ContractError("\n".join(map(str, refused)))
 
     def _fitting_signature(
         self, target: _Project, stage: Stage, entry: StageLock, passed: list[str]
     ) -> StageDescription:
         """The target's signature as it is now. ContractError if it doesn't take every name in `passed`."""
         live = self._signature(target, stage)
-        names = {param.name for param in live.params}
-        refused = [] if live.accepts_extra else [name for name in passed if name not in names]
+        refused = _unknown(passed, live)
         if refused:
             locked = {param.name for param in entry.params}
             gone = [f"`{name}`" for name in refused if name in locked]
@@ -388,27 +476,39 @@ def _since_check(project: str, entry: StageLock, args: dict[str, Any]) -> str:
     return f"The result had another shape at the check of {day}. `lyra check {project}` detects and records the new one"
 
 
+def _unknown(names: Iterable[str], signature: StageLock | StageDescription) -> list[str]:
+    """Those of the names that the function doesn't take."""
+    known = {param.name for param in signature.params}
+    return [] if signature.accepts_extra else [name for name in names if name not in known]
+
+
 def _prepare(
-    target: _Project,
-    where: str,
-    steps: list[Stage],
-    input: dict[str, Any],
-    args: dict[str, dict[str, Any]],
-    use_lock: bool = True,
+    target: _Project, where: str, steps: list[Stage], input: dict[str, Any], args: dict[str, Any], use_lock: bool = True
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     """The input in canonical form and each step's merged args. One error names everything wrong with them."""
     entries = {stage.name: target.checked(stage) if use_lock else None for stage in steps}
     takes = _takes(steps, entries)
     values, problems = _read_input(steps, takes, input)
-    merged = {}
+    for name, given in args.items():
+        if name not in entries:
+            problems.append(f"`{name}` isn't a step; args are given per step, for {', '.join(entries)}")
+        elif not isinstance(given, dict):
+            problems.append(f"the args of `{name}` must be names with values, not {type(given).__name__}")
+    unknown, merged = [], {}
     for stage in steps:
-        merged[stage.name] = copy.deepcopy({**stage.args, **args.get(stage.name, {})})
+        given = args.get(stage.name)
+        merged[stage.name] = copy.deepcopy({**stage.args, **(given if isinstance(given, dict) else {})})
         for canonical, parameter in stage.input.items():
             if parameter in merged[stage.name]:
-                problems.append(f"`{parameter}` is filled by the input `{canonical}`, so it can't be an arg")
+                problems.append(f"arg `{parameter}` of {stage.name} is already filled by the input `{canonical}`")
+        entry = entries[stage.name]
+        if entry:
+            unknown += [
+                f"{stage.name} had no parameter `{name}` when checked" for name in _unknown(merged[stage.name], entry)
+            ]
     if problems:
         needs = [f"{name} ({FORMS[name]}{', required' if must else ''})" for name, must in takes.items()]
-        raise InputError(f"{where}: {'; '.join(problems)}. It takes {', '.join(needs)}")
+        raise InputError(f"{where}: {'; '.join(problems + unknown)}. It takes {', '.join(needs)}")
     return values, merged
 
 

@@ -18,7 +18,17 @@ from typing import Any, Literal
 import pytest
 
 from lyra.engine import Engine
-from lyra.errors import ContractError, InputError, LyraError, ManifestError, NotFoundError, ShapeError
+from lyra.errors import (
+    ContractError,
+    InputError,
+    LyraError,
+    ManifestError,
+    NotFoundError,
+    ShapeError,
+    StageFailed,
+    StageTimeout,
+    WorkerError,
+)
 from lyra.lock import read_lock
 from lyra.manifest import Manifest, Stage
 from lyra.models import Document, Mapping, Param, StageDescription, StageOutput
@@ -221,7 +231,7 @@ def test_args_for_one_run_are_gone_in_the_next(home: Path) -> None:
 
 def test_an_arg_that_the_input_already_fills_is_refused(home: Path) -> None:
     fakes = Fakes()
-    with pytest.raises(InputError, match="`search_results` is filled by the input `documents`"):
+    with pytest.raises(InputError, match="`search_results` of rerank is already filled by the input `documents`"):
         Engine(home, fakes).run_stage("toy", "rerank", {"query": "x", "documents": [CAT]}, {"search_results": []})
     assert fakes.made == []
 
@@ -567,3 +577,163 @@ def test_a_deleted_manifest_stops_its_worker(home: Path) -> None:
     with pytest.raises(NotFoundError, match="Known: none"):
         engine.run_stage("toy", "retrieve", {"query": "x"})
     assert fakes.made[0].stops == 1
+
+
+def test_documents_from_feeds_an_earlier_runs_full_documents(home: Path) -> None:
+    fakes = Fakes()
+    engine = Engine(home, fakes)
+    first = engine.run_stage("toy", "retrieve", {"query": "x"})
+    assert first.output.documents
+    first.output.documents[0].content = "cut..."  # what a caller does to its copy
+    first.output.documents[0].metadata.clear()
+    engine.run_stage("toy", "rerank", {"query": "x"}, documents_from=first.run_id)
+    assert fakes.calls[1] == ("rerank", {"query": "x", "search_results": FOUND})
+
+
+def test_documents_from_that_cannot_work_is_refused_without_a_call(home: Path) -> None:
+    fakes = Fakes()
+    engine = Engine(home, fakes)
+    engine.run_stage("toy", "retrieve", {"query": "x"})
+    engine.run_stage("toy", "evaluate", {"answer": "x", "reference": "y"})
+    calls = len(fakes.calls)
+    with pytest.raises(NotFoundError, match="unknown run 'r9'. Known: r1, r2"):
+        engine.run_stage("toy", "rerank", {"query": "x"}, documents_from="r9")
+    with pytest.raises(InputError, match="both"):
+        engine.run_stage("toy", "rerank", {"query": "x", "documents": FOUND}, documents_from="r1")
+    with pytest.raises(InputError, match=r"r2 \(toy\.evaluate\) returned no documents"):
+        engine.run_stage("toy", "rerank", {"query": "x"}, documents_from="r2")
+    with pytest.raises(InputError, match="unknown input `documents`"):
+        engine.run_stage("toy", "retrieve", {"query": "x"}, documents_from="r1")
+    assert len(fakes.calls) == calls
+
+
+def test_the_last_twenty_runs_are_kept(home: Path) -> None:
+    engine = Engine(home, Fakes())
+    for _ in range(21):
+        last = engine.run_stage("toy", "retrieve", {"query": "x"})
+    assert last.run_id == "r21"
+    with pytest.raises(NotFoundError, match=r"unknown run 'r1'\. Known: r2, r3, .*r21$"):
+        engine.run_stage("toy", "rerank", {"query": "x"}, documents_from="r1")
+    assert engine.run_stage("toy", "rerank", {"query": "x"}, documents_from="r2").run_id == "r22"
+
+
+def test_a_pipeline_hands_each_result_on_and_keeps_previews_out(home: Path) -> None:
+    """The generator returns 20 characters of each source; the evaluator gets the reranker's full documents."""
+    fakes = Fakes()
+    done = Engine(home, fakes).run_pipeline("toy", "full", {"query": "x", "reference": "y"})
+    reranked = [{**found, "score": 1.0} for found in reversed(FOUND)]
+    assert fakes.calls == [
+        ("retrieve", {"query_text": "x", "k": 3}),
+        ("rerank", {"query": "x", "search_results": FOUND}),
+        ("generate", {"query": "x", "documents": reranked}),
+        ("evaluate", {"answer": "They purr.", "reference": "y", "contexts": reranked}),
+    ]
+    assert (done.project, done.pipeline, done.status, done.failed_step, done.error) == ("toy", "full", "ok", None, None)
+    assert [(run.stage, run.run_id) for run in done.steps] == [
+        ("retrieve", "r1"),
+        ("rerank", "r2"),
+        ("generate", "r3"),
+        ("evaluate", "r4"),
+    ]
+    previews = done.steps[2].output.documents
+    assert previews and all(len(preview.content) == 20 for preview in previews)
+    assert done.steps[3].output.scores == {"overlap": 0.5, "context_chars": sum(len(d["content"]) for d in FOUND)}
+
+
+def test_pipeline_args_go_to_their_step_for_that_run(home: Path) -> None:
+    fakes = Fakes()
+    engine = Engine(home, fakes)
+    done = engine.run_pipeline("toy", "query", {"query": "x"}, {"retrieve": {"k": 1}, "rerank": {"top_k": 7}})
+    assert [run.args for run in done.steps] == [{"k": 1}, {"top_k": 7}]
+    assert [run.args for run in engine.run_pipeline("toy", "query", {"query": "x"}).steps] == [{"k": 3}, {}]
+
+
+def test_a_failed_step_keeps_what_was_finished(home: Path) -> None:
+    """D7."""
+
+    def broken(query: str, search_results: Any) -> Any:
+        raise StageFailed("call", "RuntimeError", "CUDA out of memory", "File rerank.py, line 8")
+
+    fakes = Fakes(rerank=broken)
+    engine = Engine(home, fakes)
+    failed = engine.run_pipeline("toy", "full", {"query": "x"})
+    assert (failed.status, failed.failed_step) == ("failed", "rerank")
+    assert failed.error and failed.error.type == "StageFailed"
+    assert "CUDA out of memory" in failed.error.text and "line 8" in failed.error.text
+    (first,) = failed.steps
+    assert first.output.documents == [Document(**found) for found in FOUND]
+    fakes.functions["rerank"] = rerank
+    engine.run_stage("toy", "rerank", {"query": "x"}, documents_from=first.run_id)
+    assert fakes.calls[-1] == ("rerank", {"query": "x", "search_results": FOUND})
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ContractError("missing `x`"),
+        ShapeError("no documents"),
+        StageTimeout(0, 60),
+        WorkerError("died", "Killed"),
+        InputError("ORION_TOKEN isn't set"),
+    ],
+    ids=lambda error: type(error).__name__,
+)
+def test_every_way_a_connector_fails_ends_a_pipeline_and_is_raised_by_a_stage(home: Path, error: LyraError) -> None:
+    def failing(query: str, search_results: Any) -> Any:
+        raise error
+
+    engine = Engine(home, Fakes(rerank=failing))
+    failed = engine.run_pipeline("toy", "query", {"query": "x"})
+    assert failed.error and (failed.error.type, failed.error.text) == (type(error).__name__, str(error))
+    with pytest.raises(type(error)):
+        engine.run_stage("toy", "rerank", {"query": "x", "documents": FOUND})
+
+
+@pytest.mark.parametrize(
+    ("input", "args", "expected"),
+    [
+        ({}, {}, ["toy.full", "`query` is missing", "reference (text, required)"]),
+        ({"query": "x"}, {}, ["`reference` is missing"]),
+        ({"query": 5, "reference": "y"}, {}, ["`query` must be text"]),
+        ({"query": "x", "reference": "y", "documents": []}, {}, ["`documents` can't be given: an earlier step"]),
+        ({"query": "x", "reference": "y"}, {"k": 5}, ["`k` isn't a step", "retrieve, rerank, generate, evaluate"]),
+        ({"query": "x", "reference": "y"}, {"rerank": 5}, ["args of `rerank`"]),
+        (
+            {"query": "x", "reference": "y"},
+            {"rerank": {"query": "z"}},
+            ["`query` of rerank is already filled by the input"],
+        ),
+        ({"q": "x"}, {"rerank": {"kk": 1}, "evaluate": {"jj": 1}}, ["`q`", "`reference` is missing", "`kk`", "`jj`"]),
+    ],
+)
+def test_what_is_wrong_with_any_step_is_said_before_the_first(
+    home: Path, input: dict[str, Any], args: dict[str, Any], expected: list[str]
+) -> None:
+    """D6."""
+    check(home)
+    fakes = Fakes()
+    with pytest.raises(InputError) as caught:
+        Engine(home, fakes).run_pipeline("toy", "full", input, args)
+    assert all(part in str(caught.value) for part in expected), str(caught.value)
+    assert fakes.made == []
+
+
+def test_unknown_args_of_every_step_are_refused_before_the_first(home: Path) -> None:
+    check(home)
+    fakes = Fakes()
+    engine = Engine(home, fakes)
+    given = {"query": "x", "reference": "y"}
+    with pytest.raises(ContractError) as caught:
+        engine.run_pipeline("toy", "full", given, {"rerank": {"kk": 1}, "generate": {"jj": 1}})
+    assert all(part in str(caught.value) for part in ["toy.rerank", "`kk`", "top_k", "toy.generate", "`jj`", "style"])
+    with pytest.raises(ContractError) as caught:
+        engine.run_pipeline("toy", "full", given, {"rerank": {"kk": 1}})
+    assert [param.name for param in caught.value.params] == ["query", "search_results", "top_k"]
+    assert fakes.calls == [] and engine.run_pipeline("toy", "full", given).steps[0].run_id == "r1"
+
+
+def test_an_unknown_pipeline_lists_the_known_ones(home: Path) -> None:
+    fakes = Fakes()
+    with pytest.raises(NotFoundError, match="unknown pipeline 'ful'. Known: query, full"):
+        Engine(home, fakes).run_pipeline("toy", "ful", {"query": "x"})
+    assert fakes.made == []
