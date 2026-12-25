@@ -112,7 +112,7 @@ class _Worker:
                 self._process.stdin.write(line)
                 self._process.stdin.flush()
             return self._lines.get()
-        except OSError as error:
+        except (OSError, ValueError) as error:  # ValueError: `end` has closed the pipe
             if self.why_ended:
                 return b""
             raise _Unsent from error

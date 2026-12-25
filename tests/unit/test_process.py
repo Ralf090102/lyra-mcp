@@ -314,6 +314,21 @@ def test_a_worker_that_dies_during_a_call_fails_that_call_once(make: Make, tmp_p
     assert run(connector, "echo").documents
 
 
+def test_stopping_as_the_request_is_sent_is_a_worker_error(make: Make, monkeypatch: pytest.MonkeyPatch) -> None:
+    connector = make()
+    run(connector, "echo")
+    find = connector._live_worker
+
+    def stopped_right_after() -> Any:
+        worker = find()
+        connector.stop()
+        return worker
+
+    monkeypatch.setattr(connector, "_live_worker", stopped_right_after)
+    with pytest.raises(WorkerError, match="was stopped"):
+        run(connector, "echo")
+
+
 def test_a_late_cleanup_cannot_hit_the_replacement(make: Make, monkeypatch: pytest.MonkeyPatch) -> None:
     """D5. The cleanup after a timeout hangs until the replacement is busy with a call."""
     connector, busy, real_end, first = make(), threading.Event(), jobs.ProcessTree.end, threading.Lock()
