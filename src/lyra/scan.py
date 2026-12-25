@@ -335,7 +335,7 @@ def _dotted(node: ast.expr) -> str:
 def _is_false_on_import(test: ast.expr) -> bool:
     """`if TYPE_CHECKING:` and `if __name__ == "__main__":`"""
     if isinstance(test, ast.Compare):
-        return _last_name(test.left) == "__name__" and isinstance(test.ops[0], ast.Eq)
+        return ast.unparse(test) in ("__name__ == '__main__'", "'__main__' == __name__")
     return _last_name(test) == "TYPE_CHECKING"
 
 

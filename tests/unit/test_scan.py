@@ -219,11 +219,19 @@ if __name__ == "__main__":
     def retrieve(query): ...
 else:
     def invoke(query): ...
+if "__main__" == __name__:
+    def retrieve(query): ...
+if faiss.__name__ == "faiss":
+    def similarity_search(query): ...
 def search(query): ...
 """
     found = draft(repo(tmp_path, {"r.py": source}), python=sys.executable)
 
-    assert {candidate.call for candidate in found.candidates["retrieve"]} == {"r:invoke", "r:search"}
+    assert {candidate.call for candidate in found.candidates["retrieve"]} == {
+        "r:invoke",
+        "r:search",
+        "r:similarity_search",
+    }
 
 
 def test_the_list_of_runners_up_says_how_many_it_leaves_out(tmp_path: Path) -> None:
