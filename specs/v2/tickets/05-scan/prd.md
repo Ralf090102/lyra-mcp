@@ -23,7 +23,7 @@ The library behind `lyra init`. The command line is 08.
 - Import paths are relative to the root. Files whose path isn't made of identifiers are skipped and noted.
 - No hook files and no `src`-layout detection (backlog): neither current target needs them, and the README shows both by hand.
 
-- Known limit: where a base class can't be followed (`from x import *`, a `src` layout), a class that inherits an abstract method can be the first choice. The concrete one is listed under it, and `lyra check` fails with Python's own message.
+- Known limit: where a base class can't be followed (`from x import *`, a `src` layout), a class that inherits an abstract method can be the first choice. A concrete class that writes the method is listed under it; one that only inherits it isn't drafted. `lyra check` fails with Python's own message.
 
 ## Non-goals
 Finding HTTP routes, JavaScript or TypeScript repos, choosing argument values.
