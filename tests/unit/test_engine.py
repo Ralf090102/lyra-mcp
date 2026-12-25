@@ -689,6 +689,28 @@ def test_a_manifest_mended_from_outside_is_read_again(home: Path) -> None:
     assert engine.run_stage("toy", "retrieve", {"query": "x"}).output.documents
 
 
+def test_a_hooks_file_that_cannot_be_read_for_a_moment_leaves_the_worker_alone(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """As while an editor or a virus scanner holds it."""
+    fakes, hooks, read = Fakes(), home / "projects" / "toy_hooks.py", Path.read_bytes
+    engine = Engine(home, fakes)
+    engine.run_stage("toy", "generate", {"query": "x"})
+    edit(hooks, "import", "import")
+
+    def refused(path: Path) -> bytes:
+        if path == hooks:
+            raise PermissionError("in use")
+        return read(path)
+
+    with monkeypatch.context() as held:
+        held.setattr(Path, "read_bytes", refused)
+        with pytest.raises(ManifestError, match="hooks: can't be read: in use"):
+            engine.run_stage("toy", "generate", {"query": "x"})
+    engine.run_stage("toy", "generate", {"query": "x"})
+    assert len(fakes.made) == 1 and (fakes.made[0].starts, fakes.made[0].stops) == (1, 0)
+
+
 def test_a_deleted_manifest_stops_its_worker(home: Path) -> None:
     fakes = Fakes()
     engine = Engine(home, fakes)
@@ -1028,6 +1050,16 @@ def test_close_stops_every_worker_at_the_same_time_and_for_good(home: Path) -> N
     with pytest.raises(WorkerError, match="stopped"):
         engine.run_stage("toy", "retrieve", {"query": "x"})
     assert len(fakes.made) == 2
+
+
+def test_an_ended_worker_is_forgotten(home: Path) -> None:
+    fakes = Fakes()
+    engine = Engine(home, fakes)
+    engine.run_stage("toy", "generate", {"query": "x"})
+    edit(home / "projects" / "toy_hooks.py", 'model="toy-1"', 'model="toy-2"')
+    engine.run_stage("toy", "generate", {"query": "x"})
+    engine.close()
+    assert [fake.stops for fake in fakes.made] == [1, 1]
 
 
 def test_close_does_not_wait_for_a_worker_that_will_not_stop(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:

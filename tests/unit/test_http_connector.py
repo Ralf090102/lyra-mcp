@@ -407,6 +407,13 @@ def test_a_value_written_into_the_manifest_is_hidden_too(service: Service) -> No
     assert "no such key: ***" in failure.value.detail
 
 
+def test_two_values_that_run_into_each_other_are_both_hidden(service: Service) -> None:
+    service.reply = answer("got abcdefghijkl-mnop.", status=403)
+    with pytest.raises(StageFailed) as failure:
+        run(stage(service.url, headers={"X-A": "abcdefghij", "X-B": "efghijkl-mnop"}))
+    assert "got ***." in failure.value.detail
+
+
 AWKWARD = 'p@ss "w0rd"\\x/+ y'
 
 
