@@ -57,7 +57,9 @@ def main() -> int:
             names = asyncio.run(tool_names(server, home))
         except Exception as error:  # noqa: BLE001 - any failure to start or answer is the finding
             print(f"the installed server did not start or answer: {error!r}", file=sys.stderr)
-            started = subprocess.run([str(server)], stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", timeout=30)
+            started = subprocess.run(
+                [str(server)], stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", timeout=30
+            )
             print(started.stderr[-1500:], file=sys.stderr)
             return 1
     print(f"{wheel.name}: {len(names)} tools: {', '.join(names)}")
