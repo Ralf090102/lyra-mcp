@@ -39,52 +39,100 @@ REDIRECTS = (301, 302, 303, 307, 308)
 SHAPE_NAMES = frozenset(
     (*shape.CONTENT, *shape.ID, *shape.SCORE, *shape.METADATA, *shape.ANSWER, *shape.DOCUMENT_LISTS, "node", "scores")
 )
-NO_SOURCES = "the answer's sources could not be read"  # shape's warning that goes on to quote the reply
+NO_SOURCES = "the answer's sources could not be read"  # shape's one warning that goes on to quote the reply
+# http.client sends a header as Latin-1. A reply's status line and headers are read as Latin-1, its body as UTF-8.
+SENT_AS = "latin-1"
+READ_AS = ("latin-1", "utf-8")
 
 
 # --- headers, and keeping their values out of messages --------------------------------------------------------
 
 
+def _readings(value: str) -> set[str]:
+    """A value as it can look here after a service sent it back.
+
+    The service may read the header's bytes either way, write what it read either way, and that is read either way.
+    For an ASCII value these are all the value itself.
+    """
+    held = {value.encode(SENT_AS).decode(code, "replace") for code in READ_AS}
+    return {
+        text.encode(written, "replace").decode(read, "replace")
+        for text in held
+        for written in READ_AS
+        for read in READ_AS
+    }
+
+
 def _spellings(value: str) -> set[str]:
     """How a service may write a value when it sends it back."""
-    escaped = {json.dumps(value)[1:-1], json.dumps(value, ensure_ascii=False)[1:-1]}
-    escaped |= {text.replace("/", "\\/") for text in escaped}
-    # Go escapes these three in JSON, and writes HTML quotes as numbers.
-    escaped |= {t.replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e") for t in escaped}
-    marked = {html.escape(value), html.escape(value, quote=False)}
-    marked |= {text.replace("&quot;", "&#34;").replace("&#x27;", "&#39;") for text in marked}
-    encoded = {quote(value, safe=""), quote(value), quote_plus(value)}
-    return {value, repr(value)[1:-1], repr(value.encode())[2:-1], *escaped, *marked, *encoded}
+    spelled: set[str] = set()
+    for text in _readings(value):
+        escaped = {json.dumps(text)[1:-1], json.dumps(text, ensure_ascii=False)[1:-1]}
+        escaped |= {t.replace("/", "\\/") for t in escaped}
+        # Go escapes these three in JSON, and writes HTML quotes as numbers.
+        escaped |= {t.replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e") for t in escaped}
+        marked = {html.escape(text), html.escape(text, quote=False)}
+        marked |= {t.replace("&quot;", "&#34;").replace("&#x27;", "&#39;") for t in marked}
+        written = [text.encode(code, "replace") for code in READ_AS]
+        encoded = {form for data in written for form in (quote(data, safe=""), quote(data), quote_plus(data))}
+        shown = {repr(text)[1:-1], *(repr(data)[2:-1] for data in written)}
+        shown |= {t.replace("'", "\\'") for t in shown}  # repr of a longer text that holds both quotes
+        spelled |= {text, *escaped, *marked, *encoded, *shown}
+    return spelled
 
 
 class _Scrubber:
-    """Replaces header values in whatever came from the service. Scrub first, cut to length afterwards."""
+    """Replaces header values in what came from outside, and only there: Lyra's own words stay as they are."""
 
     def __init__(self, secrets: set[str]) -> None:
         parts = {part for secret in secrets for part in SEPARATORS.split(secret) if len(part) >= SHORTEST_PART}
         hidden = {value for value in secrets | parts if len(value.strip()) >= SHORTEST_HIDDEN}
         spelled = {text for secret in hidden for value in (secret, secret.strip()) for text in _spellings(value)}
         self.spellings = sorted(spelled, key=len, reverse=True)
-        self.pattern = re.compile("|".join(map(re.escape, self.spellings)), re.IGNORECASE) if spelled else None
+        self.longest = len(self.spellings[0]) if spelled else 0
+        # A lookahead finds occurrences that overlap, the longest one at each position.
+        alternatives = "|".join(map(re.escape, self.spellings))
+        self.pattern = re.compile(f"(?=({alternatives}))", re.IGNORECASE) if spelled else None
 
-    def text(self, text: str) -> str:
-        return self.pattern.sub("***", text) if self.pattern else text
+    def text(self, text: str, cut: bool = False) -> str:
+        """`text` without header values. `cut` says that its end is missing, so a value may break off there.
 
-    def cut_off(self, text: str) -> str:
-        """For text whose end is missing: hide the start of a value that it breaks off in."""
-        lower, longest = text.lower(), 0
+        Everything to hide is found in the text as it came, before any of it is replaced.
+        """
+        if not self.pattern:
+            return text
+        spans = [(match.start(), match.start() + len(match[1])) for match in self.pattern.finditer(text)]
+        if cut and (start := self._broken_off(text)) is not None:
+            spans.append((start, len(text)))
+        pieces: list[str] = []
+        done = 0
+        for start, end in sorted(spans):
+            if start >= done:
+                pieces += [text[done:start], "***"]
+            done = max(done, end)  # one that overlaps the last is hidden with it
+        return "".join(pieces) + text[done:]
+
+    def _broken_off(self, text: str) -> int | None:
+        """Where the start of a value begins that the end of `text` breaks off in."""
+        whole = text.rstrip("\ufffd")  # the cut may fall inside a character
+        tail, longest = whole[-self.longest :].lower(), 0
         for spelling in self.spellings:
             start = spelling.lower()
-            for length in range(min(len(start) - 1, len(lower)), max(longest, SHORTEST_CUT - 1), -1):
-                if lower.endswith(start[:length]):
+            for length in range(min(len(start) - 1, len(tail)), max(longest, SHORTEST_CUT - 1), -1):
+                if tail.endswith(start[:length]):
                     longest = length
                     break
-        return text[:-longest] + "***" if longest else text
+        return len(whole) - longest if longest else None
+
+    def excerpt(self, text: str, shown: int, cut: bool = False) -> str:
+        """The first `shown` characters, scrubbed. No more than they can depend on is looked at."""
+        end = shown + self.longest
+        return self.text(text[:end], cut or len(text) > end)[:shown]
 
     def value(self, value: Any, keep: frozenset[str], depth: int = 0) -> Any:
         """A parsed reply with every string, number and key scrubbed, except the keys in `keep`."""
         if isinstance(value, str):
-            return self.text(value)
+            return self.excerpt(value, shape.EXCERPT + 1)  # one more, so that a message says it was cut
         if isinstance(value, (int, float)) and not isinstance(value, bool):
             return value if self.text(str(value)) == str(value) else "***"
         if depth > 2 * shape.MAX_DEPTH:  # deeper than any message shows
@@ -273,17 +321,15 @@ def _check_status(reply: _Reply, url: str, scrub: _Scrubber) -> None:
         else:
             target = "a redirect without a target"
         raise StageFailed("call", "Redirect", f"{what}, {target}. Redirects aren't followed")
-    body = scrub.text(reply.body.decode("utf-8", "replace"))
-    if reply.cut:
-        body = scrub.cut_off(body)
-    raise StageFailed("call", "HTTPError", what, body[:SHOWN])
+    body = scrub.excerpt(reply.body.decode("utf-8", "replace"), SHOWN, reply.cut)
+    raise StageFailed("call", "HTTPError", what, body)
 
 
 def _parse(reply: _Reply, url: str, scrub: _Scrubber) -> Any:
     try:
         return json.loads(reply.body)
     except (ValueError, RecursionError):
-        text = scrub.text(reply.body.decode("utf-8", "replace"))[: shape.EXCERPT]
+        text = scrub.excerpt(reply.body.decode("utf-8", "replace"), shape.EXCERPT)
     # Raised out here so that the parser's error, which holds the whole body, isn't chained to it.
     raise ShapeError(f"the reply of {url} isn't JSON: {text!r}")
 
@@ -302,28 +348,21 @@ def _shape(kind: str, result: Any, mapping: Mapping, detect: bool) -> Shaped | s
 
 def _read(kind: str, result: Any, mapping: Mapping, detect: bool, scrub: _Scrubber) -> Shaped:
     shaped = _shape(kind, result, mapping, detect)
-    if not isinstance(shaped, shape.ShapeMismatch) and not shaped[2]:
+    # A mismatch and one warning quote the reply, cut short, so those are made again from a scrubbed reply.
+    # The other warnings hold only Lyra's words and the manifest's paths.
+    if not isinstance(shaped, shape.ShapeMismatch) and not any(w.startswith(NO_SOURCES) for w in shaped[2]):
         return shaped
-    # A message or warning quotes the reply, cut short, so it has to be made from a scrubbed reply.
-    used = mapping.model_dump() if isinstance(shaped, shape.ShapeMismatch) else shaped[1]
-    keep = SHAPE_NAMES | {part for path in used.values() if path for part in path.split(".")}
+    paths = mapping.model_dump().values()
+    keep = SHAPE_NAMES | {part for path in paths if path for part in path.split(".")}
     clean = _shape(kind, scrub.value(result, keep), mapping, detect)
     if isinstance(shaped, shape.ShapeMismatch):
         if not isinstance(clean, shape.ShapeMismatch):
             raise ShapeError(f"the reply holds no usable {shaped.field}", shaped.field)
-        path = None if clean.path is None else scrub.text(clean.path)
-        raise ShapeError(scrub.text(str(clean)), clean.field, path, [scrub.text(name) for name in clean.found])
-    data, _, warnings = shaped
-    alike = not isinstance(clean, shape.ShapeMismatch) and (clean[0].keys(), clean[1], len(clean[2])) == (
-        data.keys(),
-        used,
-        len(warnings),
-    )
-    if not isinstance(clean, shape.ShapeMismatch) and alike:
-        warnings = clean[2]
-    else:  # the scrubbed reply reads differently, so it would say something untrue about the real one
-        warnings = [NO_SOURCES if warning.startswith(NO_SOURCES) else warning for warning in warnings]
-    return data, used, [scrub.text(warning) for warning in warnings]
+        raise ShapeError(str(clean), clean.field, clean.path, clean.found)
+    data, used, warnings = shaped
+    again = [] if isinstance(clean, shape.ShapeMismatch) else [w for w in clean[2] if w.startswith(NO_SOURCES)]
+    quoted = again[0] if again else NO_SOURCES
+    return data, used, [quoted if warning.startswith(NO_SOURCES) else warning for warning in warnings]
 
 
 class HttpConnector:

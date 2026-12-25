@@ -21,6 +21,7 @@ import pytest
 from lyra.errors import InputError, LyraError, ShapeError, StageFailed, StageTimeout
 from lyra.manifest import Manifest, Stage
 from lyra.models import Mapping, StageOutput
+from lyra.runtime import http as http_connector
 from lyra.runtime.http import HttpConnector
 
 Reply = Callable[[BaseHTTPRequestHandler], None]
@@ -693,3 +694,140 @@ def test_a_part_of_a_value_is_hidden_on_its_own(service: Service, header: str, v
     with pytest.raises(StageFailed) as failure:
         run(stage(service.url, headers={header: value}))
     assert failure.value.detail == "rejected ***."
+
+
+# --- a value sent in one encoding and read in another ---------------------------------------------------------
+
+ACCENTED = "s3cr\xe9t-v\xe4lue-\xfc"
+
+
+def reread(data: bytes) -> list[str]:
+    return [data.decode("utf-8", "replace"), data.decode("latin-1")]
+
+
+def written() -> dict[str, bytes]:
+    """The bytes a service may send back for a header it got as Latin-1."""
+    sent = ACCENTED.encode("latin-1")
+    held = {"as-latin1": sent.decode("latin-1"), "as-utf8": sent.decode("utf-8", "replace")}
+    return {
+        f"{how}, {code}": text.encode(code, "replace") for how, text in held.items() for code in ("latin-1", "utf-8")
+    }
+
+
+def leaked(text: str) -> bool:
+    """Whether any readable piece of the accented value is in a text."""
+    return any(piece in text.lower() for piece in ("s3cr", "lue-"))
+
+
+@pytest.mark.parametrize("sent_back", written())
+@pytest.mark.parametrize("where", ["body", "not json", "json", "reason", "redirect", "status line"])
+def test_an_accented_value_is_hidden_however_it_comes_back(
+    service: Service, sent_back: str, where: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    echo = written()[sent_back]
+    replies = {
+        "body": raw(b"HTTP/1.1 401 No\r\n\r\n[" + echo + b"]"),
+        "not json": raw(b"HTTP/1.1 200 OK\r\n\r\n<p>" + echo),
+        "json": raw(b'HTTP/1.1 200 OK\r\n\r\n{"message": "' + echo + b'"}'),
+        "reason": raw(b"HTTP/1.1 500 [" + echo + b"]\r\nContent-Length: 0\r\n\r\n"),
+        "redirect": raw(b"HTTP/1.1 302 Found\r\nLocation: http://" + echo + b"/x\r\nContent-Length: 0\r\n\r\n"),
+        "status line": raw(echo + b"\r\n\r\n"),
+    }
+    service.reply = replies[where]
+    monkeypatch.setenv("ORION_TOKEN", ACCENTED)
+    with pytest.raises(LyraError) as failure:
+        run(stage(service.url, headers={"X-Token": "${ORION_TOKEN}"}))
+    assert service.requests[0][2]["x-token"] == ACCENTED
+    assert not leaked(said(failure.value)), str(failure.value)
+
+
+@pytest.mark.parametrize("code", ["latin-1", "utf-8"])
+def test_a_percent_encoded_accented_value_is_hidden(service: Service, code: str) -> None:
+    service.reply = answer(f"got [{urllib.parse.quote_from_bytes(ACCENTED.encode(code), safe='')}]", status=401)
+    with pytest.raises(StageFailed) as failure:
+        run(stage(service.url, headers={"X-Token": ACCENTED}))
+    assert failure.value.detail == "got [***]"
+
+
+# --- a value that the end of a reply breaks off ---------------------------------------------------------------
+
+TWO_PARTS = "headpart-one;tail56-and-more"
+OVERLAPPING = "abc12345;zz;abc12345"
+
+
+@pytest.mark.parametrize(
+    ("value", "sent", "shown"),
+    [
+        (TWO_PARTS, "x headpart-one;tail56", "x ***"),
+        (OVERLAPPING, f"x {OVERLAPPING}", "x ***"),
+        (ACCENTED, "x s3cr\xe9t-v\xc3", "x ***"),
+    ],
+    ids=["after-a-whole-part", "starts-like-it-ends", "inside-a-character"],
+)
+def test_a_value_the_reply_breaks_off_in_leaves_no_tail(service: Service, value: str, sent: str, shown: str) -> None:
+    body = sent.encode() if value != ACCENTED else b"x " + ACCENTED.encode()[:10]
+    service.reply = raw(b"HTTP/1.1 500 No\r\nContent-Length: 500\r\n\r\n" + body)
+    with pytest.raises(StageFailed) as failure:
+        run(stage(service.url, headers={"X-Token": value}))
+    assert failure.value.detail == shown
+
+
+# --- the work of scrubbing ------------------------------------------------------------------------------------
+
+HUGE = "lorem ipsum s3cret " * 270_000  # 5 MB
+
+
+@pytest.mark.parametrize(
+    ("body", "status", "error"),
+    [(HUGE, 500, StageFailed), (HUGE, 200, ShapeError), ({"message": HUGE}, 200, ShapeError)],
+    ids=["error-status", "not-json", "wrong-shape"],
+)
+def test_a_5_mb_reply_in_an_error_is_not_all_scrubbed(
+    service: Service, body: Any, status: int, error: type[LyraError], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Counts the text the scrubber is handed, which a timer on a shared CI machine can't bound tightly."""
+    handled: list[int] = []
+    scrub = http_connector._Scrubber.text
+
+    def counting(self: Any, text: str, *rest: Any) -> str:
+        handled.append(len(text))
+        return scrub(self, text, *rest)
+
+    monkeypatch.setattr(http_connector._Scrubber, "text", counting)
+    service.reply = answer(body, status=status)
+    headers = {"X-Token": ACCENTED, "Cookie": "a=first-value-01; b=second-value-02; c=third-value-03"}
+    with pytest.raises(error):
+        run(stage(service.url, headers=headers))
+    assert 0 < sum(handled) < 100_000
+
+
+def test_a_value_beyond_the_shown_length_cant_move_into_it_unscrubbed(service: Service) -> None:
+    service.reply = answer(f"{SECRET} " * 1000, status=500)
+    with pytest.raises(StageFailed) as failure:
+        run(stage(service.url, headers={"X-Token": SECRET}))
+    assert set(failure.value.detail.split()) == {"***"}
+
+
+# --- what is Lyra's own wording -------------------------------------------------------------------------------
+
+
+def test_the_names_a_shape_goes_by_stay_in_the_message(service: Service) -> None:
+    service.reply = answer({"results": "index not built"})
+    with pytest.raises(ShapeError) as failure:
+        run(stage(service.url, headers={"X-Field": "results"}))
+    assert failure.value.found == ["results"]
+    assert "'results': 'index not built'" in str(failure.value)
+
+
+@pytest.mark.parametrize("value", ["missing", "documents"])
+def test_a_header_value_that_is_a_word_of_lyras_leaves_its_warnings_alone(service: Service, value: str) -> None:
+    service.reply = answer(TWO_DOCS)
+    assert run(stage(service.url, headers={"X-Mode": value})).warnings == SCORE_WARNING
+
+
+def test_a_header_value_that_is_a_word_of_lyras_leaves_its_errors_alone(service: Service) -> None:
+    service.reply = answer({"message": "the result is empty"})
+    with pytest.raises(ShapeError) as failure:
+        run(stage(service.url, headers={"X-Mode": "result"}))
+    assert str(failure.value).startswith("no documents found in the result, a dict: ")
+    assert "the *** is empty" in str(failure.value)
