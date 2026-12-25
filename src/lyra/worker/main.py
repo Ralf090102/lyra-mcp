@@ -5,6 +5,7 @@ This file keeps to syntax that Python 3.6 can read, so that an interpreter which
 """
 
 import asyncio
+import contextlib
 import importlib
 import importlib.util
 import inspect
@@ -15,6 +16,7 @@ import queue
 import sys
 import threading
 import traceback
+import warnings
 from types import ModuleType
 from typing import Any, BinaryIO, Callable, Dict, List, Optional, Tuple
 
@@ -22,18 +24,58 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 
 def load(name: str, path: str) -> ModuleType:
-    """Import a file under a name of its own."""
+    """Import a file under a name of its own, compiled anew: Python's cache would miss an edit within one second."""
     if name not in sys.modules:
         spec = importlib.util.spec_from_file_location(name, path)
-        assert spec and spec.loader
+        assert spec
         module = importlib.util.module_from_spec(spec)
         sys.modules[name] = module
         try:
-            spec.loader.exec_module(module)
+            with open(path, "rb") as source:
+                exec(compile(source.read(), path, "exec", dont_inherit=True), module.__dict__)
         except BaseException:
             del sys.modules[name]  # so that the next request tries again
             raise
     return sys.modules[name]
+
+
+class Loop:
+    """An event loop that modules of the target share."""
+
+    def __init__(self, loop: Any, policy: Any) -> None:
+        self.loop, self.policy = loop, policy
+
+    def use(self) -> asyncio.AbstractEventLoop:
+        """Make it current, and first replace it for everyone if a target has closed it."""
+        if self.loop is None or self.loop.is_closed():
+            self.loop = (self.policy or asyncio).new_event_loop()
+        asyncio.set_event_loop(self.loop)
+        return self.loop
+
+
+def loop_policy() -> Any:
+    """What makes this process's loops; None where Python has no policies, as from 3.16 on."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # asking is deprecated since 3.14
+        return getattr(asyncio, "get_event_loop_policy", lambda: None)()
+
+
+def current_loop(policy: Any) -> Any:
+    """The loop that is current, if any. Up to 3.13 `asyncio.get_event_loop` would make one, so this looks inside."""
+    if sys.version_info < (3, 14):
+        return getattr(getattr(policy, "_local", None), "_loop", None)
+    try:
+        return asyncio.get_event_loop()
+    except RuntimeError:
+        return None
+
+
+async def settle(awaitable: Any) -> Tuple[Any, Optional[BaseException]]:
+    """The result or the error, as a value: a `SystemExit` would end the thread that runs the loop, with no answer."""
+    try:
+        return await awaitable, None
+    except BaseException as error:  # noqa: BLE001 - raised again by the caller
+        return None, error
 
 
 class Worker:
@@ -42,8 +84,10 @@ class Worker:
     def __init__(self) -> None:
         self.shape = load("_lyra_shape", os.path.join(HERE, "shape.py"))
         self.resolve = load("_lyra_resolve", os.path.join(HERE, "resolve.py"))
+        self.process = os.getpid()
         self.kept: Dict[str, Any] = {}  # what the `()` in a call built
-        self.loop: Optional[asyncio.AbstractEventLoop] = None
+        self.shared = Loop(None, loop_policy())
+        self.loops: Dict[str, Loop] = {}  # which one each imported module uses
 
     def enter(self, phase: str) -> None:
         self.phase = phase
@@ -53,31 +97,31 @@ class Worker:
         self.enter("resolve")
         self.params: List[Dict[str, Any]] = []
         try:
-            request = json.loads(line)
+            request = DECODER.decode(line.decode("utf-8"))
             reply["id"] = request["id"]
             reply["data"] = {"describe": self.describe, "call": self.call}[request["op"]](request)
             done = encode(reply)
             log(f"{request['op']} {request['stage']['call']}: ok")
             return done
-        except KeyboardInterrupt:
-            raise
         except BaseException as error:  # noqa: BLE001 - the target's error, `sys.exit()` included, is the answer
+            if isinstance(error, KeyboardInterrupt) or os.getpid() != self.process:
+                raise  # in a child the target forked, it ends the child, whose parent wants to know how
             told = self.error(error)
             log(f"request {reply['id']}: {told['type']} during {told['phase']}")
             return encode({"id": reply["id"], "ok": False, "error": told})
 
     def error(self, error: BaseException) -> Dict[str, Any]:
+        """The error as a reply holds it. Reading it can run the target's code, which may raise again."""
+        name = type(error).__name__
         try:
             message = str(error)
-        except Exception:  # noqa: BLE001 - target code
+        except BaseException:  # noqa: BLE001 - target code
             message = "(its text can't be read)"
-        trace = "".join(traceback.format_exception(type(error), error, error.__traceback__))
-        told: Dict[str, Any] = {
-            "phase": self.phase,
-            "type": type(error).__name__,
-            "message": message,
-            "traceback": trace[-2000:],
-        }
+        try:
+            trace = "".join(traceback.format_exception(type(error), error, error.__traceback__))
+        except BaseException:  # noqa: BLE001 - "did you mean" looks through the target's objects
+            trace = "".join(traceback.format_tb(error.__traceback__)) + name + "\n"
+        told: Dict[str, Any] = {"phase": self.phase, "type": name, "message": message, "traceback": trace[-2000:]}
         if self.phase == "bind":
             told["params"] = self.params
         if self.phase == "shape":
@@ -86,14 +130,37 @@ class Worker:
                 told["shape"] = {"field": error.field, "path": error.path, "found": error.found}
         return told
 
+    def choose_loop(self) -> Loop:
+        """The loop for what was just imported, and for later modules. Those from before keep theirs."""
+        policy = loop_policy()
+        loop = current_loop(policy)
+        if loop is self.shared.loop or loop is None or loop.is_closed():
+            if type(policy) is type(self.shared.policy):
+                return self.shared
+            loop = None  # the module chose another kind, and leaves it to us to make one
+        self.shared = Loop(loop, policy)
+        return self.shared
+
+    def module(self, stage: Dict[str, Any]) -> ModuleType:
+        """The module that `call` names, with its loop made current."""
+        name = stage["call"].partition(":")[0]
+        known = "_lyra_hooks" if name == "hooks" else name
+        new, before = known not in self.loops, set(sys.modules)
+        self.loop = self.loops.get(known, self.shared)
+        self.loop.use()
+        try:
+            module = load(known, stage["hooks"]) if name == "hooks" else importlib.import_module(name)
+        finally:  # after a failed import too: the modules it did load stay, and so do their clients
+            if new:
+                self.loop = self.choose_loop()
+                self.loops.update(dict.fromkeys(set(sys.modules) - before, self.loop))
+        self.loops[known] = self.loop
+        self.loop.use()
+        return module
+
     def function(self, stage: Dict[str, Any]) -> Tuple[Callable[..., Any], inspect.Signature]:
         self.enter("import")
-        name = stage["call"].partition(":")[0]
-        module = load("_lyra_hooks", stage["hooks"]) if name == "hooks" else importlib.import_module(name)
-        if self.loop is None:
-            # Here, so that a loop policy set by the target counts and an object built next finds the loop it will use.
-            self.loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(self.loop)
+        module = self.module(stage)
         function = self.resolve.walk(module, stage["call"], self.kept, self.enter)
         return function, self.resolve.signature(function, stage)
 
@@ -112,30 +179,41 @@ class Worker:
             self.params = self.shape.to_json_safe(self.resolve.describe(signature, stage["input"]))["params"]
             raise TypeError(f"{stage['call']} {misfit}")
         self.enter("call")
+        loop = self.loop.use()  # again, since a constructor may have closed it
         result = function(**arguments)
         if inspect.isawaitable(result):
-            assert self.loop
-            result = self.loop.run_until_complete(result)
+            if loop.is_running():  # in a thread of the target
+                result, error = asyncio.run_coroutine_threadsafe(settle(result), loop).result()
+                if error is not None:
+                    raise error
+            else:
+                result = loop.run_until_complete(result)
         self.enter("shape")
-        kind, mapping, warnings = stage["kind"], request["mapping"], []
+        kind, mapping, notes = stage["kind"], request["mapping"], []
         if inspect.isgenerator(result) or inspect.isasyncgen(result):
             message = f"{stage['call']} streams its result; write a hook that collects it and returns the whole"
             raise self.shape.ShapeMismatch(message, self.shape.RETURNS[kind])
         if request["detect"]:
-            mapping, warnings = self.shape.detect(kind, result, mapping)
+            mapping, notes = self.shape.detect(kind, result, mapping)
         data, more = self.shape.apply(kind, result, mapping)
         mapping = {field: mapping.get(field) for field in self.shape.FIELDS}
-        return {**data, "mapping": mapping, "warnings": warnings + more}
+        return {**data, "mapping": mapping, "warnings": notes + more}
+
+
+# Made here because targets replace `json.dumps` and `json.loads` with faster functions that behave differently.
+ENCODER, DECODER = json.JSONEncoder(ensure_ascii=False), json.JSONDecoder()
 
 
 def encode(message: Dict[str, Any]) -> bytes:
-    # Half a surrogate pair, which PDF extractors leave in text, has no UTF-8 form and becomes a question mark.
-    return json.dumps(message, ensure_ascii=False).encode("utf-8", "replace") + b"\n"
+    # Half a surrogate pair, as an error's text may hold, has no UTF-8 form and becomes a question mark.
+    return ENCODER.encode(message).encode("utf-8", "replace") + b"\n"
 
 
 def log(text: str) -> None:
+    """Written past `sys.stderr`, which targets close and replace. A line that can't be written is lost."""
     if os.environ.get("LYRA_WORKER_DEBUG") == "1":
-        print("lyra worker:", text, file=sys.stderr, flush=True)
+        with contextlib.suppress(OSError):
+            os.write(2, f"lyra worker: {text}\n".encode("utf-8", "replace"))
 
 
 def take_pipes() -> Tuple[BinaryIO, BinaryIO]:
@@ -181,8 +259,7 @@ def main() -> None:
     lines: "queue.SimpleQueue[bytes]" = queue.SimpleQueue()
     threading.Thread(target=read, args=(requests, lines), daemon=True).start()
     line = encode({"ready": True, "python": sys.version.split()[0]})
-    process = os.getpid()
-    while os.getpid() == process:  # a child the target forked may come back here, and must not go on as a worker
+    while os.getpid() == worker.process:  # a child the target forked may come back here, and must not go on
         replies.write(line)
         replies.flush()
         line = worker.answer(lines.get())

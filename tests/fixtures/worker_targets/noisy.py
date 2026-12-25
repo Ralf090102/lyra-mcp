@@ -52,12 +52,16 @@ def leaves_a_fork(query: str) -> list[str]:
     return ["left"]
 
 
-def exits_in_a_fork(query: str) -> list[str]:
+def forks(query: str) -> list[str]:
+    """Starts a child that doesn't end by `os._exit`, and says how it ended."""
     child = os.fork()
-    if child == 0:
-        sys.exit(0)
-    os.waitpid(child, 0)
-    return [query]
+    if child:
+        return [str(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]))]
+    if query == "exits":
+        sys.exit(3)
+    if query == "fails":
+        raise LookupError("in the child")
+    return ["from the child"]
 
 
 def shout(text: str) -> str:
@@ -68,3 +72,13 @@ def uses_a_spawned_process(query: str) -> list[str]:
     """The new process runs the worker script again, under another `__name__`."""
     with multiprocessing.get_context("spawn").Pool(1) as pool:
         return pool.map(shout, [query])
+
+
+def closes_sys_stderr(query: str) -> list[str]:
+    sys.stderr.close()
+    return [query]
+
+
+def closes_descriptor_2(query: str) -> list[str]:
+    os.close(2)
+    return [query]
