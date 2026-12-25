@@ -89,3 +89,4 @@ A fresh critic returned 36 points; the surprising ones were checked against the 
 - 2026-12-25 (05): the draft words constructor claims as guesses, and the last review judges by the ticket's own rule: a wrong guess may stand, a hidden runner-up may not. Approved by the user.
 - 2026-12-25 (06, 08, 09): engine calls never run on the main thread, so Ctrl+C can't interrupt a connector halfway.
 - 2026-12-25 (08): `init --force` never overwrites a backup (`.bak`, then `.bak2`), since a second run lost the user's edits; and a check describes a stage again after its call, since an edit in between gave a mixed lock entry. Both found in 08's first review.
+- 2026-12-25 (11): it also untracks `.mcp.json`, whose machine paths its own check forbids, and drops the v1 list from `ci.yml`; neither was on its list.
