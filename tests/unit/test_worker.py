@@ -399,12 +399,77 @@ def test_what_one_stage_does_to_the_loop_does_not_reach_another(start: Start, st
     assert contents(worker.good("call", "loops:Client().search", input={"query": "hi"})) == ["on its own loop"]
 
 
-def test_a_loop_policy_that_a_target_sets_at_import_counts(start: Start) -> None:
+def answers(worker: Worker, *calls: str) -> list[str]:
+    """What each call returns for the query `hi`. A hang fails quickly."""
+    worker.patience = 5
+    return [contents(worker.good("call", call, input={"query": "hi"}))[0] for call in calls]
+
+
+def test_a_module_that_chooses_a_kind_of_loop_gets_it_and_earlier_ones_keep_theirs(start: Start) -> None:
     worker = start()
-    assert contents(worker.good("call", "loops:count", input={"query": "hi"})) == ["1"]
-    for _ in range(2):
-        data = worker.good("call", "loop_policy:search", input={"query": "hi"})
-        assert contents(data) == ["a loop of the policy", "the client's loop"]
+    earlier, client = "loops:client.search", "aio.policy_second:client.search"
+    assert answers(worker, earlier, client, earlier, client) == ["on its own loop"] * 4
+    assert answers(worker, "aio.policy_second:generate") == ["a loop of the policy"]
+
+
+@pytest.mark.parametrize("first", ["aio.plain", "aio.policy_first"])
+@pytest.mark.parametrize("keeps", ["Retriever", "Embedder"])
+def test_a_connection_outlives_a_policy_that_another_module_sets(start: Start, first: str, keeps: str) -> None:
+    """The second module sets the same kind of policy as the first, or is the only one to set any."""
+    query, generate = f"{first}:{keeps}().query", "aio.policy_second:generate"
+    found = answers(start(), query, query, generate, query, query)
+    assert found == ["hi", "hi", "a loop of the policy", "hi", "hi"]
+
+
+def test_a_module_gets_the_loop_it_makes_and_so_do_modules_after_it(start: Start) -> None:
+    calls = "loops:client.search", "aio.own_loop:client.search", "aio.uses_own_loop:client.search"
+    assert answers(start(), *calls, *calls) == ["on its own loop"] * 6
+
+
+def test_a_module_first_loaded_by_another_has_the_loop_of_that_time(start: Start) -> None:
+    calls = "aio.uses_own_loop:client.search", "aio.policy_second:client.search", "aio.own_loop:client.search"
+    assert answers(start(), *calls, *calls) == ["on its own loop"] * 6
+
+
+def test_a_hooks_file_gets_the_loop_it_makes(start: Start) -> None:
+    worker, hooks = start(), str(TARGETS / "aio" / "own_loop.py")
+    assert answers(worker, "loops:client.search") == ["on its own loop"]
+    data = worker.good("call", "hooks:client.search", hooks=hooks, input={"query": "hi"})
+    assert contents(data) == ["on its own loop"]
+
+
+def test_a_failed_import_does_not_lose_the_loop_of_what_it_loaded(start: Start, tmp_path: Path) -> None:
+    model = tmp_path / "model"
+    worker = start(MODEL_FILE=str(model))
+    assert worker.bad("call", "aio.fails_once:client.search", input={"query": "hi"})["phase"] == "import"
+    model.touch()
+    assert answers(worker, "aio.fails_once:client.search", "aio.own_loop:client.search") == ["on its own loop"] * 2
+
+
+def test_a_client_built_before_a_policy_of_the_same_kind_is_set(start: Start) -> None:
+    assert answers(start(), "aio.client_then_policy:client.search") == ["on its own loop"]
+
+
+def test_a_loop_that_a_target_runs_in_a_thread_serves_coroutines(start: Start) -> None:
+    worker = start()
+    calls = ("aio.threaded:search_from_outside", "aio.threaded:search", "aio.threaded:returns_a_future")
+    assert answers(worker, *calls, "aio.plain:Retriever().query", "loops:in_a_thread") == ["hi"] * 5
+    error = worker.bad("call", "aio.threaded:exits", input={"query": "hi"})
+    assert (error["phase"], error["type"], error["message"]) == ("call", "SystemExit", "3")
+    assert answers(worker, *calls) == ["hi"] * 3
+
+
+def test_a_constructor_that_closes_the_loop_does_not_fail_the_first_call(start: Start) -> None:
+    assert answers(start(), "loops:ClosesTheLoop().search") == ["fetched"]
+
+
+def test_modules_go_on_sharing_a_loop_after_one_has_closed_it(start: Start) -> None:
+    both = "loops:count", "aio.also_counts:count"
+    assert answers(start(), *both, "loops:closes_the_loop", *both) == ["1", "1", "hi", "2", "2"]
+
+
+def test_a_sync_function_can_wait_on_the_current_loop_itself(start: Start) -> None:
+    assert answers(start(), "loops:waits_itself", "loops:returns_a_future") == ["on its own loop", "hi"]
 
 
 def test_it_works_where_python_has_no_loop_policies(start: Start) -> None:

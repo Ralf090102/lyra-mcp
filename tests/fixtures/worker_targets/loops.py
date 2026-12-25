@@ -45,3 +45,27 @@ def runs_its_own(query: str) -> list[str]:
 def closes_the_loop(query: str) -> list[str]:
     asyncio.get_event_loop().close()
     return [query]
+
+
+def waits_itself(query: str) -> list[str]:
+    """A sync function around the client that was built at import."""
+    return asyncio.get_event_loop().run_until_complete(client.search(query))
+
+
+class ClosesTheLoop:
+    """Fetches its settings on the current loop, and closes it as if it were its own."""
+
+    def __init__(self) -> None:
+        loop = asyncio.get_event_loop()
+        self.answer = loop.run_until_complete(asyncio.sleep(0, "fetched"))
+        loop.close()
+
+    async def search(self, query: str) -> list[str]:
+        return [self.answer]
+
+
+def returns_a_future(query: str) -> asyncio.Future[list[str]]:
+    """Something to await that is no coroutine."""
+    answer = asyncio.get_event_loop().create_future()
+    answer.set_result([query])
+    return answer

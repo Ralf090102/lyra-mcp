@@ -39,6 +39,45 @@ def load(name: str, path: str) -> ModuleType:
     return sys.modules[name]
 
 
+class Loop:
+    """An event loop that modules of the target share."""
+
+    def __init__(self, loop: Any, policy: Any) -> None:
+        self.loop, self.policy = loop, policy
+
+    def use(self) -> asyncio.AbstractEventLoop:
+        """Make it current, and first replace it for everyone if a target has closed it."""
+        if self.loop is None or self.loop.is_closed():
+            self.loop = (self.policy or asyncio).new_event_loop()
+        asyncio.set_event_loop(self.loop)
+        return self.loop
+
+
+def loop_policy() -> Any:
+    """What makes this process's loops; None where Python has no policies, as from 3.16 on."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # asking is deprecated since 3.14
+        return getattr(asyncio, "get_event_loop_policy", lambda: None)()
+
+
+def current_loop(policy: Any) -> Any:
+    """The loop that is current, if any. Up to 3.13 `asyncio.get_event_loop` would make one, so this looks inside."""
+    if sys.version_info < (3, 14):
+        return getattr(getattr(policy, "_local", None), "_loop", None)
+    try:
+        return asyncio.get_event_loop()
+    except RuntimeError:
+        return None
+
+
+async def settle(awaitable: Any) -> Tuple[Any, Optional[BaseException]]:
+    """The result or the error, as a value: a `SystemExit` would end the thread that runs the loop, without an answer."""
+    try:
+        return await awaitable, None
+    except BaseException as error:  # noqa: BLE001 - raised again by the caller
+        return None, error
+
+
 class Worker:
     """Turns request lines into reply lines."""
 
@@ -47,9 +86,8 @@ class Worker:
         self.resolve = load("_lyra_resolve", os.path.join(HERE, "resolve.py"))
         self.process = os.getpid()
         self.kept: Dict[str, Any] = {}  # what the `()` in a call built
-        self.loop: Optional[asyncio.AbstractEventLoop] = None
-        self.policy: Any = None
-        self.heed_policy()
+        self.shared = Loop(None, loop_policy())
+        self.loops: Dict[str, Loop] = {}  # which one each imported module uses
 
     def enter(self, phase: str) -> None:
         self.phase = phase
@@ -92,34 +130,37 @@ class Worker:
                 told["shape"] = {"field": error.field, "path": error.path, "found": error.found}
         return told
 
-    def use_loop(self) -> None:
-        """Make the worker's loop current, for clients that take it when they are built. Targets may have closed it."""
-        if self.loop is None or self.loop.is_closed():
-            self.loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(self.loop)
+    def choose_loop(self) -> Loop:
+        """The loop for what was just imported, and for later modules. Those from before keep theirs."""
+        policy = loop_policy()
+        loop = current_loop(policy)
+        if loop is self.shared.loop or loop is None or loop.is_closed():
+            if type(policy) is type(self.shared.policy):
+                return self.shared
+            loop = None  # the module chose another kind, and leaves it to us to make one
+        self.shared = Loop(loop, policy)
+        return self.shared
 
-    def heed_policy(self) -> None:
-        """Change to the kind of loop a target chose at import, and to the loop it may have been given since."""
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")  # asking for either is deprecated in some versions
-            policy = getattr(asyncio, "get_event_loop_policy", lambda: None)()  # gone in 3.16
-            if policy is not self.policy:
-                self.policy = policy
-                try:
-                    self.loop = asyncio.get_event_loop()
-                except RuntimeError:
-                    self.loop = None
-        self.use_loop()
+    def module(self, stage: Dict[str, Any]) -> ModuleType:
+        """The module that `call` names, with its loop made current."""
+        name = stage["call"].partition(":")[0]
+        known = "_lyra_hooks" if name == "hooks" else name
+        new, before = known not in self.loops, set(sys.modules)
+        self.loop = self.loops.get(known, self.shared)
+        self.loop.use()
+        try:
+            module = load(known, stage["hooks"]) if name == "hooks" else importlib.import_module(name)
+        finally:  # after a failed import too: the modules it did load stay, and so do their clients
+            if new:
+                self.loop = self.choose_loop()
+                self.loops.update(dict.fromkeys(set(sys.modules) - before, self.loop))
+        self.loops[known] = self.loop
+        self.loop.use()
+        return module
 
     def function(self, stage: Dict[str, Any]) -> Tuple[Callable[..., Any], inspect.Signature]:
         self.enter("import")
-        self.use_loop()
-        name = stage["call"].partition(":")[0]
-        known = "_lyra_hooks" if name == "hooks" else name
-        new = known not in sys.modules
-        module = load(known, stage["hooks"]) if name == "hooks" else importlib.import_module(name)
-        if new:
-            self.heed_policy()
+        module = self.module(stage)
         function = self.resolve.walk(module, stage["call"], self.kept, self.enter)
         return function, self.resolve.signature(function, stage)
 
@@ -138,10 +179,15 @@ class Worker:
             self.params = self.shape.to_json_safe(self.resolve.describe(signature, stage["input"]))["params"]
             raise TypeError(f"{stage['call']} {misfit}")
         self.enter("call")
+        loop = self.loop.use()  # again, since a constructor may have closed it
         result = function(**arguments)
         if inspect.isawaitable(result):
-            assert self.loop
-            result = self.loop.run_until_complete(result)
+            if loop.is_running():  # in a thread of the target
+                result, error = asyncio.run_coroutine_threadsafe(settle(result), loop).result()
+            else:
+                result, error = loop.run_until_complete(settle(result))
+            if error is not None:
+                raise error
         self.enter("shape")
         kind, mapping, notes = stage["kind"], request["mapping"], []
         if inspect.isgenerator(result) or inspect.isasyncgen(result):
