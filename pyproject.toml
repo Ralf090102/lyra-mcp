@@ -70,13 +70,11 @@ extend-exclude = [
     "specs",
     # A deliberate syntax error lives here.
     "tests/fixtures/scan_repos",
-    # v1 code: 09 removes the lines for server.py and mcp_models.py, 11 removes the rest.
+    # v1 code: 11 removes these lines.
     "src/lyra/core",
     "src/lyra/adapters",
     "src/lyra/pipelines",
     "src/lyra/registry.py",
-    "src/lyra/server.py",
-    "src/lyra/mcp_models.py",
     "tests/fixtures/fake_runner_echo.py",
     "tests/integration/test_orion_live_pipeline.py",
     "tests/integration/test_wiqas_eval_live.py",
@@ -106,7 +104,7 @@ select = ["E4", "E7", "E9", "F", "B", "BLE", "S110", "TRY2", "TRY4"]
 [tool.mypy]
 python_version = "3.12"
 files = ["src/lyra", "scripts"]
-exclude = ["src/lyra/(core|adapters|pipelines)/", "src/lyra/(registry|server|mcp_models)\\.py$"]
+exclude = ["src/lyra/(core|adapters|pipelines)/", "src/lyra/registry\\.py$"]
 disallow_untyped_defs = true
 warn_unused_ignores = true
 warn_redundant_casts = true
