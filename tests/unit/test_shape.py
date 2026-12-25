@@ -252,6 +252,7 @@ def test_json_safe_text_of_an_object_is_the_same_twice() -> None:
     assert to_json_safe(object()) == to_json_safe(object())
 
 
+@pytest.mark.frameworks
 def test_numpy_values() -> None:
     numpy = pytest.importorskip("numpy")
     assert to_json_safe({"a": numpy.float32(0.5), "b": numpy.arange(3)}) == {"a": 0.5, "b": [0, 1, 2]}

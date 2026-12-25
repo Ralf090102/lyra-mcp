@@ -1,14 +1,14 @@
 # 08 Command line: `lyra init`, `lyra check`, `lyra serve`
 
 ## Behaviour
-- **`lyra init <repo> [--name N] [--python P] [--force]`** writes `<home>/projects/<name>.toml` from 05's draft. The name defaults to the folder's, in lower case with other characters as `-`. It prints each stage it chose with file and line, what needs a decision, and the next command. An existing manifest is never overwritten without `--force`, which keeps the old one as `<name>.toml.bak`.
+- **`lyra init <repo> [--name N] [--python P] [--force]`** writes `<home>/projects/<name>.toml` from 05's draft. The name defaults to the folder's, in lower case with other characters as `-`. It prints each stage it chose with file and line, what needs a decision, and the next command. When the draft has no active stage, it says that the manifest needs a hook before `lyra check` can load it, and still exits 0. An existing manifest is never overwritten without `--force`, which keeps the old one as `<name>.toml.bak`.
 - **`lyra check [project ...] [--stage S] [--signatures]`** with no project checks all of them.
   - Every stage runs with `use_lock=False` and a live describe, so a stale or wrong lock can't get in the way.
   - Per stage: describe, then a live call with `[check]` values: retrieve first, its documents to rerank and generate, generate's answer to evaluate. With several retrieve or generate stages, the first in the file supplies the others, unless a pipeline names one before the stage being checked. With no earlier stage to supply an input, the value comes from `[check]`; with neither, the stage is `skipped` with the reason.
   - Per stage it prints the result, seconds, the mapping it found, and for documents the count and the first one's id, score and first 80 characters, so a person can see whether the right field was read.
   - A stage that passes is written to the lock. A failed stage leaves its old lock entry alone.
   - A retrieve that returns no documents fails: "the check query found nothing; choose one your data answers".
-  - The placeholder query from `init` is refused.
+  - The placeholder query from `init` (`lyra.scan.PLACEHOLDER_QUERY`) is refused.
   - `--signatures` compares signatures with the lock and calls nothing: a changed or missing parameter fails. This is the quick check to run after a target changes; it still imports the target and builds the object.
   - Workers are stopped at the end.
   - Exit codes: 0 all passed or skipped, 1 a stage failed, 2 a usage or manifest error.
