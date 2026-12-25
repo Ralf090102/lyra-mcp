@@ -274,10 +274,12 @@ def test_whether_a_call_is_cold_is_decided_when_it_is_sent(make: Make, tmp_path:
     assert 0.29 < late.value.ran_s < 10 and first().documents
 
 
-def test_describing_has_the_cold_limit(make: Make) -> None:
-    connector = make()
+def test_describing_has_the_cold_limit(make: Make, monkeypatch: pytest.MonkeyPatch) -> None:
+    connector, start, limits = make(), process._timer, []
     run(connector, "echo")
-    assert connector.describe(stage("echo", timeout=1e-6)).params
+    monkeypatch.setattr(process, "_timer", lambda seconds, *rest: (limits.append(seconds), start(seconds, *rest))[1])
+    connector.describe(stage("echo", timeout=5, cold=50))
+    assert limits[0] == 50
 
 
 def test_the_time_limit_of_an_answered_call_cannot_end_the_next(make: Make, monkeypatch: pytest.MonkeyPatch) -> None:
