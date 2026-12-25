@@ -56,7 +56,9 @@ def exists(pid: int) -> bool:
         return waiting
     try:
         os.kill(pid, 0)
-        return Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0] != "Z"
+        # Its other threads can be there, and hold its pipes, for some milliseconds after the main one.
+        others = len(os.listdir(f"/proc/{pid}/task")) > 1
+        return others or Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0] != "Z"
     except (ProcessLookupError, FileNotFoundError):
         return False
 
@@ -230,7 +232,8 @@ def test_a_line_that_is_no_reply_ends_the_worker(
 ) -> None:
     script = tmp_path / "script.py"
     script.write_text(
-        f"import time\nprint('{{\"ready\": true}}', flush=True)\ninput()\nprint({reply!r}, flush=True)\ntime.sleep(60)",
+        "import json, os, time\nprint(json.dumps({'ready': True, 'pid': os.getpid()}), flush=True)\n"
+        f"input()\nprint({reply!r}, flush=True)\ntime.sleep(60)",
         encoding="utf-8",
     )
     monkeypatch.setattr(process, "SCRIPT", script)
@@ -381,6 +384,59 @@ def test_a_worker_that_died_a_moment_ago_is_replaced(make: Make, tmp_path: Path,
         while exists(old):
             pass
         assert pid_of(run(connector, "echo")) != old
+
+
+def test_a_helper_that_ends_does_not_take_the_worker_along(make: Make, tmp_path: Path) -> None:
+    """One that was started before the worker was ready, as a `sitecustomize` may do."""
+    (tmp_path / "sitecustomize.py").write_text(
+        f"""
+import os, subprocess, sys
+if os.environ.pop("HELPER", None):
+    helper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(1)"])
+    print(helper.pid, file=open({str(tmp_path / "helper")!r}, "w"), flush=True)
+""",
+        encoding="utf-8",
+    )
+    connector = make(env={"PYTHONPATH": str(tmp_path), "HELPER": "yes"})
+    worker = pid_of(run(connector, "echo"))
+    [helper] = lines(tmp_path / "helper", 1)
+    wait_for(lambda: not exists(helper))
+    again = run(connector, "echo")
+    assert pid_of(again) == worker and not again.cold
+
+
+def test_a_stop_while_a_bad_line_is_judged_is_told(make: Make, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    script = tmp_path / "script.py"
+    script.write_text("import time\nprint('hello', flush=True)\ntime.sleep(60)", encoding="utf-8")
+    monkeypatch.setattr(process, "SCRIPT", script)
+    connector, ends = make(), jobs.ProcessTree.ends
+
+    def stopped_meanwhile(tree: jobs.ProcessTree, within: float) -> bool:
+        connector.stop()
+        return ends(tree, within)
+
+    monkeypatch.setattr(jobs.ProcessTree, "ends", stopped_meanwhile)
+    with pytest.raises(WorkerError, match="was stopped while it started"):
+        run(connector, "echo")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="only Windows has handles")
+def test_restarts_leave_no_handles_open(make: Make) -> None:
+    import ctypes
+
+    def handles() -> int:
+        count, ours = ctypes.c_ulong(), ctypes.c_void_p(ctypes.windll.kernel32.GetCurrentProcess())
+        ctypes.windll.kernel32.GetProcessHandleCount(ours, ctypes.byref(count))
+        return count.value
+
+    connector, before = make(), 0
+    for number in range(12):
+        worker = pid_of(run(connector, "echo"))
+        end(worker)
+        wait_for(lambda: connector.state() == "stopped")
+        if number == 1:
+            before = handles()
+    assert handles() < before + 8
 
 
 def test_an_answer_that_comes_as_the_limit_strikes(make: Make, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

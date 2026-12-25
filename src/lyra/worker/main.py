@@ -258,7 +258,7 @@ def main() -> None:
     worker = Worker()
     lines: "queue.SimpleQueue[bytes]" = queue.SimpleQueue()
     threading.Thread(target=read, args=(requests, lines), daemon=True).start()
-    line = encode({"ready": True, "python": sys.version.split()[0]})
+    line = encode({"ready": True, "python": sys.version.split()[0], "pid": os.getpid()})
     while os.getpid() == worker.process:  # a child the target forked may come back here, and must not go on
         replies.write(line)
         replies.flush()

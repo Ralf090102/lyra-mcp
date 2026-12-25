@@ -145,10 +145,13 @@ def toy(tmp_path: Path) -> tuple[Manifest, Callable[[str], dict[str, Any]]]:
     return manifest, request
 
 
-def test_it_says_when_it_is_ready_and_which_python_it_is(start: Start) -> None:
+def test_it_says_when_it_is_ready_and_which_python_it_is(start: Start, tmp_path: Path) -> None:
     code = "import platform; print(platform.python_version())"
     version = subprocess.run([PYTHON, "-c", code], capture_output=True, text=True, timeout=30).stdout.strip()
-    assert start().ready == {"ready": True, "python": version}
+    (tmp_path / "hooks.py").write_text("import os\ndef pid(query): return [str(os.getpid())]", encoding="utf-8")
+    worker = start()
+    [pid] = contents(worker.good("call", "hooks:pid", hooks=str(tmp_path / "hooks.py"), input={"query": "hi"}))
+    assert worker.ready == {"ready": True, "python": version, "pid": int(pid)}
 
 
 def test_describe_lists_what_the_function_takes(start: Start, tmp_path: Path) -> None:

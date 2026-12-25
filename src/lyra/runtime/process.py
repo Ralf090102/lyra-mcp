@@ -108,8 +108,9 @@ class _Worker:
     def wait_until_ready(self) -> None:
         line = self.exchange(b"", READY_WITHIN_S)
         with contextlib.suppress(ValueError, TypeError, KeyError):
-            if json.loads(line)["ready"] is True:
-                self._tree.is_complete()  # the target hasn't started anything yet
+            told = json.loads(line)
+            if told["ready"] is True:
+                self._tree.watch(told["pid"])
                 return
         if self.why_ended == "late":
             raise WorkerError(f"the worker didn't get ready within {READY_WITHIN_S:g} s", self.last_words())
