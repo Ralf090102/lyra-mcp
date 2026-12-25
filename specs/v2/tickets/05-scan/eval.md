@@ -9,4 +9,6 @@
 
 Edge cases: a UTF-8 BOM, a syntax error, two classes of one name in two modules, a method defined only in a base class (noted, not resolved), a namespace package without `__init__.py`.
 
+**Bar for the last review (2026-12-25):** it fails for running the target's code, a crash or hang, a manifest that doesn't load where 4 says it should, a hidden runner-up, or a wrong stage on Orion or WiQAS. A wrong guess about a constructor that is worded as a guess is a finding, not a failure.
+
 Done when CI is green and the owner's-account check is pasted as evidence. A builder on the other account leaves that one check open for the coordinator.
