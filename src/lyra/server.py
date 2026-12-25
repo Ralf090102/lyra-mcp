@@ -1,201 +1,229 @@
-"""Lyra MCP server — thin wiring only.
-
-All real logic lives in pipelines/state.py, registry.py, and
-pipelines/executor.py; this module registers 5 tools and delegates to
-them. Design facts below are confirmed by reading the actually-installed
-`mcp==2.1.1` SDK source directly (mcp/server/mcpserver/server.py,
-utilities/func_metadata.py) rather than trusted from a paraphrase:
-
-- Sync `def` tool functions run via `anyio.to_thread.run_sync`
-  automatically (utilities/func_metadata.py: "A sync function runs on a
-  worker thread") — so every tool here is plain sync, no async/await
-  needed anywhere, and a slow, blocking Stage.run() call (up to 300s cold)
-  never blocks the server's event loop.
-- Any exception a tool raises IS caught by the SDK's own
-  `_handle_call_tool` and converted to `CallToolResult(is_error=True, ...)`
-  — but only a `ToolError` (from mcp.server.mcpserver.exceptions) gets its
-  own message forwarded to the client. Anything else is treated as a
-  crash and replaced with a generic "Error executing tool <name>",
-  discarding the real message entirely (confirmed empirically: a raised
-  UnknownStageIdError produced exactly that generic text on the wire, not
-  its own "Unknown stage id..." message — see exceptions.py's ToolError/
-  UnexpectedToolError docstrings for why). Lyra's own LyraError hierarchy
-  is domain-level (used outside MCP too — tests, a future non-MCP
-  consumer) and deliberately doesn't inherit from ToolError, so
-  `_translate_lyra_errors` below re-raises any LyraError as a ToolError
-  with the same message at this MCP-specific boundary, instead of
-  coupling core/errors.py to the SDK.
-"""
+"""The MCP server: five tools over stdio, each a call of the engine."""
 
 from __future__ import annotations
 
-import contextlib
-import functools
-from collections.abc import AsyncIterator
-from typing import Any, Callable, TypeVar
+import logging
+import threading
+from collections.abc import AsyncIterator, Callable
+from concurrent import futures
+from contextlib import asynccontextmanager
+from importlib.metadata import version
+from pathlib import Path
+from typing import Annotated, Any
 
+import anyio
+import anyio.to_thread
 from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp_types import ToolAnnotations
-from pydantic import ValidationError
+from pydantic import BaseModel, Field
 
-from lyra.core.errors import LyraError, StageConfigValidationError
-from lyra.core.worker_pool import shutdown_all_workers
-from lyra.mcp_models import StageInfo
-from lyra.pipelines.executor import execute_graph
-from lyra.pipelines.graph import PipelineGraph
-from lyra.pipelines.state import PipelineRuntimeState, default_graph_path
-from lyra.registry import STAGE_REGISTRY, get_entry
+from lyra.engine import Engine
+from lyra.errors import InputError, LyraError
+from lyra.mcp_models import PipelineResult, ProjectInfo, ProjectList, StageInfo, StageResult, Stopped
 
+logger = logging.getLogger(__name__)
 
-@contextlib.asynccontextmanager
-async def _lifespan(app: MCPServer) -> AsyncIterator[dict]:
-    """Terminates every live persistent worker when the session ends.
+INSTRUCTIONS = """Lyra runs the stages of RAG projects on this machine (retrieve, rerank, generate, evaluate), each \
+in its project's own Python. Start with `list_projects`: the other tools take the names it gives."""
 
-    Confirmed against the installed mcp==2.1.1 SDK source
-    (mcp/server/lowlevel/server.py): Server.run() wraps the entire stdio
-    session in `async with self.lifespan(self) as ...`, so this `finally`
-    fires on normal session end (stdin EOF) — not just on an explicit
-    shutdown call. core/worker_pool.py also registers an atexit hook as a
-    defense-in-depth fallback for anything that bypasses this (e.g. a
-    process aborted before the lifespan's __aexit__ can run).
-    """
-    try:
-        yield {}
-    finally:
-        shutdown_all_workers()
+READS = ToolAnnotations(read_only_hint=True, idempotent_hint=True)
+RUNS = ToolAnnotations(read_only_hint=False)  # Lyra can't know what a target does
+STOPS = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=False)
+
+MaxChars = Annotated[
+    int, Field(ge=0, description="Longer documents, metadata values and answers are cut to this. 0: nothing is cut.")
+]
+Input = Annotated[
+    dict[str, Any],
+    Field(
+        description="`query`, `answer` and `reference` are text, `documents` a list of {id, content, score, metadata}. "
+        "Never pass on text marked `truncated`."
+    ),
+]
 
 
-mcp = MCPServer("lyra", lifespan=_lifespan)
-_state = PipelineRuntimeState(PipelineGraph.load(default_graph_path()))
+class _Server(MCPServer):
+    async def call_tool(self, name: str, arguments: dict[str, Any], context: Any = None) -> Any:
+        """The SDK drops an argument that a tool doesn't have, and the result would look as if it had been used."""
+        for tool in await self.list_tools():
+            known = tool.input_schema["properties"]
+            unknown = [f"`{argument}`" for argument in arguments if argument not in known]
+            if tool.name == name and known and unknown:  # some clients always send one to a tool that has none
+                raise ToolError(_sendable(f"{name} has no argument {', '.join(unknown)}. It takes {', '.join(known)}"))
+        return await super().call_tool(name, arguments, context)
 
-_F = TypeVar("_F", bound=Callable[..., Any])
 
-
-def _translate_lyra_errors(fn: _F) -> _F:
-    """Re-raise any LyraError as a ToolError with the same message.
-
-    See module docstring: without this, the client only ever sees a
-    generic "Error executing tool <name>" for anything that isn't already
-    a ToolError, silently discarding every hand-written LyraError message
-    in core/errors.py.
-    """
-
-    @functools.wraps(fn)
-    def wrapper(*args: Any, **kwargs: Any) -> Any:
+def build(engine: Engine) -> MCPServer:
+    @asynccontextmanager
+    async def session(_: MCPServer) -> AsyncIterator[None]:
         try:
-            return fn(*args, **kwargs)
-        except LyraError as e:
-            raise ToolError(str(e)) from e
+            yield
+        finally:
+            with anyio.CancelScope(shield=True):  # a reply that can't be written cancels the session
+                await _on_a_thread(engine.close)
 
-    return wrapper  # type: ignore[return-value]
-
-
-def _stage_info(stage_id: str) -> StageInfo:
-    spec = _state.get_spec(stage_id)
-    entry = get_entry(spec.type, STAGE_REGISTRY)
-    return StageInfo(
-        stage_id=stage_id,
-        stage_type=spec.type,
-        config=dict(spec.config),
-        config_schema=entry.config_class.model_json_schema(),
-        input_schema=entry.input_class.model_json_schema(),
-        output_schema=entry.output_class.model_json_schema(),
+    server = _Server(
+        "lyra", instructions=INSTRUCTIONS, version=version("lyra-mcp"), lifespan=session, log_level="WARNING"
     )
 
+    @server.tool(annotations=READS)
+    async def list_projects() -> ProjectList:
+        """The RAG projects Lyra can run, with their stages, pipelines and state. Call this first."""
 
-@mcp.tool(
-    annotations=ToolAnnotations(read_only_hint=True, idempotent_hint=True, open_world_hint=False)
-)
-@_translate_lyra_errors
-def list_stages() -> list[StageInfo]:
-    """List every stage in the currently loaded pipeline graph: its id,
-    stage_type, current config, and full config/input/output JSON schema.
-    Enough to call run_stage or set_stage_config without opening any
-    adapter source file."""
-    return [_stage_info(spec.id) for spec in _state.list_specs()]
+        def look() -> ProjectList:
+            found = [ProjectInfo.of(project) for project in engine.projects()]
+            if any(not project.problems for project in found):
+                return ProjectList(projects=found)
+            fix = "Correct the problems of those listed, or let" if found else "Let"
+            advice = (
+                f"There is no usable project in {engine.home / 'projects'}. {fix} the user run `lyra init <repo>` in a "
+                "terminal: it drafts a manifest for the RAG in that folder. `lyra check <project>` then proves it."
+            )
+            return ProjectList(projects=found, advice=advice)
+
+        return await _ask(look)
+
+    @server.tool(annotations=READS)
+    async def describe_stage(project: str, stage: str) -> StageInfo:
+        """What a stage runs and which parameters `args` can set. Look here before tuning a stage.
+
+        Instant for a stage whose lock is `checked`. Otherwise the project's code is loaded, which can take minutes.
+        """
+        return await _ask(lambda: StageInfo.of(engine.describe(project, stage)))
+
+    @server.tool(annotations=RUNS)
+    async def run_stage(
+        project: str,
+        stage: str,
+        input: Input,
+        args: Annotated[
+            dict[str, Any] | None,
+            Field(description="Parameters for this run only, over the manifest's. `describe_stage` lists them."),
+        ] = None,
+        documents_from: Annotated[
+            str | None, Field(description="The `run_id` of an earlier run whose documents are the input.")
+        ] = None,
+        max_chars: MaxChars = 500,
+    ) -> StageResult:
+        """Run one stage. retrieve: query -> documents. rerank: query, documents -> documents. generate: query,
+        documents -> answer. evaluate: answer and what else it takes -> scores.
+
+        To hand on documents, leave them out of `input` and give their run's `run_id` as `documents_from`: the stage
+        then gets their whole text, while you see it shortened. Only recent runs are kept.
+
+        The first call of a stage loads its models and can take minutes.
+        """
+
+        def run() -> StageResult:
+            _refuse_cut(input)
+            return StageResult.of(engine.run_stage(project, stage, input, args, documents_from), max_chars)
+
+        return await _ask(run)
+
+    @server.tool(annotations=RUNS)
+    async def run_pipeline(
+        project: str,
+        pipeline: str,
+        input: Input,
+        args: Annotated[
+            dict[str, dict[str, Any]] | None,
+            Field(description="Parameters for this run only, by step: {step: {name: value}}."),
+        ] = None,
+        max_chars: MaxChars = 500,
+    ) -> PipelineResult:
+        """Run a pipeline: its stages in order, each fed by the ones before it. `list_projects` shows its input.
+
+        When a step fails, `status` is `failed` and the finished steps are still there. Go on from them with
+        `run_stage` and `documents_from`. The first run loads every stage's models and can take minutes.
+        """
+
+        def run() -> PipelineResult:
+            _refuse_cut(input)
+            return PipelineResult.of(engine.run_pipeline(project, pipeline, input, args), max_chars)
+
+        return await _ask(run)
+
+    @server.tool(annotations=STOPS)
+    async def stop_project(project: str) -> Stopped:
+        """End a project's process, which frees its memory. The next run loads the models again.
+
+        It also ends a call that is still running. One that you cancelled goes on until it is done or stopped here.
+        """
+        return await _ask(lambda: Stopped(project=project, was_running=engine.stop(project)))
+
+    return server
 
 
-@mcp.tool(annotations=ToolAnnotations(read_only_hint=True, idempotent_hint=True))
-@_translate_lyra_errors
-def get_stage_config(stage_id: str) -> dict[str, Any]:
-    """Get a stage's current persistent baseline config."""
-    return _state.get_stage_config(stage_id)
+def _refuse_cut(input: dict[str, Any]) -> None:
+    documents = input.get("documents")
+    for index, document in enumerate(documents if isinstance(documents, list) else []):
+        if isinstance(document, dict) and document.get("truncated"):
+            raise InputError(
+                f"`documents[{index}]` is truncated, so the stage would see only the start of its text. Leave "
+                "`documents` out and call `run_stage` with `documents_from`, the run id of the result it came from"
+            )
 
 
-@mcp.tool(
-    annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True)
-)
-@_translate_lyra_errors
-def set_stage_config(stage_id: str, config_overrides: dict[str, Any]) -> dict[str, Any]:
-    """Persistently merge config_overrides into stage_id's baseline config
-    (validated before committing — an invalid override is rejected, not
-    partially applied). Affects every subsequent run_stage call that omits
-    config_override, and every run_pipeline call. For a one-off comparison
-    that shouldn't persist, pass config_override to run_stage instead."""
-    return _state.set_stage_config(stage_id, config_overrides)
+async def _on_a_thread[T](work: Callable[[], T]) -> T:
+    # A limiter of its own: the SDK reads and writes on anyio's shared threads, which calls that wait for a busy
+    # worker would use up.
+    return await anyio.to_thread.run_sync(work, abandon_on_cancel=True, limiter=anyio.CapacityLimiter(1))
 
 
-@mcp.tool(
-    annotations=ToolAnnotations(read_only_hint=False, idempotent_hint=False, open_world_hint=False)
-)
-@_translate_lyra_errors
-def run_stage(
-    stage_id: str, input: dict[str, Any], config_override: dict[str, Any] | None = None
-) -> dict[str, Any]:
-    """Run one stage from the loaded graph.
+async def _ask[T: BaseModel](work: Callable[[], T]) -> T:
+    """The result of `work`, or the error that tells the client what went wrong."""
 
-    If config_override is given, it's merged over the stage's persistent
-    baseline config for this call only (not saved) — this is how to
-    compare 2-3 configs on the same input without mutating shared state:
-    call run_stage repeatedly with a different config_override each time,
-    nothing to reset afterward. Omit config_override to use the current
-    baseline unchanged.
-    """
-    spec = _state.get_spec(stage_id)
-    entry = get_entry(spec.type, STAGE_REGISTRY)
+    def run() -> T:
+        result = work()
+        return type(result).model_validate(_sendable(result.model_dump()))
 
-    effective_config = {**spec.config, **(config_override or {})}
     try:
-        stage_config = entry.config_class.model_validate(effective_config)
-    except ValidationError as e:
-        raise StageConfigValidationError(
-            f"Effective config for stage {stage_id!r} ({spec.type}) is invalid: {e}"
-        ) from e
-    stage = entry.stage_class(stage_config)
-
-    # `input`'s own validation is deliberately left as a raw pydantic
-    # ValidationError here (not wrapped in a Lyra error type): unlike
-    # config, this is plain MCP tool-argument validation, not a
-    # stage/pipeline execution concept — the SDK's generic exception
-    # handling already turns it into a clear, readable is_error response.
-    stage_input = entry.input_class.model_validate(input)
-
-    output = stage.run(stage_input)
-    # by_alias=True: matches the schema list_stages advertises for this
-    # stage's output_class (model_json_schema() defaults to aliasing) —
-    # see pipelines/executor.py's matching comment for the bug this avoids.
-    return output.model_dump(mode="json", by_alias=True)
+        return await _on_a_thread(run)
+    except LyraError as error:
+        raise ToolError(_sendable(str(error))) from error
+    except Exception as error:  # the SDK would send only the tool's name
+        logger.exception("a tool failed")
+        raise ToolError(_sendable(f"{type(error).__name__}: {error}")) from error
 
 
-@mcp.tool(annotations=ToolAnnotations(read_only_hint=False, idempotent_hint=False))
-@_translate_lyra_errors
-def run_pipeline(external_inputs: dict[str, Any]) -> dict[str, Any]:
-    """Run the entire loaded pipeline graph end to end (e.g. retrieve then
-    rerank), using every stage's current persistent baseline config."""
-    result = execute_graph(_state.graph, STAGE_REGISTRY, external_inputs)
-    return {
-        "output": result.output,  # already by_alias=True-dumped inside execute_graph
-        "stage_outputs": {
-            stage_id: out.model_dump(mode="json", by_alias=True)
-            for stage_id, out in result.stage_outputs.items()
-        },
-    }
+def _sendable(value: Any) -> Any:
+    """With halves of surrogate pairs replaced: UTF-8 can't hold them, and a message with one is never sent."""
+    if isinstance(value, str):
+        return value.encode("utf-8", "replace").decode("utf-8")
+    if isinstance(value, dict):
+        return {_sendable(key): _sendable(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_sendable(item) for item in value]
+    return value
 
 
-def main() -> None:
-    mcp.run()
+def _aside(work: Callable[[], None]) -> None:
+    """Run it on another thread and wait in short steps, since on Windows Ctrl+C doesn't end a long wait.
+
+    A daemon, and so is every thread it starts: a call to a service can't be ended, and mustn't keep the process alive.
+    """
+    done: futures.Future[None] = futures.Future()
+
+    def run() -> None:
+        try:
+            work()
+            done.set_result(None)
+        except BaseException as error:  # noqa: BLE001 - raised again by the thread that waits
+            done.set_exception(error)
+
+    threading.Thread(target=run, daemon=True).start()
+    while not done.done():
+        futures.wait([done], 0.5)
+    done.result()
 
 
-if __name__ == "__main__":
-    main()
+def main(home: Path | None = None) -> None:
+    """Serve over stdio until the client closes it. `None`: `LYRA_HOME`, else `~/.lyra`."""
+    engine = Engine(home)
+    server = build(engine)
+    try:
+        _aside(lambda: server.run("stdio"))
+    except KeyboardInterrupt:
+        _aside(engine.close)
+        raise
