@@ -15,6 +15,7 @@ import queue
 import sys
 import threading
 import traceback
+import warnings
 from types import ModuleType
 from typing import Any, BinaryIO, Callable, Dict, List, Optional, Tuple
 
@@ -44,6 +45,8 @@ class Worker:
         self.resolve = load("_lyra_resolve", os.path.join(HERE, "resolve.py"))
         self.kept: Dict[str, Any] = {}  # what the `()` in a call built
         self.loop: Optional[asyncio.AbstractEventLoop] = None
+        self.policy: Any = None
+        self.heed_policy()
 
     def enter(self, phase: str) -> None:
         self.phase = phase
@@ -86,14 +89,34 @@ class Worker:
                 told["shape"] = {"field": error.field, "path": error.path, "found": error.found}
         return told
 
+    def use_loop(self) -> None:
+        """Make the worker's loop current, for clients that take it when they are built. Targets may have closed it."""
+        if self.loop is None or self.loop.is_closed():
+            self.loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(self.loop)
+
+    def heed_policy(self) -> None:
+        """Change to the kind of loop a target chose at import, and to the loop it may have been given since."""
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # asking for either is deprecated in some versions
+            policy = getattr(asyncio, "get_event_loop_policy", lambda: None)()  # gone in 3.16
+            if policy is not self.policy:
+                self.policy = policy
+                try:
+                    self.loop = asyncio.get_event_loop()
+                except RuntimeError:
+                    self.loop = None
+        self.use_loop()
+
     def function(self, stage: Dict[str, Any]) -> Tuple[Callable[..., Any], inspect.Signature]:
         self.enter("import")
+        self.use_loop()
         name = stage["call"].partition(":")[0]
-        module = load("_lyra_hooks", stage["hooks"]) if name == "hooks" else importlib.import_module(name)
-        if self.loop is None:
-            # Here, so that a loop policy set by the target counts and an object built next finds the loop it will use.
-            self.loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(self.loop)
+        known = "_lyra_hooks" if name == "hooks" else name
+        new = known not in sys.modules
+        module = load(known, stage["hooks"]) if name == "hooks" else importlib.import_module(name)
+        if new:
+            self.heed_policy()
         function = self.resolve.walk(module, stage["call"], self.kept, self.enter)
         return function, self.resolve.signature(function, stage)
 
@@ -117,15 +140,15 @@ class Worker:
             assert self.loop
             result = self.loop.run_until_complete(result)
         self.enter("shape")
-        kind, mapping, warnings = stage["kind"], request["mapping"], []
+        kind, mapping, notes = stage["kind"], request["mapping"], []
         if inspect.isgenerator(result) or inspect.isasyncgen(result):
             message = f"{stage['call']} streams its result; write a hook that collects it and returns the whole"
             raise self.shape.ShapeMismatch(message, self.shape.RETURNS[kind])
         if request["detect"]:
-            mapping, warnings = self.shape.detect(kind, result, mapping)
+            mapping, notes = self.shape.detect(kind, result, mapping)
         data, more = self.shape.apply(kind, result, mapping)
         mapping = {field: mapping.get(field) for field in self.shape.FIELDS}
-        return {**data, "mapping": mapping, "warnings": warnings + more}
+        return {**data, "mapping": mapping, "warnings": notes + more}
 
 
 def encode(message: Dict[str, Any]) -> bytes:

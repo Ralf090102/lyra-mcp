@@ -369,8 +369,35 @@ def test_what_failed_to_load_is_tried_again(start: Start, tmp_path: Path) -> Non
 def test_a_coroutine_is_awaited_on_the_same_loop_each_time(start: Start) -> None:
     worker = start()
     for _ in range(2):
-        assert contents(worker.good("call", "results:awaited", input={"query": "hi"})) == ["hi on 1 loop"]
-    assert contents(worker.good("call", "results:Client().search", input={"query": "own loop"})) == ["own loop: True"]
+        assert contents(worker.good("call", "loops:count", input={"query": "hi"})) == ["1"]
+
+
+@pytest.mark.parametrize("client", ["client", "Client()"])
+def test_an_async_client_is_awaited_on_the_loop_it_was_built_for(start: Start, client: str) -> None:
+    """One is built while its module is imported, the other by `()`."""
+    data = start().good("call", f"loops:{client}.search", input={"query": "hi"})
+    assert contents(data) == ["on its own loop"]
+
+
+@pytest.mark.parametrize("stage", ["runs_its_own", "closes_the_loop"])
+def test_what_one_stage_does_to_the_loop_does_not_reach_another(start: Start, stage: str) -> None:
+    worker = start()
+    assert contents(worker.good("call", f"loops:{stage}", input={"query": "hi"})) == ["hi"]
+    assert contents(worker.good("call", "loops:Client().search", input={"query": "hi"})) == ["on its own loop"]
+
+
+def test_a_loop_policy_that_a_target_sets_at_import_counts(start: Start) -> None:
+    worker = start()
+    assert contents(worker.good("call", "loops:count", input={"query": "hi"})) == ["1"]
+    for _ in range(2):
+        data = worker.good("call", "loop_policy:search", input={"query": "hi"})
+        assert contents(data) == ["a loop of the policy", "the client's loop"]
+
+
+def test_it_works_where_python_has_no_loop_policies(start: Start) -> None:
+    worker = start()
+    for _ in range(2):
+        assert contents(worker.good("call", "no_loop_policy:search", input={"query": "hi"})) == ["hi"]
 
 
 @pytest.mark.parametrize("name", ["stream", "async_stream", "awaited_stream"])
