@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator, Iterator
 from typing import Any
 
+
 def stream(query: str) -> Iterator[str]:
     yield query
 
