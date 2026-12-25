@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tomllib
@@ -17,6 +18,7 @@ from lyra.engine import Engine
 from lyra.manifest import load_manifest
 from lyra.scan import PLACEHOLDER_QUERY
 from tests.toy import TOY_ROOT, events, make_home
+from tests.unit.test_process import exists, wait_for
 
 LYRA = Path(sys.executable).with_name("lyra.exe" if os.name == "nt" else "lyra")
 REPO = Path(__file__).resolve().parents[2]
@@ -39,6 +41,75 @@ def lyra(home: Path, *args: str | Path) -> subprocess.CompletedProcess[str]:
     )
     assert "Traceback" not in done.stderr or "--debug" in args, done.stderr
     return done
+
+
+TARGET = '''
+import os
+import time
+from pathlib import Path
+
+
+def find(query, pids, go):
+    """Notes its process and the one that started it, then waits until the file `go` is there."""
+    Path(pids).write_text(f"{os.getpid()} {os.getppid()}.", encoding="utf-8")
+    while not Path(go).exists():
+        time.sleep(0.01)
+    return [{"id": "1", "content": "mañana 漢字\\n\\x1b[31mred\\x1b[0m"}]
+
+
+def half(query):
+    raise RuntimeError("half a pair: \\ud83d, and more")
+'''
+
+
+class Waiting:
+    """A home with one project, `demo`, whose stage runs until it is let go."""
+
+    def __init__(self, folder: Path) -> None:
+        self.home, self.go, self.pids = folder / "home", folder / "go", folder / "pids"
+        self.manifest = self.home / "projects" / "demo.toml"
+        self.manifest.parent.mkdir(parents=True)
+        (folder / "target.py").write_text(TARGET, encoding="utf-8")
+        self.manifest.write_text(
+            f"""schema = 1
+name = "demo"
+root = '{folder}'
+python = '{sys.executable}'
+[stages.find]
+kind = "retrieve"
+call = "target:find"
+input = {{ query = "query" }}
+args = {{ pids = '{self.pids}', go = '{self.go}' }}
+[check]
+query = "q"
+""",
+            encoding="utf-8",
+        )
+
+    def start(self, *args: str) -> subprocess.Popen[str]:
+        """Returns once the target's function is running."""
+        process = subprocess.Popen(
+            [LYRA, *args],
+            env=environment(self.home),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            encoding="utf-8",
+            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0,
+        )
+        wait_for(lambda: self.pids.exists() and self.pids.read_text(encoding="utf-8").endswith("."), 30)
+        assert all(map(exists, self.workers()))
+        return process
+
+    def workers(self) -> list[int]:
+        """The interpreter that runs the target, and the `python` that was started, which on Windows is another."""
+        interpreter, parent = map(int, self.pids.read_text(encoding="utf-8").rstrip(".").split())
+        return [interpreter, parent] if os.name == "nt" else [interpreter]
+
+
+@pytest.fixture
+def waiting(tmp_path: Path) -> Waiting:
+    return Waiting(tmp_path)
 
 
 def statuses(home: Path, project: str = "toy") -> dict[str, str]:
@@ -299,3 +370,64 @@ def test_a_service_has_no_signature_to_compare(tmp_path: Path) -> None:
     assert done.returncode == 0 and "1 skipped" in done.stdout
     called = lyra(tmp_path, "check")
     assert called.returncode == 1 and "127.0.0.1:9" in called.stdout
+
+
+# --- output and endings --------------------------------------------------------------------------------------
+
+
+def test_any_text_can_be_printed(waiting: Waiting) -> None:
+    waiting.go.touch()
+    env = environment(waiting.home)
+    if sys.platform == "win32":  # in a console of its own, whose code page is changed
+        command = f'cmd /d /s /c "chcp 437 >nul && "{LYRA}" check"'
+        done = subprocess.run(command, env=env, capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
+    else:
+        done = subprocess.run([LYRA, "check"], env=env | {"PYTHONIOENCODING": "ascii"}, capture_output=True)
+    assert done.returncode == 0, done
+    assert "mañana 漢字" in done.stdout.decode("utf-8") and b"\x1b" not in done.stdout
+
+    edit(waiting.manifest, ("target:find", "target:half"), ("args = {", "# args = {"))
+    failed = lyra(waiting.home, "check")
+    assert failed.returncode == 1 and "half a pair" in failed.stdout and ", and more" in failed.stdout
+
+
+def test_lyras_own_traceback_needs_debug(tmp_path: Path) -> None:
+    make_home(tmp_path)
+    plain, debug = (lyra(tmp_path / "lyra home", "check", "tyo", *more) for more in ([], ["--debug"]))
+    assert plain.stderr.startswith("lyra: unknown project 'tyo'") and "Traceback" not in plain.stderr
+    assert debug.returncode == 2 and "Traceback" in debug.stderr and plain.stderr in debug.stderr
+
+
+def test_no_worker_is_left_after_a_check(waiting: Waiting) -> None:
+    process = waiting.start("check")
+    waiting.go.touch()
+    process.communicate(timeout=50)
+    assert process.returncode == 0 and not any(map(exists, waiting.workers()))
+
+
+INTERRUPT = signal.CTRL_BREAK_EVENT if sys.platform == "win32" else signal.SIGINT
+ENDINGS = [pytest.param([INTERRUPT], 130, id="once"), pytest.param([INTERRUPT] * 3, 130, id="impatiently")]
+if sys.platform != "win32":
+    ENDINGS.append(pytest.param([signal.SIGTERM], 143, id="terminated"))
+
+
+@pytest.mark.parametrize("signals, code", ENDINGS)
+def test_an_interrupted_check_leaves_no_worker(waiting: Waiting, signals: list[int], code: int) -> None:
+    process = waiting.start("check")
+    for number in signals:
+        process.send_signal(number)
+    out, err = process.communicate(timeout=50)
+    assert (process.returncode, out.split(), err) == (code, ["demo.find"], "")
+    assert not any(map(exists, waiting.workers()))
+    assert statuses(waiting.home, "demo") == {"find": "unchecked"}
+
+
+def test_a_reader_that_goes_away_ends_the_check(waiting: Waiting) -> None:
+    """`lyra check | head -1`"""
+    process = waiting.start("check")
+    assert process.stdout and process.stderr
+    assert process.stdout.readline() == "demo.find\n"
+    process.stdout.close()
+    waiting.go.touch()
+    assert process.stderr.read() == ""
+    assert process.wait(50) == 141 and not any(map(exists, waiting.workers()))

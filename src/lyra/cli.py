@@ -331,6 +331,8 @@ def _check(engine: Engine, args: argparse.Namespace, console: _Console) -> int:
             console.say(f"{project.name}: {note}")
         check = _Check(engine, project.manifest, console)
         wanted = [stage for stage in project.manifest.stages.values() if args.stage in (None, stage.name)]
+        if not wanted:
+            console.say(f"{project.name}: it has no stage {args.stage!r}")
         try:
             results += [check.signature(stage) for stage in wanted] if args.signatures else check.stages(wanted)
         except ManifestError as error:
