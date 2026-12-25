@@ -19,6 +19,8 @@ def prints(query: str) -> list[str]:
     sys.__stdout__.write("by sys.__stdout__\n")
     os.write(1, b"by os.write\n")
     child("print('by a child')").wait(10)
+    # On Windows this one is told the handles as they are, and has them only if they can be inherited.
+    os.spawnv(os.P_WAIT, sys.executable, [sys.executable, "-c", "__import__('sys').stderr.write('by_a_spawned_one')"])
     return [query]
 
 

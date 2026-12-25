@@ -220,8 +220,24 @@ def log(text: str) -> None:
             os.write(2, f"lyra worker: {text}\n".encode("utf-8", "replace"))
 
 
+def disinherit_spares() -> None:
+    """Windows: the `python.exe` of a venv hands its three pipes on twice, and the spares have no descriptor here.
+
+    A child that gets one would hold Lyra's pipe open after this process has ended.
+    """
+    if sys.platform == "win32":
+        import ctypes
+
+        kernel32 = ctypes.WinDLL("kernel32")
+        kernel32.SetHandleInformation.argtypes = (ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong)
+        for handle in range(4, 4096, 4):  # all there can be so early; a number that is no handle is refused
+            kernel32.SetHandleInformation(handle, 1, 0)  # HANDLE_FLAG_INHERIT
+        os.set_inheritable(2, True)
+
+
 def take_pipes() -> Tuple[BinaryIO, BinaryIO]:
     """Keep the pipes to Lyra private. Targets, and the processes they start, get no input, and print to stderr."""
+    disinherit_spares()
     pipes = [os.dup(0), os.dup(1)]
     requests, replies = os.fdopen(pipes[0], "rb", closefd=False), os.fdopen(pipes[1], "wb", closefd=False)
     for pipe in pipes:

@@ -36,11 +36,13 @@ EMPTY = dict.fromkeys(Mapping.model_fields)
 class Worker:
     """One running worker. Every line it writes to stdout has to be JSON."""
 
-    def __init__(self, root: Path, stderr: Path, env: dict[str, str], patience: float = REPLY_S) -> None:
+    def __init__(
+        self, root: Path, stderr: Path, env: dict[str, str], python: str = PYTHON, patience: float = REPLY_S
+    ) -> None:
         self.stderr, self.patience = stderr, patience
         with stderr.open("wb") as errors:
             self.process = subprocess.Popen(
-                [PYTHON, str(WORKER)],
+                [python, str(WORKER)],
                 cwd=root,
                 env={**os.environ, "PYTHONIOENCODING": "utf-8", **env},
                 stdin=subprocess.PIPE,
@@ -121,8 +123,8 @@ Start = Callable[..., Worker]
 def start(tmp_path: Path) -> Iterator[Start]:
     started: list[Worker] = []
 
-    def start(root: Path = TARGETS, **env: str) -> Worker:
-        worker = Worker(root, tmp_path / f"stderr{len(started)}.txt", env)
+    def start(root: Path = TARGETS, python: str = PYTHON, **env: str) -> Worker:
+        worker = Worker(root, tmp_path / f"stderr{len(started)}.txt", env, python)
         started.append(worker)
         return worker
 
@@ -204,7 +206,7 @@ def test_what_a_target_prints_goes_to_stderr(start: Start) -> None:
     assert contents(worker.good("call", "noisy:prints", input={"query": "hi"})) == ["hi"]
     assert worker.close() == 0
     printed = worker.errors()
-    for text in ("by print 日本語", "by sys.__stdout__", "by os.write", "by a child"):
+    for text in ("by print 日本語", "by sys.__stdout__", "by os.write", "by a child", "by_a_spawned_one"):
         assert text in printed
 
 
@@ -221,7 +223,11 @@ FORKS = pytest.mark.skipif(not hasattr(os, "fork"), reason="this system has no f
 
 @pytest.mark.parametrize("name", ["leaves_a_child", pytest.param("leaves_a_fork", marks=FORKS)])
 def test_a_child_that_outlives_the_worker_does_not_hold_its_pipes(start: Start, tmp_path: Path, name: str) -> None:
-    worker = start()
+    """In a venv that Python itself made, as most targets have: on Windows its `python.exe` hands every pipe on
+    twice. Those that uv makes don't."""
+    folder = tmp_path / "venv"
+    subprocess.run([PYTHON, "-m", "venv", "--without-pip", str(folder)], check=True, timeout=50)
+    worker = start(python=str(folder / ("Scripts/python.exe" if os.name == "nt" else "bin/python")))
     stop = tmp_path / "stop"
     worker.good("call", f"noisy:{name}", input={"query": str(stop)})
     try:
