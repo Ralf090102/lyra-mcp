@@ -1,0 +1,451 @@
+"""The engine, through its public methods, with manifests on disk and a fake in place of the workers.
+
+`Fake` stands in for the real connectors: it runs plain functions in this process and reads their signatures and
+results the way a worker does. What it can't prove is that a real worker process or HTTP service behaves like it;
+`tests/integration/test_toy_end_to_end.py` and the connectors' own tests do that.
+"""
+
+from __future__ import annotations
+
+import inspect
+import os
+from collections.abc import Callable
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Literal
+
+import pytest
+
+from lyra.engine import Engine
+from lyra.errors import ContractError, InputError, NotFoundError, ShapeError
+from lyra.lock import read_lock
+from lyra.manifest import Manifest, Stage
+from lyra.models import Document, Mapping, Param, StageDescription, StageOutput
+from lyra.worker import shape
+from tests.toy import make_home
+
+LONG = "Cats purr when they are happy. " * 20
+FOUND = [
+    {"id": "cat", "content": LONG, "score": 0.9, "metadata": {"page": 1}},
+    {"id": "dog", "content": "Dogs bark at strangers, but not at friends.", "score": 0.4, "metadata": {}},
+]
+
+
+def retrieve(query_text: str, k: int = 3, formatted: bool = False) -> Any:
+    return (FOUND[:k], {"total": 0.01})
+
+
+def rerank(query: str, search_results: list[dict[str, Any]], top_k: int = 2) -> Any:
+    return [{**found, "score": 1.0} for found in reversed(search_results)][:top_k]
+
+
+def generate(query: str, documents: Any = None, style: str = "plain") -> Any:
+    return {"answer": "They purr.", "sources": [{"content": found["content"][:20]} for found in documents or []]}
+
+
+def evaluate(answer: str, reference: str, contexts: Any = None) -> Any:
+    return {"overlap": 0.5, "context_chars": sum(len(found["content"]) for found in contexts or [])}
+
+
+class Fake:
+    """A connector and its target. `calls` and `described` hold what reached the target, `stops` each `stop`."""
+
+    def __init__(self, manifest: Manifest, functions: dict[str, Callable[..., Any]]) -> None:
+        self.manifest, self.functions = manifest, functions
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+        self.detected: list[bool] = []
+        self.described: list[str] = []
+        self.stops = 0
+        self.starts = 0
+        self.running = False
+        self.busy = 0
+
+    def _start(self) -> None:
+        if not self.running:
+            self.running, self.starts = True, self.starts + 1
+
+    def describe(self, stage: Stage) -> StageDescription:
+        self._start()
+        self.described.append(stage.name)
+        bound = {target: canonical for canonical, target in stage.input.items()}
+        params, extra = [], False
+        for param in inspect.signature(self.functions[stage.name]).parameters.values():
+            if param.kind is param.VAR_KEYWORD:
+                extra = True
+                continue
+            required = param.default is param.empty
+            default = None if required else param.default
+            params.append(Param(name=param.name, required=required, default=default, bound_to=bound.get(param.name)))
+        return StageDescription(params=params, accepts_extra=extra)
+
+    def call(
+        self, stage: Stage, input: dict[str, Any], args: dict[str, Any], mapping: Mapping, detect: bool
+    ) -> StageOutput:
+        self._start()
+        self.busy += 1
+        try:
+            sent = {**{stage.input[name]: value for name, value in input.items()}, **args}
+            function = self.functions[stage.name]
+            try:
+                inspect.signature(function).bind(**sent)
+            except TypeError as error:
+                raise ContractError(str(error)) from error
+            self.calls.append((stage.name, sent))
+            self.detected.append(detect)
+            result = function(**sent)
+            where, warnings = mapping.model_dump(), []
+            try:
+                if detect:
+                    where, warnings = shape.detect(stage.kind, result, where)
+                data, more = shape.apply(stage.kind, result, where)
+            except shape.ShapeMismatch as error:
+                raise ShapeError(str(error), error.field, error.path, error.found) from error
+            return StageOutput(**data, mapping=Mapping(**where), seconds=0.5, cold=True, warnings=warnings + more)
+        finally:
+            self.busy -= 1
+
+    def state(self) -> Literal["stopped", "running", "busy"]:
+        return "busy" if self.busy else "running" if self.running else "stopped"
+
+    def worker_id(self) -> int | None:
+        return self.starts if self.running else None
+
+    def stop(self, *, after_current_call: bool = False) -> bool:
+        assert not (after_current_call and self.busy), "the engine waits for the call itself"
+        self.stops += 1
+        was, self.running = self.running, False
+        return was
+
+
+class Fakes:
+    """The factory. `functions` is the target's code; `made` every connector the engine asked for, in order."""
+
+    def __init__(self, **functions: Callable[..., Any]) -> None:
+        self.functions: dict[str, Callable[..., Any]] = {
+            "retrieve": retrieve,
+            "rerank": rerank,
+            "generate": generate,
+            "evaluate": evaluate,
+            **functions,
+        }
+        self.made: list[Fake] = []
+
+    def __call__(self, manifest: Manifest) -> Fake:
+        self.made.append(Fake(manifest, self.functions))
+        return self.made[-1]
+
+    @property
+    def calls(self) -> list[tuple[str, dict[str, Any]]]:
+        return [call for fake in self.made for call in fake.calls]
+
+
+@pytest.fixture
+def home(tmp_path: Path) -> Path:
+    return make_home(tmp_path)
+
+
+def test_a_stage_runs_with_its_mapped_input_and_the_manifests_args(home: Path) -> None:
+    fakes = Fakes()
+    run = Engine(home, fakes).run_stage("toy", "retrieve", {"query": "Do cats purr?"})
+    assert fakes.calls == [("retrieve", {"query_text": "Do cats purr?", "k": 3})]
+    assert (run.run_id, run.project, run.stage, run.args) == ("r1", "toy", "retrieve", {"k": 3})
+    assert run.output.documents == [Document(**found) for found in FOUND]
+    assert run.output.mapping.documents == "0"
+
+
+CAT = {"id": "cat", "content": "Cats purr."}
+
+
+@pytest.mark.parametrize(
+    ("stage", "input", "expected"),
+    [
+        ("retrieve", {"q": "x"}, ["unknown input `q`", "`query` is missing", "takes query (text, required)"]),
+        ("retrieve", {"query": 3}, ["`query` must be text, not int"]),
+        ("retrieve", {"query": "x", "documents": [CAT]}, ["unknown input `documents`"]),
+        ("rerank", {}, ["`query` is missing", "`documents` is missing"]),
+        ("rerank", {"query": None, "documents": "Cats"}, ["`query` must be text", "`documents` must be a list"]),
+        ("rerank", {"query": "x", "documents": [CAT, "Cats", {"id": 1}]}, ["documents[1]", "documents[2].content"]),
+        ("rerank", {"query": "x", "documents": [{**CAT, "truncated": True}]}, ["documents[0].truncated"]),
+        ("rerank", {"query": "x", "documents": ["Cats"] * 40}, ["documents[4]", "and 35 more"]),
+        ("evaluate", {"answer": "a", "query": "x"}, ["`query` can't be given: the manifest doesn't map it"]),
+    ],
+)
+def test_wrong_input_is_refused_before_a_worker_starts(
+    home: Path, stage: str, input: dict[str, Any], expected: list[str]
+) -> None:
+    fakes = Fakes()
+    with pytest.raises(InputError) as caught:
+        Engine(home, fakes).run_stage("toy", stage, input)
+    assert all(part in str(caught.value) for part in [f"toy.{stage}", *expected]), str(caught.value)
+    assert fakes.made == []
+
+
+def test_documents_reach_the_target_with_exactly_the_canonical_keys(home: Path) -> None:
+    fakes = Fakes()
+    Engine(home, fakes).run_stage("toy", "rerank", {"query": "x", "documents": [CAT]})
+    sent = [{"id": "cat", "content": "Cats purr.", "score": None, "metadata": {}}]
+    assert fakes.calls == [("rerank", {"query": "x", "search_results": sent})]
+
+
+@pytest.mark.parametrize(
+    ("project", "stage", "message"),
+    [
+        ("toi", "retrieve", "unknown project 'toi'. Known: toy"),
+        ("../projects/toy", "retrieve", "unknown project"),
+        ("toy", "retreive", "unknown stage 'retreive'. Known: retrieve, rerank, generate, evaluate"),
+    ],
+)
+def test_unknown_names_list_the_known_ones(home: Path, project: str, stage: str, message: str) -> None:
+    fakes = Fakes()
+    with pytest.raises(NotFoundError, match=message.replace(".", r"\.")):
+        Engine(home, fakes).run_stage(project, stage, {"query": "x"})
+    assert fakes.made == []
+
+
+def test_args_for_one_run_are_gone_in_the_next(home: Path) -> None:
+    def forgetful(query_text: str, k: int = 3, where: Any = None) -> Any:
+        where["seen"].append(query_text)  # a target that changes what it was given
+        return FOUND
+
+    manifest = home / "projects" / "toy.toml"
+    manifest.write_text(manifest.read_text("utf-8").replace("{ k = 3 }", "{ k = 3, where = { seen = [] } }"), "utf-8")
+    fakes = Fakes(retrieve=forgetful)
+    engine = Engine(home, fakes)
+    run = engine.run_stage("toy", "retrieve", {"query": "x"}, {"k": 9})
+    assert run.args["k"] == 9
+    assert engine.run_stage("toy", "retrieve", {"query": "x"}).args["k"] == 3
+    assert [call[1]["k"] for call in fakes.calls] == [9, 3]
+    assert fakes.calls[1][1]["where"] == {"seen": ["x"]}
+
+
+def test_an_arg_that_the_input_already_fills_is_refused(home: Path) -> None:
+    fakes = Fakes()
+    with pytest.raises(InputError, match="`search_results` is filled by the input `documents`"):
+        Engine(home, fakes).run_stage("toy", "rerank", {"query": "x", "documents": [CAT]}, {"search_results": []})
+    assert fakes.made == []
+
+
+def test_an_evaluate_stage_without_a_reference_is_the_targets_to_judge_until_it_is_checked(home: Path) -> None:
+    with pytest.raises(ContractError, match="reference"):
+        Engine(home, Fakes()).run_stage("toy", "evaluate", {"answer": "x"})
+
+
+INPUTS: dict[str, dict[str, Any]] = {
+    "retrieve": {"query": "x"},
+    "rerank": {"query": "x", "documents": FOUND},
+    "generate": {"query": "x", "documents": FOUND},
+    "evaluate": {"answer": "x", "reference": "y", "documents": FOUND},
+}
+
+
+def check(home: Path, *stages: str, **functions: Callable[..., Any]) -> None:
+    """What `lyra check` does, in another engine as it is in another process."""
+    engine = Engine(home, Fakes(**functions))
+    for stage in stages or INPUTS:
+        view = engine.describe("toy", stage, live=True)
+        run = engine.run_stage("toy", stage, INPUTS[stage], use_lock=False)
+        engine.record_check("toy", stage, view.description, run)
+
+
+def test_until_a_stage_is_checked_its_shape_is_detected_with_a_warning(home: Path) -> None:
+    fakes = Fakes()
+    engine = Engine(home, fakes)
+    run = engine.run_stage("toy", "retrieve", {"query": "x"})
+    assert engine.describe("toy", "retrieve").status == "unchecked"
+    assert fakes.made[0].detected == [True]
+    assert any("lyra check toy" in warning for warning in run.warnings)
+
+
+def test_a_checked_stage_runs_with_the_locked_mapping_and_says_nothing(home: Path) -> None:
+    check(home)
+    fakes = Fakes()
+    run = Engine(home, fakes).run_stage("toy", "retrieve", {"query": "x"})
+    assert fakes.made[0].detected == [False]
+    assert run.warnings == []
+    assert run.output.documents == [Document(**found) for found in FOUND]
+
+
+def test_describe_answers_from_the_lock_without_a_worker_unless_asked_for_live(home: Path) -> None:
+    check(home)
+    fakes = Fakes()
+    engine = Engine(home, fakes)
+    view = engine.describe("toy", "retrieve")
+    assert fakes.made == []
+    assert (view.status, view.live, view.config.args) == ("checked", False, {"k": 3})
+    assert view.checked_at is not None
+    assert [param.name for param in view.tunable] == ["k", "formatted"]
+    fakes.functions["retrieve"] = lambda query_text, limit=3: FOUND
+    live = engine.describe("toy", "retrieve", live=True)
+    assert live.live and [param.name for param in live.tunable] == ["limit"]
+
+
+def test_the_lock_records_the_check_and_nothing_the_target_said(home: Path) -> None:
+    check(home, "retrieve")
+    text = (home / "locks" / "toy.json").read_text(encoding="utf-8")
+    entry = read_lock(home / "locks" / "toy.json")["retrieve"]
+    assert (entry.args, entry.sample.seconds, entry.sample.documents) == ({"k": 3}, 0.5, 2)
+    assert [param.name for param in entry.params] == ["query_text", "k", "formatted"]
+    assert entry.target_commit  # the toy lives in this repo
+    assert abs((datetime.now(UTC) - entry.checked_at).total_seconds()) < 60
+    assert "Cats" not in text
+
+
+def test_a_lock_makes_an_input_required_that_the_target_requires(home: Path) -> None:
+    check(home, "evaluate")
+    fakes = Fakes()
+    engine = Engine(home, fakes)
+    with pytest.raises(InputError, match=r"`reference` is missing.*reference \(text, required\)"):
+        engine.run_stage("toy", "evaluate", {"answer": "x"})
+    assert fakes.made == []
+
+
+def test_an_unknown_arg_is_refused_without_a_call_once_a_live_look_confirms_it(home: Path) -> None:
+    check(home, "retrieve")
+    fakes = Fakes()
+    engine = Engine(home, fakes)
+    with pytest.raises(ContractError, match=r"toy\.retrieve has no parameter `kk`.*query_text, k, formatted"):
+        engine.run_stage("toy", "retrieve", {"query": "x"}, {"kk": 9})
+    assert fakes.made[0].described == ["retrieve"] and fakes.calls == []
+
+
+def test_an_arg_the_target_has_gained_since_the_check_is_passed(home: Path) -> None:
+    check(home, "retrieve")
+    fakes = Fakes(retrieve=lambda query_text, k=3, formatted=False, boost=1: (FOUND, 0.1))
+    run = Engine(home, fakes).run_stage("toy", "retrieve", {"query": "x"}, {"boost": 2})
+    assert fakes.calls[0][1]["boost"] == 2
+    assert any("`boost` is new" in warning for warning in run.warnings)
+
+
+def test_a_function_that_takes_any_argument_judges_them_itself(home: Path) -> None:
+    def anything(query_text: str, **options: Any) -> Any:
+        return FOUND
+
+    check(home, "retrieve", retrieve=anything)
+    fakes = Fakes(retrieve=anything)
+    Engine(home, fakes).run_stage("toy", "retrieve", {"query": "x"}, {"whatever": 1})
+    assert fakes.calls == [("retrieve", {"query_text": "x", "k": 3, "whatever": 1})]
+
+
+def lost_formatted(query_text: str, k: int = 3) -> Any:
+    return (FOUND[:k], {"total": 0.01})
+
+
+def test_a_parameter_that_is_gone_is_a_warning_until_a_call_passes_it(home: Path) -> None:
+    """D9."""
+    check(home, "retrieve")
+    fakes = Fakes(retrieve=lost_formatted)
+    engine = Engine(home, fakes)
+    today = f"{datetime.now(UTC):%Y-%m-%d}"
+    for _ in range(2):
+        (warning,) = engine.run_stage("toy", "retrieve", {"query": "x"}).warnings
+        assert "`formatted` is gone" in warning and today in warning
+    calls = len(fakes.calls)
+    with pytest.raises(ContractError, match=rf"no longer has `formatted`.*{today}.*It accepts: query_text, k"):
+        engine.run_stage("toy", "retrieve", {"query": "x"}, {"formatted": True})
+    assert len(fakes.calls) == calls
+
+
+def test_a_renamed_input_parameter_is_named(home: Path) -> None:
+    check(home, "retrieve")
+    fakes = Fakes(retrieve=lambda text, k=3: FOUND)
+    with pytest.raises(ContractError, match="no longer has `query_text`"):
+        Engine(home, fakes).run_stage("toy", "retrieve", {"query": "x"})
+    assert fakes.calls == []
+
+
+def test_the_signature_is_compared_once_per_worker_process(home: Path) -> None:
+    check(home, "retrieve")
+    fakes = Fakes()
+    engine = Engine(home, fakes)
+    for _ in range(3):
+        engine.run_stage("toy", "retrieve", {"query": "x"})
+    (fake,) = fakes.made
+    assert fake.described == ["retrieve"]
+    fake.running = False  # it died, or was idle too long
+    fakes.functions["retrieve"] = lost_formatted
+    run = engine.run_stage("toy", "retrieve", {"query": "x"})
+    assert fake.described == ["retrieve", "retrieve"]
+    assert any("`formatted` is gone" in warning for warning in run.warnings)
+
+
+def test_a_lock_written_by_another_engine_is_used_on_the_next_run(home: Path) -> None:
+    fakes = Fakes()
+    engine = Engine(home, fakes)
+    assert engine.run_stage("toy", "retrieve", {"query": "x"}).warnings
+    check(home, "retrieve")
+    assert engine.run_stage("toy", "retrieve", {"query": "x"}).warnings == []
+    assert fakes.made[0].detected == [True, False]
+
+
+def test_a_lock_that_no_longer_fits_is_bypassed_and_repaired(home: Path) -> None:
+    check(home, "retrieve")
+
+    def reshaped(query_text: str, k: int = 3, formatted: bool = False) -> Any:
+        return {"hits": FOUND}
+
+    engine = Engine(home, Fakes(retrieve=reshaped))
+    with pytest.raises(ShapeError, match="lyra check toy"):
+        engine.run_stage("toy", "retrieve", {"query": "x"})
+    run = engine.run_stage("toy", "retrieve", {"query": "x"}, use_lock=False)
+    assert run.output.mapping.documents == "hits"
+    assert any("lyra check toy" in warning for warning in run.warnings)
+    engine.record_check("toy", "retrieve", engine.describe("toy", "retrieve", live=True).description, run)
+    assert engine.run_stage("toy", "retrieve", {"query": "x"}).warnings == []
+
+
+def test_a_wrong_shape_names_the_args_that_differ_from_the_check(home: Path) -> None:
+    def retriever(query_text: str, k: int = 3, formatted: bool = False) -> Any:
+        return "Cats purr." if formatted else (FOUND, 0.1)
+
+    check(home, "retrieve", retrieve=retriever)
+    engine = Engine(home, Fakes(retrieve=retriever))
+    with pytest.raises(ShapeError) as caught:
+        engine.run_stage("toy", "retrieve", {"query": "x"}, {"formatted": True})
+    text = str(caught.value)
+    assert "Cats purr." in text and "`formatted`: True, not set at the check" in text and "`k`" not in text
+    assert caught.value.field == "documents"
+    with pytest.raises(ShapeError, match="`k`: 9, 3 at the check"):
+        engine.run_stage("toy", "retrieve", {"query": "x"}, {"formatted": True, "k": 9})
+
+
+@pytest.mark.parametrize("live", [retrieve, lost_formatted])
+def test_compare_tells_the_differences_from_the_lock_in_words(home: Path, live: Callable[..., Any]) -> None:
+    engine = Engine(home, Fakes(retrieve=live))
+    description = engine.describe("toy", "retrieve", live=True).description
+    (never,) = engine.compare("toy", "retrieve", description)
+    assert "never been checked" in never
+    check(home, "retrieve")
+    expected = [] if live is retrieve else ["`formatted` is gone"]
+    assert engine.compare("toy", "retrieve", description) == expected
+
+
+def test_a_lock_that_cannot_be_read_counts_as_unchecked_with_a_warning(home: Path) -> None:
+    check(home)
+    (home / "locks" / "toy.json").write_text("{", encoding="utf-8")
+    fakes = Fakes()
+    engine = Engine(home, fakes)
+    run = engine.run_stage("toy", "retrieve", {"query": "x"})
+    view = engine.describe("toy", "retrieve")
+    assert fakes.made[0].detected == [True]
+    assert any("toy.json" in warning for warning in run.warnings)
+    assert view.status == "unchecked" and any("toy.json" in warning for warning in view.warnings)
+
+
+def test_an_output_added_to_the_manifest_wins_over_an_older_check(home: Path) -> None:
+    check(home, "retrieve")
+    edit(home / "projects" / "toy.toml", "args = { k = 3 }", 'args = { k = 3 }\noutput = { content = "id" }')
+    engine = Engine(home, Fakes())
+    assert engine.describe("toy", "retrieve").status == "stale"
+    for _ in range(2):  # without a lock that fits, then with one
+        run = engine.run_stage("toy", "retrieve", {"query": "x"})
+        assert run.output.documents and [found.content for found in run.output.documents] == ["cat", "dog"]
+        check(home, "retrieve")
+    assert engine.describe("toy", "retrieve").status == "checked"
+
+
+def edit(path: Path, old: str, new: str) -> None:
+    """Change a file the way a person does: later than the last time it was written."""
+    text, before = path.read_text(encoding="utf-8"), path.stat().st_mtime_ns
+    assert old in text
+    path.write_text(text.replace(old, new), encoding="utf-8")
+    os.utime(path, ns=(before + 10**9, before + 10**9))
