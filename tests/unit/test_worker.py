@@ -130,12 +130,8 @@ def start(tmp_path: Path) -> Iterator[Start]:
     for worker in started:
         worker.process.kill()
         worker.process.wait(timeout=5)
-        for pipe in (worker.process.stdin, worker.process.stdout):
-            if pipe and pipe is not worker.process.stdout:
-                try:
-                    pipe.close()
-                except OSError:
-                    pass
+        assert worker.process.stdin
+        worker.process.stdin.close()
 
 
 def toy(tmp_path: Path) -> tuple[Manifest, Callable[[str], dict[str, Any]]]:
@@ -281,7 +277,7 @@ def test_one_process_survives_every_kind_of_failure(start: Start, tmp_path: Path
     assert (error["phase"], error["type"], error["message"]) == ("call", "SystemExit", "3")
 
     assert contents(worker.good("call", "rag:Retriever().query", **good)) == ["hi"]
-    assert counter.read_text().splitlines() == ["build"]
+    assert counter.read_text().splitlines() == ["build", *["query"] * 4], "built once, and no failed call was retried"
 
 
 def test_a_bind_error_names_what_does_not_fit_and_lists_what_does(start: Start, tmp_path: Path) -> None:
@@ -353,7 +349,7 @@ def test_functions_of_one_object_share_it(start: Start, tmp_path: Path) -> None:
     worker.good("describe", "rag:Retriever().warm")
     worker.good("call", "rag:Retriever().warm", input={"query": "hi"})
     worker.good("call", "rag:Retriever().query", input={"query": "hi"})
-    assert counter.read_text().splitlines() == ["build"]
+    assert counter.read_text().splitlines() == ["build", "query"]
 
 
 def test_what_failed_to_load_is_tried_again(start: Start, tmp_path: Path) -> None:

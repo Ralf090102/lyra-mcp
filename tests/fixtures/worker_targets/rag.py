@@ -1,4 +1,4 @@
-"""A retriever that can fail in every way, and records when it is built."""
+"""A retriever that can fail in every way, and records each time it is built or asked."""
 
 from __future__ import annotations
 
@@ -42,6 +42,7 @@ class Retriever:
         count("build")
 
     def query(self, query: str, way: str = "", metadata: Any = None) -> list[dict[str, Any]]:
+        count("query")
         WAYS.get(way, lambda: None)()
         if way == "datetime":
             metadata = {"when": datetime.datetime(2026, 12, 25, 12, 0)}
