@@ -21,12 +21,25 @@ class Unprintable(Exception):
         raise RuntimeError("no text for you")
 
 
+class ExitsWhenPrinted(Exception):
+    def __str__(self) -> str:
+        sys.exit(4)
+
+
 def raise_unprintable() -> None:
     raise Unprintable
 
 
+def raise_exits_when_printed() -> None:
+    raise ExitsWhenPrinted
+
+
 def raise_error() -> None:
     raise LookupError("the index is empty: 日本語")
+
+
+def raise_long() -> None:
+    raise LookupError("the start" + "." * 5000 + "the end")
 
 
 def interrupt() -> None:
@@ -34,7 +47,23 @@ def interrupt() -> None:
     raise KeyboardInterrupt
 
 
-WAYS = {"raise": raise_error, "exit": lambda: sys.exit(3), "unprintable": raise_unprintable, "interrupt": interrupt}
+WAYS = {
+    "raise": raise_error,
+    "raise long": raise_long,
+    "exit": lambda: sys.exit(3),
+    "unprintable": raise_unprintable,
+    "exits when printed": raise_exits_when_printed,
+    "interrupt": interrupt,
+}
+
+
+class ClosedCursor(list):  # type: ignore[type-arg]
+    """Rows that are fetched when they are read, by then too late."""
+
+    def __getitem__(self, index: Any) -> Any:
+        raise ConnectionError("the cursor is closed")
+
+    __iter__ = __getitem__  # type: ignore[assignment]
 
 
 class Retriever:
@@ -46,8 +75,8 @@ class Retriever:
         WAYS.get(way, lambda: None)()
         if way == "datetime":
             metadata = {"when": datetime.datetime(2026, 12, 25, 12, 0)}
-        if way == "huge number":
-            metadata = {"n": 10**5000}
+        if way == "closed cursor":
+            return ClosedCursor([query])
         return [{"id": 1, "content": query, "metadata": metadata or {}}]
 
     def warm(self, query: str) -> list[str]:
@@ -72,3 +101,14 @@ class NeedsModel:
 
     def query(self, query: str) -> list[str]:
         return [query]
+
+
+class HalfBuilt:
+    """`__getattr__` never ends while `_index` is missing, and Python calls it to suggest names in a traceback."""
+
+    def __init__(self) -> None:
+        threading.Thread(target=time.sleep, args=(5,)).start()
+        self._index = faiss.IndexFlatIP(3)  # type: ignore[name-defined]  # noqa: F821 - a forgotten import
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._index, name)

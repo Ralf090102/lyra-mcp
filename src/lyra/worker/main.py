@@ -67,17 +67,17 @@ class Worker:
             return encode({"id": reply["id"], "ok": False, "error": told})
 
     def error(self, error: BaseException) -> Dict[str, Any]:
+        """The error as a reply holds it. Reading it can run the target's code, which may raise again."""
+        name = type(error).__name__
         try:
             message = str(error)
-        except Exception:  # noqa: BLE001 - target code
+        except BaseException:  # noqa: BLE001 - target code
             message = "(its text can't be read)"
-        trace = "".join(traceback.format_exception(type(error), error, error.__traceback__))
-        told: Dict[str, Any] = {
-            "phase": self.phase,
-            "type": type(error).__name__,
-            "message": message,
-            "traceback": trace[-2000:],
-        }
+        try:
+            trace = "".join(traceback.format_exception(type(error), error, error.__traceback__))
+        except BaseException:  # noqa: BLE001 - "did you mean" looks through the target's objects
+            trace = "".join(traceback.format_tb(error.__traceback__)) + name + "\n"
+        told: Dict[str, Any] = {"phase": self.phase, "type": name, "message": message, "traceback": trace[-2000:]}
         if self.phase == "bind":
             told["params"] = self.params
         if self.phase == "shape":

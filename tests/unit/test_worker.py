@@ -401,14 +401,31 @@ def test_a_given_mapping_wins_and_without_detect_nothing_is_added(start: Start) 
     assert fixed["mapping"] == EMPTY | given | {"score": None}
 
 
-def test_errors_that_are_hard_to_report_are_still_replies(start: Start, tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("call", "way", "phase", "type_"),
+    [
+        ("rag:Retriever().query", "unprintable", "call", "Unprintable"),
+        ("rag:Retriever().query", "exits when printed", "call", "ExitsWhenPrinted"),
+        ("rag:HalfBuilt().query", "", "construct", "NameError"),
+        ("rag:Retriever().query", "closed cursor", "shape", "ConnectionError"),
+    ],
+)
+def test_errors_that_are_hard_to_report_are_still_replies(
+    start: Start, tmp_path: Path, call: str, way: str, phase: str, type_: str
+) -> None:
     worker = start(COUNTER=str(tmp_path / "counter"))
-    error = worker.bad("call", "rag:Retriever().query", input={"query": "hi"}, args={"way": "unprintable"})
-    assert (error["phase"], error["type"]) == ("call", "Unprintable")
-    error = worker.bad("call", "rag:Retriever().query", input={"query": "hi"}, args={"way": "huge number"})
-    assert error["phase"] == "shape" and "digits" in error["message"]
-    assert error["shape"] == {"field": None, "path": None, "found": []}
+    error = worker.bad("call", call, input={"query": "hi"}, args={"way": way})
+    assert (error["phase"], error["type"]) == (phase, type_)
+    assert "rag.py" in error["traceback"] and type_ in error["traceback"]
+    assert error.get("shape", {}) == ({"field": None, "path": None, "found": []} if phase == "shape" else {})
     assert contents(worker.good("call", "rag:Retriever().query", input={"query": "hi"})) == ["hi"]
+
+
+def test_a_long_traceback_keeps_its_end(start: Start, tmp_path: Path) -> None:
+    worker = start(COUNTER=str(tmp_path / "counter"))
+    error = worker.bad("call", "rag:Retriever().query", input={"query": "hi"}, args={"way": "raise long"})
+    assert len(error["traceback"]) == 2000 and error["traceback"].endswith("...the end\n")
+    assert error["message"].startswith("the start...")
 
 
 @pytest.mark.parametrize("line", [b"{not json", b"[1, 2]", b"", b'"\xff"'])
