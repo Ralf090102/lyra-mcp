@@ -70,7 +70,10 @@ def read_lock(path: Path) -> dict[str, StageLock]:
 
 
 def write_entry(path: Path, stage: str, entry: StageLock) -> None:
-    """Put one stage's entry into the file, which other processes always see whole."""
+    """Put one stage's entry into the file, which other processes always see whole.
+
+    When two processes write entries of one project at the same moment, the last one wins and the other's is lost.
+    """
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         try:

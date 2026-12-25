@@ -14,7 +14,7 @@ import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import pytest
 
@@ -31,7 +31,7 @@ from lyra.errors import (
     WorkerError,
 )
 from lyra.lock import read_lock
-from lyra.manifest import Manifest, Stage
+from lyra.manifest import Manifest, Stage, load_manifest
 from lyra.models import Document, Mapping, Param, StageDescription, StageOutput
 from lyra.worker import shape
 from tests.toy import make_home
@@ -60,45 +60,84 @@ def evaluate(answer: str, reference: str, contexts: Any = None) -> Any:
 
 
 class Fake:
-    """A connector and its target. `calls` and `described` hold what reached the target, `stops` each `stop`."""
+    """A connector and its target, as strict as the contract: one request at a time, and `stop` is final.
 
-    def __init__(self, manifest: Manifest, functions: dict[str, Callable[..., Any]]) -> None:
+    `calls` and `described` hold what reached the target, `starts` and `stops` how often a worker was started and
+    `stop` was called.
+    """
+
+    def __init__(self, manifest: Manifest, functions: dict[str, Any]) -> None:
         self.manifest, self.functions = manifest, functions
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self.detected: list[bool] = []
         self.described: list[str] = []
-        self.stops = 0
-        self.starts = 0
-        self.running = False
-        self.busy = 0
+        self.waiting = self.starts = self.stops = 0
+        self.running = self.busy = self.ended = False
+        self.changed = threading.Condition()
         self.stopping: Callable[[], Any] = lambda: None  # what a stop has to wait for
 
-    def _start(self) -> None:
-        if not self.running:
-            self.running, self.starts = True, self.starts + 1
+    def _request[T](self, work: Callable[[], T]) -> T:
+        """Do the work as a worker process does: on its own, after those that came first, until it is killed."""
+        with self.changed:
+            self.waiting += 1
+            self.changed.wait_for(lambda: self.ended or not self.busy)
+            self.waiting -= 1
+            if self.ended:
+                raise WorkerError("the worker was stopped; nothing was run")
+            if not self.running:
+                self.running, self.starts = True, self.starts + 1
+            self.busy = True
+        done: list[tuple[Any, Exception | None]] = []
+
+        def run() -> None:
+            try:
+                done.append((work(), None))
+            except Exception as error:  # noqa: BLE001 - raised again below, for the caller
+                done.append((None, error))
+            with self.changed:
+                self.changed.notify_all()
+
+        threading.Thread(target=run, daemon=True).start()
+        with self.changed:
+            self.changed.wait_for(lambda: self.ended or done)
+            self.busy = False
+            result, error = done[0] if done else (None, WorkerError("the worker was stopped during the call"))
+            if isinstance(error, WorkerError) or (isinstance(error, StageTimeout) and error.ran_s):
+                self.running = False
+            self.changed.notify_all()
+        if error:
+            raise error
+        return cast(T, result)
 
     def describe(self, stage: Stage) -> StageDescription:
-        self._start()
-        self.described.append(stage.name)
-        bound = {target: canonical for canonical, target in stage.input.items()}
-        params, extra = [], False
-        for param in inspect.signature(self.functions[stage.name]).parameters.values():
-            if param.kind is param.VAR_KEYWORD:
-                extra = True
-                continue
-            required = param.default is param.empty
-            default = None if required else param.default
-            params.append(Param(name=param.name, required=required, default=default, bound_to=bound.get(param.name)))
-        return StageDescription(params=params, accepts_extra=extra)
+        def work() -> StageDescription:
+            self.described.append(stage.name)
+            function = self.functions[stage.name]
+            if isinstance(function, LyraError):  # a target that can't even be loaded
+                raise function
+            bound = {target: canonical for canonical, target in stage.input.items()}
+            description = StageDescription()
+            for param in inspect.signature(function).parameters.values():
+                if param.kind is param.VAR_KEYWORD:
+                    description.accepts_extra = True
+                    continue
+                required = param.default is param.empty
+                default = None if required else param.default
+                description.params.append(
+                    Param(name=param.name, required=required, default=default, bound_to=bound.get(param.name))
+                )
+            return description
+
+        return self._request(work)
 
     def call(
         self, stage: Stage, input: dict[str, Any], args: dict[str, Any], mapping: Mapping, detect: bool
     ) -> StageOutput:
-        self._start()
-        self.busy += 1
-        try:
+        def work() -> StageOutput:
             sent = {**{stage.input[name]: value for name, value in input.items()}, **args}
             function = self.functions[stage.name]
+            if isinstance(function, LyraError):
+                raise function
             try:
                 inspect.signature(function).bind(**sent)
             except TypeError as error:
@@ -114,8 +153,8 @@ class Fake:
             except shape.ShapeMismatch as error:
                 raise ShapeError(str(error), error.field, error.path, error.found) from error
             return StageOutput(**data, mapping=Mapping(**where), seconds=0.5, cold=True, warnings=warnings + more)
-        finally:
-            self.busy -= 1
+
+        return self._request(work)
 
     def state(self) -> Literal["stopped", "running", "busy"]:
         return "busy" if self.busy else "running" if self.running else "stopped"
@@ -123,19 +162,36 @@ class Fake:
     def worker_id(self) -> int | None:
         return self.starts if self.running else None
 
-    def stop(self, *, after_current_call: bool = False) -> bool:
-        assert not (after_current_call and self.busy), "the engine waits for the call itself"
+    def stop(self) -> bool:
         self.stops += 1
         self.stopping()
-        was, self.running = self.running, False
+        with self.changed:
+            was, self.running, self.ended = self.running, False, True
+            self.changed.notify_all()
         return was
 
 
-class Fakes:
-    """The factory. `functions` is the target's code; `made` every connector the engine asked for, in order."""
+class FakeService(Fake):
+    """An HTTP service: always there, and not Lyra's to stop."""
 
-    def __init__(self, **functions: Callable[..., Any]) -> None:
-        self.functions: dict[str, Callable[..., Any]] = {
+    def state(self) -> Literal["stopped", "running", "busy"]:
+        return "running"
+
+    def worker_id(self) -> int | None:
+        return 0
+
+    def stop(self) -> bool:
+        self.stops += 1
+        return False
+
+
+class Fakes:
+    """The factory. `functions` is the target's code, or an error where it can't be loaded; `made` every connector
+    the engine asked for, in order."""
+
+    def __init__(self, kind: type[Fake] = Fake, **functions: Any) -> None:
+        self.kind = kind
+        self.functions: dict[str, Any] = {
             "retrieve": retrieve,
             "rerank": rerank,
             "generate": generate,
@@ -145,7 +201,7 @@ class Fakes:
         self.made: list[Fake] = []
 
     def __call__(self, manifest: Manifest) -> Fake:
-        self.made.append(Fake(manifest, self.functions))
+        self.made.append(self.kind(manifest, self.functions))
         return self.made[-1]
 
     @property
@@ -367,18 +423,20 @@ def test_a_renamed_input_parameter_is_named(home: Path) -> None:
     assert fakes.calls == []
 
 
-def test_the_signature_is_compared_once_per_worker_process(home: Path) -> None:
+@pytest.mark.parametrize("error", [WorkerError("died"), StageTimeout(0, 60)], ids=["crash", "timeout"])
+def test_the_signature_is_compared_once_per_worker_process(home: Path, error: LyraError) -> None:
     check(home, "retrieve")
-    fakes = Fakes()
+    fakes = Fakes(generate=error)
     engine = Engine(home, fakes)
     for _ in range(3):
         engine.run_stage("toy", "retrieve", {"query": "x"})
     (fake,) = fakes.made
     assert fake.described == ["retrieve"]
-    fake.running = False  # it died, or was idle too long
+    with pytest.raises(type(error)):  # it takes the worker with it
+        engine.run_stage("toy", "generate", {"query": "x"})
     fakes.functions["retrieve"] = lost_formatted
     run = engine.run_stage("toy", "retrieve", {"query": "x"})
-    assert fake.described == ["retrieve", "retrieve"]
+    assert fake.described == ["retrieve", "retrieve"] and fake.starts == 2
     assert any("`formatted` is gone" in warning for warning in run.warnings)
 
 
@@ -465,6 +523,13 @@ def edit(path: Path, old: str, new: str) -> None:
     os.utime(path, ns=(before + 10**9, before + 10**9))
 
 
+def until(true: Callable[[], bool]) -> None:
+    deadline = time.monotonic() + 10
+    while not true():
+        assert time.monotonic() < deadline
+        time.sleep(0.005)
+
+
 class Gate:
     """A target function that says when it has started and ends when it is let go."""
 
@@ -537,28 +602,80 @@ def test_a_touched_hooks_file_stops_nothing(home: Path) -> None:
     assert len(fakes.made) == 1 and fakes.made[0].stops == 0
 
 
-def test_a_changed_environment_gets_a_new_worker(home: Path) -> None:
+@pytest.mark.parametrize("key", ["python", "root", "hooks", "env", "idle_timeout_s"])
+def test_an_edit_of_what_a_worker_starts_from_replaces_it(home: Path, tmp_path: Path, key: str) -> None:
+    path = home / "projects" / "toy.toml"
+    (tmp_path / "python.exe").touch()
+    (home / "projects" / "other_hooks.py").write_bytes((home / "projects" / "toy_hooks.py").read_bytes())
+    before = load_manifest(path)
+    assert before.root and before.python
+    old, new = {
+        "python": (before.python.as_posix(), (tmp_path / "python.exe").as_posix()),
+        "root": (f"root = '{before.root.as_posix()}'", f"root = '{tmp_path.as_posix()}'"),
+        "hooks": ("toy_hooks.py", "other_hooks.py"),
+        "env": ("env = { ", "env = { MODE = 'other', "),
+        "idle_timeout_s": ("schema = 1", "schema = 1\nidle_timeout_s = 5"),
+    }[key]
     fakes = Fakes()
     engine = Engine(home, fakes)
     engine.run_stage("toy", "retrieve", {"query": "x"})
-    edit(home / "projects" / "toy.toml", "env = { ", "env = { MODE = 'other', ")
+    edit(path, old, new)
     engine.run_stage("toy", "retrieve", {"query": "x"})
-    old, new = fakes.made
-    assert old.stops == 1 and new.manifest.env["MODE"] == "other"
+    assert [(fake.running, fake.stops) for fake in fakes.made] == [(False, 1), (True, 0)]
+    assert getattr(fakes.made[1].manifest, key) != getattr(before, key)
 
 
-def test_a_manifest_that_breaks_stops_its_worker_and_says_why_until_it_is_mended(home: Path) -> None:
+@pytest.mark.parametrize(
+    ("retrieve", "input"),
+    [
+        (retrieve, {"q": "x"}),
+        (StageFailed("import", "ImportError", "no torch"), {"query": "x"}),
+        (lambda query_text: FOUND, {"query": "x"}),
+        (lambda query_text, k: 5, {"query": "x"}),
+    ],
+    ids=["wrong-input", "cannot-be-loaded", "contract", "shape"],
+)
+def test_a_run_that_raised_no_longer_holds_its_worker(home: Path, retrieve: Any, input: dict[str, Any]) -> None:
+    check(home, "retrieve")
+    fakes = Fakes(retrieve=retrieve)
+    engine = Engine(home, fakes)
+    engine.run_stage("toy", "generate", {"query": "x"})
+    with pytest.raises(LyraError):
+        engine.run_stage("toy", "retrieve", input)
+    edit(home / "projects" / "toy.toml", "env = { ", "env = { MODE = 'other', ")
+    engine.run_stage("toy", "generate", {"query": "x"})
+    assert [(fake.running, fake.stops) for fake in fakes.made] == [(False, 1), (True, 0)]
+
+
+def test_a_manifest_that_breaks_is_reported_and_leaves_the_worker_alone(home: Path) -> None:
+    """An editor saves in steps, so a call can see half a file."""
+    path = home / "projects" / "toy.toml"
+    fakes = Fakes()
+    engine = Engine(home, fakes)
+    engine.run_stage("toy", "retrieve", {"query": "x"})
+    whole = path.read_text(encoding="utf-8")
+    edit(path, whole, whole[: len(whole) // 2])
+    for _ in range(2):
+        with pytest.raises(ManifestError):
+            engine.run_stage("toy", "retrieve", {"query": "x"})
+    (status,) = engine.projects()
+    assert status.problems and status.state == "running"
+    edit(path, whole[: len(whole) // 2], whole.replace("{ k = 3 }", "{ k = 1 }"))
+    assert engine.run_stage("toy", "retrieve", {"query": "x"}).args == {"k": 1}
+    assert len(fakes.made) == 1 and (fakes.made[0].starts, fakes.made[0].stops) == (1, 0)
+
+
+def test_a_broken_manifest_that_comes_back_with_another_environment_replaces_the_worker(home: Path) -> None:
     path = home / "projects" / "toy.toml"
     fakes = Fakes()
     engine = Engine(home, fakes)
     engine.run_stage("toy", "retrieve", {"query": "x"})
     edit(path, "schema = 1", "schema = 1\ncolour = 2")
-    for _ in range(2):
-        with pytest.raises(ManifestError, match="colour"):
-            engine.run_stage("toy", "retrieve", {"query": "x"})
-    assert fakes.made[0].stops == 1
-    edit(path, "\ncolour = 2", "")
-    assert engine.run_stage("toy", "retrieve", {"query": "x"}).output.documents
+    with pytest.raises(ManifestError, match="colour"):
+        engine.run_stage("toy", "retrieve", {"query": "x"})
+    edit(path, "colour = 2", "idle_timeout_s = 5")
+    engine.run_stage("toy", "retrieve", {"query": "x"})
+    assert [(fake.running, fake.stops) for fake in fakes.made] == [(False, 1), (True, 0)]
 
 
 def test_a_manifest_mended_from_outside_is_read_again(home: Path) -> None:
@@ -812,7 +929,7 @@ def test_a_project_with_calls_and_urls_gets_a_connector_of_each_kind(
     home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The real classes are replaced; this shows only which one a stage gets."""
-    python, http = Fakes(), Fakes(api=lambda query: FOUND)
+    python, http = Fakes(), Fakes(FakeService, api=lambda query: FOUND)
     monkeypatch.setattr("lyra.engine.PythonConnector", python)
     monkeypatch.setattr("lyra.engine.HttpConnector", http)
     add_project(home, "mixed", API)
@@ -846,17 +963,54 @@ def test_stop_reaches_a_worker_whose_manifest_is_gone(home: Path) -> None:
     assert engine.stop("toy") is True
 
 
-def test_a_stopped_project_starts_nothing_more_for_a_pipeline_that_was_running(home: Path) -> None:
+@pytest.mark.parametrize("end", [Engine.close, lambda engine: engine.stop("toy")], ids=["close", "stop"])
+def test_a_running_and_a_waiting_call_both_end_when_the_worker_is_stopped(
+    home: Path, end: Callable[[Engine], Any]
+) -> None:
     gate = Gate()
     fakes = Fakes(retrieve=gate)
     engine = Engine(home, fakes)
-    running = in_thread(lambda: engine.run_pipeline("toy", "query", {"query": "x"}))
+    running = in_thread(lambda: engine.run_stage("toy", "retrieve", {"query": "x"}))
     assert gate.started.wait(10)
-    assert engine.stop("toy") is True
-    gate.go.set()  # the fake can't kill a call; here it ends in time by itself
+    waiting = in_thread(lambda: engine.run_stage("toy", "generate", {"query": "x"}))
+    until(lambda: fakes.made[0].waiting == 1)
+    began = time.monotonic()
+    end(engine)
+    assert isinstance(running(), WorkerError) and isinstance(waiting(), WorkerError)
+    assert time.monotonic() - began < 2
+    assert [(fake.starts, fake.running) for fake in fakes.made] == [(1, False)]
+    assert [name for name, _ in fakes.calls] == ["retrieve"]
+
+
+def test_a_stopped_project_starts_no_worker_for_a_later_step(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The first step is a service, which goes on; the second would be the first to need the worker."""
+    gate = Gate()
+    python, http = Fakes(), Fakes(FakeService, api=lambda query: gate(query))
+    monkeypatch.setattr("lyra.engine.PythonConnector", python)
+    monkeypatch.setattr("lyra.engine.HttpConnector", http)
+    add_project(home, "mixed", API + '[pipelines.both]\nsteps = ["api", "rerank"]\n')
+    engine = Engine(home)
+    running = in_thread(lambda: engine.run_pipeline("mixed", "both", {"query": "x"}))
+    assert gate.started.wait(10)
+    assert engine.stop("mixed") is False
+    gate.go.set()
     failed = running()
     assert (failed.status, failed.failed_step, failed.error.type) == ("failed", "rerank", "WorkerError")
-    assert [name for name, _ in fakes.calls] == ["retrieve"] and not fakes.made[0].running
+    assert [run.stage for run in failed.steps] == ["api"] and python.made == []
+
+
+def test_stop_reaches_a_replaced_worker_that_is_still_in_its_call(home: Path) -> None:
+    gate = Gate()
+    fakes = Fakes(retrieve=gate)
+    engine = Engine(home, fakes)
+    running = in_thread(lambda: engine.run_stage("toy", "retrieve", {"query": "x"}))
+    assert gate.started.wait(10)
+    edit(home / "projects" / "toy_hooks.py", 'model="toy-1"', 'model="toy-2"')
+    engine.run_stage("toy", "generate", {"query": "x"})
+    assert [fake.running for fake in fakes.made] == [True, True]
+    assert engine.stop("toy") is True
+    assert isinstance(running(), WorkerError)
+    assert [fake.running for fake in fakes.made] == [False, False]
 
 
 def test_close_stops_every_worker_at_the_same_time_and_for_good(home: Path) -> None:
@@ -899,8 +1053,7 @@ def test_close_also_stops_a_worker_that_an_edit_has_replaced_during_its_call(hom
     engine.run_stage("toy", "generate", {"query": "x"})
     engine.close()
     assert [fake.running for fake in fakes.made] == [False, False]
-    gate.go.set()
-    running()
+    assert isinstance(running(), WorkerError)
 
 
 def test_a_hook_edited_while_it_is_checked_is_not_recorded_as_checked(home: Path) -> None:
@@ -934,3 +1087,59 @@ def test_many_threads_on_one_project_share_its_worker(home: Path) -> None:
     runs = [in_thread(lambda: engine.run_stage("toy", "retrieve", {"query": "x"})) for _ in range(12)]
     assert {run().run_id for run in runs} == {f"r{number}" for number in range(1, 13)}
     assert len(fakes.made) == 1 and fakes.made[0].stops == 0
+
+
+def test_what_the_engine_returns_can_be_changed_without_changing_a_later_run(home: Path) -> None:
+    check(home, "retrieve")
+    fakes = Fakes()
+    engine = Engine(home, fakes)
+    for live in (False, True):
+        view = engine.describe("toy", "retrieve", live=live)
+        view.config.args["k"] = 99
+        view.description.params.clear()
+        view = engine.describe("toy", "retrieve", live=live)
+        view.description.params[0].required = False
+        view.description.params[1].name = "changed"
+    (status,) = engine.projects()
+    assert status.manifest
+    status.manifest.stages["retrieve"].args["k"] = 99
+    status.manifest.pipelines["query"].steps.clear()
+    with pytest.raises(ContractError) as caught:
+        engine.run_stage("toy", "retrieve", {"query": "x"}, {"kk": 1})
+    caught.value.params[1].name = "changed"
+    run = engine.run_stage("toy", "retrieve", {"query": "x"})
+    assert (run.args, run.warnings) == ({"k": 3}, [])
+    assert [param.name for param in engine.describe("toy", "retrieve").description.params] == [
+        "query_text",
+        "k",
+        "formatted",
+    ]
+    assert engine.run_pipeline("toy", "query", {"query": "x"}).status == "ok"
+
+
+def test_a_relative_home_is_made_absolute(home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A worker gets the hooks path and runs in another folder."""
+    monkeypatch.chdir(home.parent)
+    fakes = Fakes()
+    engine = Engine(Path(home.name), fakes)
+    assert engine.home == home
+    monkeypatch.chdir(home)
+    engine.run_stage("toy", "generate", {"query": "x"})
+    assert fakes.made[0].manifest.hooks == home / "projects" / "toy_hooks.py"
+
+
+def test_a_run_without_the_lock_ignores_what_the_lock_requires(home: Path) -> None:
+    check(home, "evaluate")
+    engine = Engine(home, Fakes(evaluate=lambda answer, reference="", contexts=None: {"overlap": 0.5}))
+    with pytest.raises(InputError, match="`reference` is missing"):
+        engine.run_stage("toy", "evaluate", {"answer": "x"})
+    run = engine.run_stage("toy", "evaluate", {"answer": "x"}, use_lock=False)
+    assert run.output.scores == {"overlap": 0.5}
+
+
+def test_a_later_step_that_cannot_be_loaded_keeps_what_was_finished(home: Path) -> None:
+    check(home)
+    engine = Engine(home, Fakes(rerank=StageFailed("import", "ImportError", "no torch")))
+    failed = engine.run_pipeline("toy", "query", {"query": "x"})
+    assert (failed.status, failed.failed_step) == ("failed", "rerank")
+    assert [run.stage for run in failed.steps] == ["retrieve"]

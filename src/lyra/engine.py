@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import os
 import threading
 import time
 from collections.abc import Iterable, Iterator
@@ -128,14 +129,11 @@ class _Workers:
     project: str
     environment: Any  # an edit that changes this needs a new worker
     users: int = 0
-    retired: bool = False  # nobody new gets these; the last user has them stopped
-    stopped: bool = False  # on request, so those who still hold them can't start anything either
+    retired: bool = False  # by an edit: nobody new gets these, and the last user has them stopped
+    stopped: bool = False  # on request: those who still hold them get no further connector either
     connectors: dict[str, Connector] = field(default_factory=dict)  # by "call" and "url"
     # Per stage: the worker process and definition a live description is from, and the description.
     seen: dict[str, tuple[int | None, str, StageDescription]] = field(default_factory=dict)
-
-    def stop(self) -> bool:
-        return any([connector.stop() for connector in self.connectors.values()])
 
 
 @dataclass(frozen=True)
@@ -192,7 +190,7 @@ class _Project:
 
 class Engine:
     def __init__(self, home: Path | None = None, connectors: ConnectorFactory | None = None) -> None:
-        self.home = home or lyra_home()
+        self.home = Path(os.path.abspath(home)) if home else lyra_home()
         self._factory = connectors
         self._lock = threading.Lock()  # for bookkeeping and reading small files; never held while a connector works
         self._known: dict[str, _Project] = {}
@@ -213,7 +211,7 @@ class Engine:
                     problems = error.problems
                 mine = [workers.connectors for workers in self._alive if workers.project == path.stem]
                 found.append((path, target, problems, [kinds["call"] for kinds in mine if "call" in kinds]))
-        return [_status(*project) for project in found]
+        return [copy.deepcopy(_status(*project)) for project in found]  # the caller's to change
 
     def describe(self, project: str, stage: str, live: bool = False) -> StageView:
         """From the lock when the stage is checked. Otherwise, or with `live`, the target is asked, which can take
@@ -226,7 +224,7 @@ class Engine:
                 description = StageDescription(params=locked.params, accepts_extra=locked.accepts_extra)
             else:
                 description = self._signature(target, config, again=live)
-            return StageView(
+            view = StageView(
                 project=project,
                 config=config,
                 status=target.status(config),
@@ -235,6 +233,7 @@ class Engine:
                 live=locked is None,
                 warnings=[target.lock_problem] if target.lock_problem else [],
             )
+            return copy.deepcopy(view)  # the caller's to change
 
     def run_stage(
         self,
@@ -323,15 +322,12 @@ class Engine:
             self._known.pop(project, None)
             mine = [workers for workers in self._alive if workers.project == project]
             for workers in mine:
-                workers.retired = workers.stopped = True
+                workers.stopped = True
             if not mine:
                 paths = self._paths(unused)
                 if project not in paths:
                     raise NotFoundError("project", project, paths)
-        running = any([workers.stop() for workers in mine])
-        with self._lock:  # those still held go when their last user leaves
-            self._alive = [workers for workers in self._alive if workers not in mine or workers.users]
-        return running
+        return self._end(mine)
 
     def close(self) -> None:
         """Stop every worker at the same time, running calls included. The engine can't run anything afterwards."""
@@ -339,7 +335,7 @@ class Engine:
             self._closed = True
             self._known.clear()
             for workers in self._alive:
-                workers.retired = workers.stopped = True
+                workers.stopped = True
             connectors = [connector for workers in self._alive for connector in workers.connectors.values()]
         deadline = time.monotonic() + CLOSE_WITHIN_S
         # Daemon threads: one that hangs must not keep the process from ending.
@@ -427,7 +423,7 @@ class Engine:
             never = ", ".join(f"`{name}`" for name in refused if name not in locked)
             what = [f"no longer has {gone}, seen at its check of {entry.checked_at:%Y-%m-%d}"] if gone else []
             what += [f"has no parameter {never}"] if never else []
-            raise ContractError(f"{target.name}.{stage.name} {' and '.join(what)}", live.params)
+            raise ContractError(f"{target.name}.{stage.name} {' and '.join(what)}", copy.deepcopy(live.params))
         return live
 
     def _signature(self, target: _Project, stage: Stage, again: bool = False) -> StageDescription:
@@ -473,11 +469,14 @@ class Engine:
             with self._lock:
                 yield unused
         finally:
-            for workers in unused:
-                workers.stop()
-            if unused:
-                with self._lock:
-                    self._alive = [workers for workers in self._alive if workers not in unused]
+            self._end(unused)
+
+    def _end(self, ended: list[_Workers]) -> bool:
+        """Stops them for good. Needs the lock to be free."""
+        running = any([connector.stop() for workers in ended for connector in workers.connectors.values()])
+        with self._lock:
+            self._alive = [workers for workers in self._alive if workers not in ended]
+        return running
 
     def _paths(self, unused: list[_Workers]) -> dict[str, Path]:
         """The manifests there are, by project. Needs the lock."""
@@ -504,19 +503,18 @@ class Engine:
         return known
 
     def _load(self, path: Path, unused: list[_Workers]) -> _Project:
-        """Reads a manifest and its hooks. The workers stay if nothing they started from has changed."""
+        """Reads a manifest and its hooks. The workers stay unless something they started from has changed.
+
+        A file that can't be read or makes no sense may be half saved, so only the next good reading decides.
+        """
         stamp = _stamp(path)  # before reading, so a later edit is seen as one
+        manifest = load_manifest(path)
+        hooks_stamp = _stamp(manifest.hooks) if manifest.hooks else None
         try:
-            manifest = load_manifest(path)
-            hooks_stamp = _stamp(manifest.hooks) if manifest.hooks else None
             hooks = manifest.hooks.read_bytes() if manifest.hooks else b""
-        except ManifestError:
-            self._retire(path.stem, unused)
-            raise
         except OSError as error:
-            self._retire(path.stem, unused)
             raise ManifestError([f"{path.name}: hooks: can't be read: {error}"]) from error
-        environment = (manifest.python, manifest.root, manifest.env, manifest.hooks, hooks)
+        environment = (manifest.python, manifest.root, manifest.env, manifest.idle_timeout_s, manifest.hooks, hooks)
         known = self._known.get(path.stem)
         if known and known.workers.environment == environment:
             workers = known.workers
