@@ -130,6 +130,18 @@ def test_an_http_project_needs_no_root(tmp_path: Path) -> None:
     assert "http" in problems(write(tmp_path, body.replace("http://", "file://"), head=""))
 
 
+@pytest.mark.parametrize("url", ["http://[::1/q", "http://127.0.0.1:port/q", "http://127.0.0.1:99999/q", "http:///q"])
+def test_an_address_that_isnt_one(tmp_path: Path, url: str) -> None:
+    body = f'[stages.s]\nkind = "retrieve"\nurl = "{url}"\ninput = {{ query = "q" }}\n'
+    assert "stages.s.url" in problems(write(tmp_path, body, head=""))
+
+
+def test_a_password_in_an_address_is_refused_without_repeating_it(tmp_path: Path) -> None:
+    body = '[stages.s]\nkind = "retrieve"\nurl = "http://me:hunter2@localhost/q"\ninput = { query = "q" }\n'
+    text = problems(write(tmp_path, body, head=""))
+    assert "stages.s.url" in text and "headers" in text and "hunter2" not in text
+
+
 def test_the_name_is_the_file_name(tmp_path: Path) -> None:
     path = write(tmp_path, RETRIEVE)
     path.rename(path.with_name("other.toml"))
@@ -140,8 +152,9 @@ def test_text_that_is_not_toml_and_a_byte_order_mark(tmp_path: Path) -> None:
     path = write(tmp_path, RETRIEVE)
     path.write_bytes(b"\xef\xbb\xbf" + path.read_bytes())
     assert load_manifest(path).name == "demo"
-    path.write_text("name = ", encoding="utf-8")
-    assert "TOML" in problems(path)
+    for text in ("name = ", "name = " + "[" * 5000):
+        path.write_text(text, encoding="utf-8")
+        assert "TOML" in problems(path)
 
 
 def test_a_broken_manifest_does_not_hide_the_good_one(tmp_path: Path) -> None:
