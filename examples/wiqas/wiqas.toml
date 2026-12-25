@@ -1,0 +1,37 @@
+schema = 1
+name = "wiqas"
+root = "C:/path/to/WiQAS"
+hooks = "wiqas_hooks.py"
+
+[stages.retrieve]
+kind = "retrieve"
+call = "src.retrieval.retriever:WiQASRetriever().query"
+input = { query = "query_text" }
+args = { k = 10, enable_reranking = false, formatted = false }  # formatted = true returns one text
+
+[stages.rerank]
+kind = "rerank"
+call = "src.retrieval.reranker:RerankerManager().rerank_search_results"
+input = { query = "query", documents = "search_results" }
+args = { top_k = 5 }
+
+# It retrieves by itself, so it takes no documents and is no step of `query`.
+[stages.generate]
+kind = "generate"
+call = "hooks:generate"
+input = { query = "query" }
+
+[stages.evaluate]
+kind = "evaluate"
+call = "hooks:evaluate"
+input = { answer = "answer", reference = "reference", query = "query", documents = "documents" }
+
+[pipelines.query]
+steps = ["retrieve", "rerank"]
+
+[pipelines.answer_and_score]
+steps = ["generate", "evaluate"]
+
+[check]
+query = "ano ang bayanihan?"
+reference = "Ang bayanihan ay ang tradisyon ng pagtutulungan ng mga Pilipino bilang isang komunidad."
