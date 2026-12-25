@@ -151,7 +151,8 @@ def test_a_wrong_call_is_explained(connect: Connect, tmp_path: Path) -> None:
     lyra = connect(make_home(tmp_path))
     retrieve = {"project": "toy", "stage": "retrieve", "input": QUESTION}
     told = lyra.error("run_stage", **{**retrieve, "input": {"q": "x"}})
-    assert "unknown input `q`" in told and "`query` is missing" in told
+    why = "toy.retrieve: `query` is missing; unknown input `q`. It takes query (text, required)"
+    assert told == f"Error executing tool run_stage: {why}"
     assert "Known: toy" in lyra.error("run_stage", **{**retrieve, "project": "toi"})
     assert "Known: retrieve, rerank" in lyra.error("describe_stage", project="toy", stage="retriever")
     assert "`k` isn't a step" in lyra.error(
@@ -197,6 +198,18 @@ def test_text_that_utf8_cannot_hold_still_arrives(connect: Connect, tmp_path: Pa
     # An object sent as text gets past the SDK's own parser, which refuses the character.
     assert "unknown input `?`" in lyra.error("run_stage", **find, input='{"\\ud83d": "x"}')
     assert [project["name"] for project in lyra.data("list_projects")["projects"]] == ["caf?", "rag"]
+
+
+def test_a_warning_reaches_the_client_with_every_result(connect: Connect, tmp_path: Path) -> None:
+    home = make_home(tmp_path)
+    (home / "locks").mkdir()
+    (home / "locks" / "toy.json").write_text("{", encoding="utf-8")
+    lyra = connect(home)
+    [project] = lyra.data("list_projects")["projects"]
+    run = lyra.data("run_pipeline", project="toy", pipeline="query", input=QUESTION)
+    view = lyra.data("describe_stage", project="toy", stage="retrieve")
+    for result in (project, view, run["result"], *run["earlier_steps"]):
+        assert any("toy.json can't be read" in warning for warning in result["warnings"])
 
 
 def test_an_error_nobody_foresaw_is_told_and_logged(connect: Connect, tmp_path: Path) -> None:
@@ -569,6 +582,18 @@ def test_the_workers_end_with_the_session_even_if_the_client_stops_reading(tmp_p
         [worker] = lines(tmp_path / "started", 1)
         server.stdin.close()
         wait_for(lambda: not exists(worker), 10)
+
+
+def test_the_workers_end_when_a_reply_cannot_be_written(tmp_path: Path) -> None:
+    """The SDK then cancels the session, and what ends the workers must not be cancelled with it."""
+    home = add_project(tmp_path / "home", "demo", SLOW)
+    with plain_server(home) as (server, _):
+        ask(server, 1, "run_stage", **slow(tmp_path / "started"))
+        [worker] = lines(tmp_path / "started", 1)
+        assert exists(worker) and server.stdout
+        server.stdout.close()
+        ask(server, 2, "list_projects")
+        wait_for(lambda: not exists(worker), 10)  # stdin is still open
 
 
 def test_ctrl_c_ends_a_server_whose_client_is_still_there(tmp_path: Path) -> None:
