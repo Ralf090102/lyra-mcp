@@ -223,3 +223,79 @@ def test_a_failed_stage_keeps_its_old_entry_and_supplies_nothing(tmp_path: Path,
     done = lyra(home, "check")
     assert done.returncode == 1 and "1 failed" in done.stdout and "3 ok" in done.stdout
     assert "answer: Owls turn their heads." in done.stdout
+
+
+def test_a_question_that_finds_nothing_fails(tmp_path: Path) -> None:
+    home = make_home(tmp_path)
+    edit(home / "projects" / "toy.toml", ("Do cats purr or do dogs bark?", "zzz"))
+    done = lyra(home, "check")
+    assert done.returncode == 1 and "the check query found nothing; choose one your data answers" in done.stdout
+    assert set(statuses(home).values()) == {"unchecked"}
+
+
+def test_a_broken_manifest_does_not_stop_the_others(tmp_path: Path) -> None:
+    home = make_home(tmp_path)
+    (home / "projects" / "broken.toml").write_text('schema = 1\nname = "other"\nnope = 1\n', encoding="utf-8")
+    done = lyra(home, "check")
+    assert done.returncode == 2 and "4 ok" in done.stdout
+    assert "nope: unknown key" in done.stderr and "stages: at least one is needed" in done.stderr
+    assert set(statuses(home).values()) == {"checked"}
+    alone = lyra(home, "check", "toy", "--signatures")
+    assert alone.returncode == 0 and not alone.stderr
+
+
+def test_names_that_do_not_exist(tmp_path: Path) -> None:
+    empty = lyra(tmp_path, "check")
+    assert empty.returncode == 2 and "lyra init" in empty.stderr and str(tmp_path) in empty.stderr
+    home = make_home(tmp_path)
+    project = lyra(home, "check", "toy", "tyo")
+    assert project.returncode == 2 and "unknown project 'tyo'. Known: toy" in project.stderr
+    stage = lyra(home, "check", "--stage", "rrank")
+    assert stage.returncode == 2 and "'rrank'. Known: retrieve, rerank, generate, evaluate" in stage.stderr
+    assert not events(home) and not project.stdout and not stage.stdout
+
+
+def test_one_stage_is_checked_with_what_supplies_it(tmp_path: Path) -> None:
+    home = make_home(tmp_path)
+    done = lyra(home, "check", "--stage", "rerank")
+    assert done.returncode == 0 and "1 ok" in done.stdout and "documents: 2" in done.stdout
+    assert statuses(home) == {
+        "retrieve": "unchecked",
+        "rerank": "checked",
+        "generate": "unchecked",
+        "evaluate": "unchecked",
+    }
+    assert events(home) == ["build retriever", "query", "build reranker", "rerank"]
+    edit(home / "projects" / "toy.toml", ("{ k = 3 }", "{ k = 3, gone = 1 }"))
+    broken = lyra(home, "check", "--stage", "rerank")
+    assert broken.returncode == 1 and "no parameter 'gone'" in broken.stdout
+
+
+def test_which_of_two_retrievers_supplies_a_stage(tmp_path: Path) -> None:
+    home = make_home(tmp_path)
+    second = """[stages.narrow]
+kind = "retrieve"
+call = "toy.search:Retriever().query"
+input = { query = "query_text" }
+args = { k = 1 }
+
+[pipelines.query]"""
+    manifest = home / "projects" / "toy.toml"
+    edit(manifest, ("[pipelines.query]", second))
+    first_in_file = lyra(home, "check", "--stage", "rerank")
+    assert first_in_file.returncode == 0 and "documents: 2" in first_in_file.stdout.partition("rerank")[2]
+    edit(manifest, ('steps = ["retrieve", "rerank"]', 'steps = ["retrieve", "narrow", "rerank"]'))
+    named_by_a_pipeline = lyra(home, "check", "--stage", "rerank")
+    assert named_by_a_pipeline.returncode == 0
+    assert "documents: 1\n" in named_by_a_pipeline.stdout.partition("rerank")[2]
+
+
+def test_a_service_has_no_signature_to_compare(tmp_path: Path) -> None:
+    (tmp_path / "projects").mkdir()
+    manifest = 'schema = 1\nname = "api"\n[stages.search]\nkind = "retrieve"\nurl = "http://127.0.0.1:9/search"\n'
+    path = tmp_path / "projects" / "api.toml"
+    path.write_text(manifest + 'input = { query = "q" }\n[check]\nquery = "q"\n', encoding="utf-8")
+    done = lyra(tmp_path, "check", "--signatures")
+    assert done.returncode == 0 and "1 skipped" in done.stdout
+    called = lyra(tmp_path, "check")
+    assert called.returncode == 1 and "127.0.0.1:9" in called.stdout

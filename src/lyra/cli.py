@@ -223,10 +223,19 @@ class _Check:
 
     def stages(self, wanted: list[Stage]) -> list[str]:
         """Runs these stages, and first those that supply them, which are neither recorded nor counted."""
-        from lyra.scan import KINDS
+        from lyra.scan import KINDS, PLACEHOLDER_QUERY
 
         names = {stage.name for stage in wanted}
         needed = names.union(*(_needs(self.manifest, name) for name in names))
+        if self.manifest.check.query == PLACEHOLDER_QUERY and any(
+            "query" in self.manifest.stages[name].input for name in needed
+        ):
+            path = self.manifest.path
+            raise ManifestError(
+                [
+                    f"{path}: under [check], `query` is still the placeholder. Put a question there that the data can answer"
+                ]
+            )
         results = []
         for stage in sorted(self.manifest.stages.values(), key=lambda stage: KINDS.index(stage.kind)):
             if stage.name in needed:
@@ -299,31 +308,35 @@ class _Check:
 
 
 def _check(engine: Engine, args: argparse.Namespace, console: _Console) -> int:
-    from lyra.scan import PLACEHOLDER_QUERY
-
     projects = {project.name: project for project in engine.projects()}
     if not projects:
         raise InputError(f"there is no project in {engine.home / 'projects'}. `lyra init <repo>` drafts one")
     for name in args.project:
         if name not in projects:
             raise NotFoundError("project", name, projects)
+    chosen = [projects[name] for name in dict.fromkeys(args.project) or projects]
+    stages = dict.fromkeys(
+        stage for project in chosen for stage in (project.manifest.stages if project.manifest else ())
+    )
+    if args.stage and stages and args.stage not in stages:
+        raise NotFoundError("stage", args.stage, stages)
+
     results: list[str] = []
-    for name in dict.fromkeys(args.project) or projects:
-        manifest = projects[name].manifest
-        if manifest is None:
-            console.complain(ManifestError(projects[name].problems))
+    for project in chosen:
+        if project.manifest is None:
+            console.complain(ManifestError(project.problems))
             results.append("unusable")
             continue
-        check = _Check(engine, manifest, console)
-        wanted = list(manifest.stages.values())
-        if args.signatures:
-            results += [check.signature(stage) for stage in wanted]
-        elif manifest.check.query == PLACEHOLDER_QUERY:
-            console.complain(InputError(f"{manifest.path}: [check] `query` is still the placeholder"))
+        for note in project.manifest.notes + project.warnings:
+            console.say(f"{project.name}: {note}")
+        check = _Check(engine, project.manifest, console)
+        wanted = [stage for stage in project.manifest.stages.values() if args.stage in (None, stage.name)]
+        try:
+            results += [check.signature(stage) for stage in wanted] if args.signatures else check.stages(wanted)
+        except ManifestError as error:
+            console.complain(error)
             results.append("unusable")
-        else:
-            results += check.stages(wanted)
-        engine.stop(name)  # so that its models are gone before the next project loads its own
+        engine.stop(project.name)  # so that its models are gone before the next project loads its own
     console.say("\n" + ", ".join(f"{count} {result}" for result, count in Counter(results).items()))
     return UNUSABLE if "unusable" in results else FAILED if "failed" in results else OK
 
@@ -350,6 +363,7 @@ def _parser() -> argparse.ArgumentParser:
 
     check = commands.add_parser("check", parents=[common], help="run each stage once, and record what was seen")
     check.add_argument("project", nargs="*", help="the projects to check (default: all)")
+    check.add_argument("--stage", help="check only this one; those that supply it are run too, but not recorded")
     signatures = "only compare the functions' parameters with the last check, and call nothing"
     check.add_argument("--signatures", action="store_true", help=signatures)
     commands.add_parser("serve", parents=[common], help="run the MCP server over stdin and stdout")
