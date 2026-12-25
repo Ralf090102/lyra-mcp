@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import inspect
 import os
+import threading
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -17,7 +18,7 @@ from typing import Any, Literal
 import pytest
 
 from lyra.engine import Engine
-from lyra.errors import ContractError, InputError, NotFoundError, ShapeError
+from lyra.errors import ContractError, InputError, LyraError, ManifestError, NotFoundError, ShapeError
 from lyra.lock import read_lock
 from lyra.manifest import Manifest, Stage
 from lyra.models import Document, Mapping, Param, StageDescription, StageOutput
@@ -449,3 +450,120 @@ def edit(path: Path, old: str, new: str) -> None:
     assert old in text
     path.write_text(text.replace(old, new), encoding="utf-8")
     os.utime(path, ns=(before + 10**9, before + 10**9))
+
+
+class Gate:
+    """A target function that says when it has started and ends when it is let go."""
+
+    def __init__(self, result: Any = (FOUND, 0.1)) -> None:
+        self.started, self.go, self.result = threading.Event(), threading.Event(), result
+
+    def __call__(self, query_text: str, k: int = 3, formatted: bool = False) -> Any:
+        self.started.set()
+        assert self.go.wait(10)
+        return self.result
+
+
+def in_thread(work: Callable[[], Any]) -> Callable[[], Any]:
+    """Start the work elsewhere. The returned function waits for it and gives its result, or what it raised."""
+    outcome: list[Any] = []
+
+    def run() -> None:
+        try:
+            outcome.append(work())
+        except LyraError as error:
+            outcome.append(error)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+
+    def join() -> Any:
+        thread.join(10)
+        assert not thread.is_alive()
+        return outcome[0]
+
+    return join
+
+
+def test_edited_args_apply_to_the_next_run_and_keep_the_worker(home: Path) -> None:
+    check(home, "retrieve")
+    fakes = Fakes()
+    engine = Engine(home, fakes)
+    engine.run_stage("toy", "retrieve", {"query": "x"})
+    edit(home / "projects" / "toy.toml", "{ k = 3 }", "{ k = 1 }")
+    run = engine.run_stage("toy", "retrieve", {"query": "x"})
+    assert run.args == {"k": 1} and run.output.documents and len(run.output.documents) == 1
+    assert run.warnings == []  # tuning doesn't make a check stale
+    assert len(fakes.made) == 1 and fakes.made[0].stops == 0
+
+
+def test_an_edited_hooks_file_stops_the_worker_once_after_its_call(home: Path) -> None:
+    check(home)
+    gate = Gate()
+    fakes = Fakes(retrieve=gate)
+    engine = Engine(home, fakes)
+    running = in_thread(lambda: engine.run_stage("toy", "retrieve", {"query": "x"}))
+    assert gate.started.wait(10)
+    edit(home / "projects" / "toy_hooks.py", 'model="toy-1"', 'model="toy-2"')
+    assert engine.describe("toy", "retrieve").status == "checked"  # it calls no hook
+    run = engine.run_stage("toy", "generate", {"query": "x"})
+    assert any("changed" in warning for warning in run.warnings)
+    old, new = fakes.made
+    assert old.stops == 0 and new.running
+    gate.go.set()
+    assert running().output.documents
+    assert (old.stops, old.running, new.stops) == (1, False, 0)
+
+
+def test_a_touched_hooks_file_stops_nothing(home: Path) -> None:
+    fakes = Fakes()
+    engine = Engine(home, fakes)
+    engine.run_stage("toy", "generate", {"query": "x"})
+    edit(home / "projects" / "toy_hooks.py", "import", "import")
+    engine.run_stage("toy", "generate", {"query": "x"})
+    assert len(fakes.made) == 1 and fakes.made[0].stops == 0
+
+
+def test_a_changed_environment_gets_a_new_worker(home: Path) -> None:
+    fakes = Fakes()
+    engine = Engine(home, fakes)
+    engine.run_stage("toy", "retrieve", {"query": "x"})
+    edit(home / "projects" / "toy.toml", "env = { ", "env = { MODE = 'other', ")
+    engine.run_stage("toy", "retrieve", {"query": "x"})
+    old, new = fakes.made
+    assert old.stops == 1 and new.manifest.env["MODE"] == "other"
+
+
+def test_a_manifest_that_breaks_stops_its_worker_and_says_why_until_it_is_mended(home: Path) -> None:
+    path = home / "projects" / "toy.toml"
+    fakes = Fakes()
+    engine = Engine(home, fakes)
+    engine.run_stage("toy", "retrieve", {"query": "x"})
+    edit(path, "schema = 1", "schema = 1\ncolour = 2")
+    for _ in range(2):
+        with pytest.raises(ManifestError, match="colour"):
+            engine.run_stage("toy", "retrieve", {"query": "x"})
+    assert fakes.made[0].stops == 1
+    edit(path, "\ncolour = 2", "")
+    assert engine.run_stage("toy", "retrieve", {"query": "x"}).output.documents
+
+
+def test_a_manifest_mended_from_outside_is_read_again(home: Path) -> None:
+    """The file itself stays as it is: what was missing appears beside it."""
+    hooks = home / "projects" / "toy_hooks.py"
+    hooks.rename(hooks.with_suffix(".away"))
+    engine = Engine(home, Fakes())
+    with pytest.raises(ManifestError, match="toy_hooks.py"):
+        engine.run_stage("toy", "retrieve", {"query": "x"})
+    hooks.with_suffix(".away").rename(hooks)
+    assert engine.run_stage("toy", "retrieve", {"query": "x"}).output.documents
+
+
+def test_a_deleted_manifest_stops_its_worker(home: Path) -> None:
+    fakes = Fakes()
+    engine = Engine(home, fakes)
+    engine.run_stage("toy", "retrieve", {"query": "x"})
+    (home / "projects" / "toy.toml").unlink()
+    with pytest.raises(NotFoundError, match="Known: none"):
+        engine.run_stage("toy", "retrieve", {"query": "x"})
+    assert fakes.made[0].stops == 1

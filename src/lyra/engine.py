@@ -13,7 +13,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from lyra.errors import ContractError, InputError, NotFoundError, ShapeError
+from lyra.errors import ContractError, InputError, ManifestError, NotFoundError, ShapeError
 from lyra.lock import (
     LockStatus,
     Sample,
@@ -84,12 +84,18 @@ def _stamp(path: Path) -> _Stamp:
 
 @dataclass
 class _Workers:
-    """The connectors made for one state of a project's code and environment."""
+    """The connectors made for one version of a project's environment, and how many callers hold them."""
 
     project: str
+    environment: Any  # an edit that changes this needs a new worker
+    users: int = 0
+    retired: bool = False  # nobody new gets these; the last user has them stopped
     connectors: dict[str, Connector] = field(default_factory=dict)  # by "call" and "url"
     # Per stage: the worker process and definition a live description is from, and the description.
     seen: dict[str, tuple[int | None, str, StageDescription]] = field(default_factory=dict)
+
+    def stop(self) -> bool:
+        return any([connector.stop() for connector in self.connectors.values()])
 
 
 @dataclass(frozen=True)
@@ -98,6 +104,7 @@ class _Project:
 
     manifest: Manifest
     hooks: bytes
+    stamps: tuple[_Stamp, _Stamp]  # of the manifest and the hooks file
     workers: _Workers
     entries: dict[str, StageLock] = field(default_factory=dict)
     lock_problem: str = ""
@@ -111,6 +118,9 @@ class _Project:
         if name not in self.manifest.stages:
             raise NotFoundError("stage", name, self.manifest.stages)
         return self.manifest.stages[name]
+
+    def hooks_stamp(self) -> _Stamp:
+        return _stamp(self.manifest.hooks) if self.manifest.hooks else None
 
     def definition(self, stage: Stage) -> str:
         return definition(stage, self.hooks)
@@ -281,25 +291,74 @@ class Engine:
 
     @contextmanager
     def _using(self, project: str) -> Iterator[_Project]:
-        with self._lock:
-            target = self._read(project)
-        yield target
+        """The project as its files are now. Its workers aren't stopped for an edit while somebody is in here."""
+        with self._bookkeeping() as unused:
+            target = self._read(project, unused)
+            target.workers.users += 1
+        try:
+            yield target
+        finally:
+            with self._bookkeeping() as unused:
+                target.workers.users -= 1
+                if target.workers.retired and not target.workers.users:
+                    unused.append(target.workers)
 
-    def _read(self, name: str) -> _Project:
+    @contextmanager
+    def _bookkeeping(self) -> Iterator[list[_Workers]]:
+        """Holds the lock. Workers put into the list are stopped once it is free again, also after an error."""
+        unused: list[_Workers] = []
+        try:
+            with self._lock:
+                yield unused
+        finally:
+            for workers in unused:
+                workers.stop()
+
+    def _read(self, name: str, unused: list[_Workers]) -> _Project:
+        """Reads the project's files if they changed. Needs the lock."""
         # Only names that are listed: a caller's text never becomes a path.
         paths = {path.stem: path for path in sorted((self.home / "projects").glob("*.toml"))}
+        for gone in self._known.keys() - paths.keys():
+            self._retire(gone, unused)
         if name not in paths:
             raise NotFoundError("project", name, paths)
         known = self._known.get(name)
-        if known is None:
-            manifest = load_manifest(paths[name])
-            hooks = manifest.hooks.read_bytes() if manifest.hooks else b""
-            known = _Project(manifest, hooks, _Workers(name))
+        if known is None or known.stamps != (_stamp(paths[name]), known.hooks_stamp()):
+            known = self._load(paths[name], unused)
         stamp = _stamp(self._lock_path(name))
         if stamp != known.lock_stamp:
             known = replace(known, lock_stamp=stamp, **self._read_lock(name))
         self._known[name] = known
         return known
+
+    def _load(self, path: Path, unused: list[_Workers]) -> _Project:
+        """Reads a manifest and its hooks. The workers stay if nothing they started from has changed."""
+        stamp = _stamp(path)  # before reading, so a later edit is seen as one
+        try:
+            manifest = load_manifest(path)
+            hooks_stamp = _stamp(manifest.hooks) if manifest.hooks else None
+            hooks = manifest.hooks.read_bytes() if manifest.hooks else b""
+        except ManifestError:
+            self._retire(path.stem, unused)
+            raise
+        except OSError as error:
+            self._retire(path.stem, unused)
+            raise ManifestError([f"{path.name}: hooks: can't be read: {error}"]) from error
+        environment = (manifest.python, manifest.root, manifest.env, manifest.hooks, hooks)
+        known = self._known.get(path.stem)
+        if known and known.workers.environment == environment:
+            workers = known.workers
+        else:
+            self._retire(path.stem, unused)
+            workers = _Workers(path.stem, environment)
+        return _Project(manifest, hooks, (stamp, hooks_stamp), workers)
+
+    def _retire(self, project: str, unused: list[_Workers]) -> None:
+        known = self._known.pop(project, None)
+        if known:
+            known.workers.retired = True
+            if not known.workers.users:
+                unused.append(known.workers)
 
     def _lock_path(self, project: str) -> Path:
         return self.home / "locks" / f"{project}.json"
