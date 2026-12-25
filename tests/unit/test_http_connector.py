@@ -155,7 +155,7 @@ def test_a_service_takes_any_argument_and_is_always_running(service: Service) ->
     description = connector.describe(stage(service.url))
     assert (description.params, description.accepts_extra) == ([], True)
     before = connector.worker_id()
-    assert connector.stop() is False and connector.stop(after_current_call=True) is False
+    assert connector.stop() is False and connector.stop() is False
     assert connector.state() == "running" and connector.worker_id() == before is not None
     assert not service.requests
 

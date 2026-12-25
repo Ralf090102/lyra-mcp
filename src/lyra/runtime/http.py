@@ -368,6 +368,6 @@ class HttpConnector:
     def worker_id(self) -> int | None:
         return 0
 
-    def stop(self, *, after_current_call: bool = False) -> bool:
+    def stop(self) -> bool:
         """There is no process of Lyra's to end."""
         return False

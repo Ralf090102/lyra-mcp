@@ -10,7 +10,7 @@
 5. **Identity.** Killing or replacing acts on one worker object, never on "the current one", so a late cleanup can't hit a healthy replacement (D5).
 6. **Killing takes the whole process tree.** Windows: the worker is created suspended, assigned to a job object with kill-on-close, then resumed (`NtResumeProcess`). Assigning after a normal start misses the real interpreter, which a venv's `python.exe` launches as a child within milliseconds. Elsewhere: a new session and `killpg`.
 7. **Idle.** A worker unused for `idle_timeout_s` is stopped; never during a call.
-8. **`stop()`** ends the worker within 5 s, a running call included, whose caller gets a `WorkerError` saying it was stopped. `stop(after_current_call=True)` marks it and returns; it ends when the call does. When Lyra itself is killed, workers end too: by the job object on Windows, and elsewhere by the worker's own watch on stdin (03).
+8. **`stop()`** ends the worker within 5 s, a running call included, whose caller gets a `WorkerError` saying it was stopped. It is final: callers waiting for their turn and later ones get a `WorkerError` too, and no new worker starts. It returns when the whole tree is gone, so a replacement never runs beside what it replaces. When Lyra itself is killed, workers end too: by the job object on Windows, and elsewhere by the worker's own watch on stdin (03).
 9. **stderr** is read continuously, and the last 8,000 characters are kept; error text holds the last 2,000.
 10. **Replies** with a wrong `id`, or lines that aren't JSON, kill the worker and raise `WorkerError`.
 11. Worker error replies become `ContractError` (`bind`), `ShapeError` (`shape`) or `StageFailed` (the rest).

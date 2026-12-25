@@ -13,6 +13,6 @@ Tests use a fake connector that records its calls. The merged wave then runs `te
 - **Claude-runs:** args given for one run aren't there in the next.
 - **Claude-runs (merged wave):** the toy RAG runs retrieve, rerank, generate and evaluate as one pipeline through real workers, on both systems.
 
-Edge cases: a manifest deleted between calls, a manifest that becomes broken (old worker stopped, problems reported), run 21 pushing out run 1, two threads running stages of two projects at the same time, an evaluate stage without `reference`.
+Edge cases: a manifest deleted between calls, a manifest that becomes broken (problems reported, the worker left alone), run 21 pushing out run 1, two threads running stages of two projects at the same time, an evaluate stage without `reference`.
 
 Done when CI is green, the merged-wave test included.

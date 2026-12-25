@@ -201,3 +201,5 @@ def test_home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     assert lyra_home() == tmp_path
     monkeypatch.delenv("LYRA_HOME")
     assert lyra_home() == Path.home() / ".lyra"
+    monkeypatch.setenv("LYRA_HOME", "some/home")  # a worker runs in another folder, so it needs the whole path
+    assert lyra_home() == Path.cwd() / "some" / "home"
