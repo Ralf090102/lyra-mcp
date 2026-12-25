@@ -298,8 +298,8 @@ def test_a_reply_that_trickles_in_ends_at_the_limit_and_is_hung_up_on(service: S
     started = time.perf_counter()
     with pytest.raises(StageTimeout) as failure:
         run(stage(service.url, cold_timeout_s=0.5))
-    assert 0.5 <= time.perf_counter() - started < 1.5
-    assert failure.value.ran_s >= 0.5 and failure.value.waited_s == 0
+    assert 0.49 < time.perf_counter() - started < 1.5  # a wait may end a clock tick early
+    assert failure.value.ran_s > 0.49 and failure.value.waited_s == 0
     assert hung_up.wait(2)
 
 
