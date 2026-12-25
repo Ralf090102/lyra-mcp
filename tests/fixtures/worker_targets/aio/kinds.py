@@ -22,6 +22,10 @@ class Client:
         return ["on its own loop" if self.loop in (None, asyncio.get_running_loop()) else "on another loop"]
 
 
+async def generate(query: str) -> list[str]:
+    return ["a loop of the policy" if asyncio.get_running_loop() in made else "some other loop"]
+
+
 def choose(kind: type | None = None) -> None:
     """Set a new policy, of the kind that is set already unless told otherwise."""
     with warnings.catch_warnings():

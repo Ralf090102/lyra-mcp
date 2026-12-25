@@ -71,7 +71,7 @@ def current_loop(policy: Any) -> Any:
 
 
 async def settle(awaitable: Any) -> Tuple[Any, Optional[BaseException]]:
-    """The result or the error, as a value: a `SystemExit` would end the thread that runs the loop, without an answer."""
+    """The result or the error, as a value: a `SystemExit` would end the thread that runs the loop, with no answer."""
     try:
         return await awaitable, None
     except BaseException as error:  # noqa: BLE001 - raised again by the caller
@@ -184,10 +184,10 @@ class Worker:
         if inspect.isawaitable(result):
             if loop.is_running():  # in a thread of the target
                 result, error = asyncio.run_coroutine_threadsafe(settle(result), loop).result()
+                if error is not None:
+                    raise error
             else:
-                result, error = loop.run_until_complete(settle(result))
-            if error is not None:
-                raise error
+                result = loop.run_until_complete(result)
         self.enter("shape")
         kind, mapping, notes = stage["kind"], request["mapping"], []
         if inspect.isgenerator(result) or inspect.isasyncgen(result):

@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-import sys
 import threading
+
+from loops import exits  # noqa: F401
 
 loop = asyncio.get_event_loop()
 threading.Thread(target=loop.run_forever, daemon=True).start()
@@ -17,10 +18,6 @@ async def search(query: str) -> list[str]:
 
 def search_from_outside(query: str) -> list[str]:
     return asyncio.run_coroutine_threadsafe(search(query), loop).result()
-
-
-async def exits(query: str) -> list[str]:
-    sys.exit(3)
 
 
 def returns_a_future(query: str) -> asyncio.Future[list[str]]:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 from typing import Any
 
 seen: list[Any] = []
@@ -33,6 +34,10 @@ async def count(query: str) -> list[str]:
 async def in_a_thread(query: str) -> list[str]:
     """Needs the loop to be woken from outside."""
     return await asyncio.get_running_loop().run_in_executor(None, lambda: [query])
+
+
+async def exits(query: str) -> list[str]:
+    sys.exit(3)
 
 
 def runs_its_own(query: str) -> list[str]:

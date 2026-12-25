@@ -169,6 +169,12 @@ def contents(data: dict[str, Any]) -> list[str]:
     return [document["content"] for document in data["documents"]]
 
 
+def answers(worker: Worker, *calls: str) -> list[str]:
+    """What each call returns for the query `hi`. A hang fails quickly."""
+    worker.patience = 5
+    return [contents(worker.good("call", call, input={"query": "hi"}))[0] for call in calls]
+
+
 def test_the_four_stage_kinds_of_the_toy_rag_in_one_process(start: Start, tmp_path: Path) -> None:
     manifest, stage = toy(tmp_path)
     worker = start(manifest.root, **manifest.env)
@@ -383,6 +389,7 @@ def test_a_coroutine_is_awaited_on_the_same_loop_each_time(start: Start) -> None
     worker = start()
     for _ in range(2):
         assert contents(worker.good("call", "loops:count", input={"query": "hi"})) == ["1"]
+        assert worker.bad("call", "loops:exits", input={"query": "hi"})["type"] == "SystemExit"
 
 
 @pytest.mark.parametrize("client", ["client", "Client()"])
@@ -399,10 +406,10 @@ def test_what_one_stage_does_to_the_loop_does_not_reach_another(start: Start, st
     assert contents(worker.good("call", "loops:Client().search", input={"query": "hi"})) == ["on its own loop"]
 
 
-def answers(worker: Worker, *calls: str) -> list[str]:
-    """What each call returns for the query `hi`. A hang fails quickly."""
-    worker.patience = 5
-    return [contents(worker.good("call", call, input={"query": "hi"}))[0] for call in calls]
+def test_a_module_may_choose_a_kind_of_loop_and_leave_making_it_to_us(start: Start) -> None:
+    """The client is built in the module's first request, by `()`."""
+    calls = "aio.policy_first:Client().search", "aio.policy_first:generate"
+    assert answers(start(), *calls) == ["on its own loop", "a loop of the policy"]
 
 
 def test_a_module_that_chooses_a_kind_of_loop_gets_it_and_earlier_ones_keep_theirs(start: Start) -> None:
