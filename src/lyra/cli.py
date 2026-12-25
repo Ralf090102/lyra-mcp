@@ -62,14 +62,20 @@ class _Console:
         if self.exit_code is not None:
             raise _Stopped
 
+    def leave(self) -> None:
+        """Ends the process if it has to stop. A normal end would flush a closed stdout and wait for every thread."""
+        if self.exit_code is not None:
+            os._exit(self.exit_code)
+
     def say(self, text: str = "") -> None:
         self.go_on()
         try:
             print(_printable(text), flush=True)
         except OSError as error:
-            if error.errno not in (errno.EPIPE, errno.EINVAL):  # EINVAL: a closed pipe on Windows
-                raise
-            self.exit_code = UNREAD
+            closed = error.errno in (errno.EPIPE, errno.EINVAL)  # EINVAL: a closed pipe on Windows
+            if not closed:
+                self.complain(LyraError(f"the output can't be written: {error}"))
+            self.exit_code = UNREAD if closed else FAILED
             raise _Stopped from None
 
     def complain(self, error: BaseException) -> None:
@@ -96,7 +102,7 @@ def _supervise(console: _Console, work: Callable[[], int], close: Callable[[], N
             except LyraError as error:
                 console.complain(error)
                 codes.append(UNUSABLE)
-            except Exception as error:  # noqa: BLE001 - a bug of Lyra's, or an output that can't be written
+            except Exception as error:  # noqa: BLE001 - a bug of Lyra's, told like every error
                 console.complain(error)
                 codes.append(FAILED)
         except _Stopped:
@@ -111,8 +117,7 @@ def _supervise(console: _Console, work: Callable[[], int], close: Callable[[], N
     while closer.is_alive():
         closer.join(0.1)
     worker.join(FINISH_WITHIN_S)  # so that no file is left half written
-    if console.exit_code is not None:
-        os._exit(console.exit_code)  # a normal end would flush a closed stdout, or wait for what still runs
+    console.leave()
     return codes[0]
 
 
@@ -152,7 +157,7 @@ def _init(args: argparse.Namespace, console: _Console) -> int:
 
     console.say(f"Wrote {path}")
     if old:
-        console.say(f"The one before it is {old}")
+        console.say(f"Kept the old one as {old}")
     active = [kind for kind in drafted.candidates if kind in told.get("stages", {})]
     if active:
         console.say("\nStages, chosen by their names and parameters:")
@@ -223,19 +228,10 @@ class _Check:
 
     def stages(self, wanted: list[Stage]) -> list[str]:
         """Runs these stages, and first those that supply them, which are neither recorded nor counted."""
-        from lyra.scan import KINDS, PLACEHOLDER_QUERY
+        from lyra.scan import KINDS
 
         names = {stage.name for stage in wanted}
         needed = names.union(*(_needs(self.manifest, name) for name in names))
-        if self.manifest.check.query == PLACEHOLDER_QUERY and any(
-            "query" in self.manifest.stages[name].input for name in needed
-        ):
-            path = self.manifest.path
-            raise ManifestError(
-                [
-                    f"{path}: under [check], `query` is still the placeholder. Put a question there that the data can answer"
-                ]
-            )
         results = []
         for stage in sorted(self.manifest.stages.values(), key=lambda stage: KINDS.index(stage.kind)):
             if stage.name in needed:
@@ -281,7 +277,8 @@ class _Check:
             elif own:
                 given[canonical] = own
             else:
-                missing.append(f"`{canonical}` ({f'{supplier} gave none, and ' if supplier else ''}[check] has none)")
+                reason = "[check] has none"
+                missing.append(f"`{canonical}` ({f'{supplier} gave none, and {reason}' if supplier else reason})")
         return given, documents_from, missing
 
     def signature(self, stage: Stage) -> str:
@@ -290,13 +287,14 @@ class _Check:
         if stage.url:
             return self.end("skipped", "a service doesn't say what it takes")
         try:
-            live = self.engine.describe(self.manifest.name, stage.name, live=True).description
-            changes = self.engine.compare(self.manifest.name, stage.name, live)
+            view = self.engine.describe(self.manifest.name, stage.name, live=True)
+            changes = self.engine.compare(self.manifest.name, stage.name, view.description)
         except LyraError as error:
             return self.end("failed", str(error))
         if changes:
             return self.end("failed", "\n".join(changes))
-        self.console.say("  ok, as in the last check")
+        since = ", though the manifest or its hooks have changed since" if view.status == "stale" else ""
+        self.console.say(f"  ok, as in the last check{since}")
         return "ok"
 
     def title(self, stage: Stage, more: str = "") -> None:
@@ -308,6 +306,8 @@ class _Check:
 
 
 def _check(engine: Engine, args: argparse.Namespace, console: _Console) -> int:
+    from lyra.scan import PLACEHOLDER_QUERY
+
     projects = {project.name: project for project in engine.projects()}
     if not projects:
         raise InputError(f"there is no project in {engine.home / 'projects'}. `lyra init <repo>` drafts one")
@@ -323,21 +323,25 @@ def _check(engine: Engine, args: argparse.Namespace, console: _Console) -> int:
 
     results: list[str] = []
     for project in chosen:
-        if project.manifest is None:
+        manifest = project.manifest
+        if manifest is None:
             console.complain(ManifestError(project.problems))
             results.append("unusable")
             continue
-        for note in project.manifest.notes + project.warnings:
+        for note in manifest.notes + project.warnings:
             console.say(f"{project.name}: {note}")
-        check = _Check(engine, project.manifest, console)
-        wanted = [stage for stage in project.manifest.stages.values() if args.stage in (None, stage.name)]
+        check = _Check(engine, manifest, console)
+        wanted = [stage for stage in manifest.stages.values() if args.stage in (None, stage.name)]
         if not wanted:
             console.say(f"{project.name}: it has no stage {args.stage!r}")
-        try:
-            results += [check.signature(stage) for stage in wanted] if args.signatures else check.stages(wanted)
-        except ManifestError as error:
-            console.complain(error)
+        elif args.signatures:
+            results += [check.signature(stage) for stage in wanted]
+        elif manifest.check.query == PLACEHOLDER_QUERY:
+            problem = "`query` under [check] is still the placeholder. Put a question there that the data can answer"
+            console.complain(ManifestError([f"{manifest.path}: {problem}"]))
             results.append("unusable")
+        else:
+            results += check.stages(wanted)
         engine.stop(project.name)  # so that its models are gone before the next project loads its own
     console.say("\n" + ", ".join(f"{count} {result}" for result, count in Counter(results).items()))
     return UNUSABLE if "unusable" in results else FAILED if "failed" in results else OK
@@ -347,12 +351,11 @@ def _serve(args: argparse.Namespace, console: _Console) -> int:
     """Runs on the main thread, as under the name `lyra-mcp`: only there can Ctrl+C cancel the session, whose end stops
     the workers."""
     # The thread that reads stdin can't be cancelled, so the process would stay until the client sends something.
-    guard = threading.Timer(FINISH_WITHIN_S, lambda: os._exit(console.exit_code or OK))
+    guard = threading.Timer(FINISH_WITHIN_S, console.leave)
     guard.daemon = True
 
     def interrupt(number: int, frame: object) -> None:
-        if console.exit_code is not None:
-            os._exit(console.exit_code)
+        console.leave()  # asked twice
         console.interrupt(number, frame)
         guard.start()
         raise KeyboardInterrupt
@@ -363,11 +366,10 @@ def _serve(args: argparse.Namespace, console: _Console) -> int:
 
         serve(args.home)
     except (Exception, KeyboardInterrupt, BaseExceptionGroup) as error:  # noqa: BLE001 - told like every error
-        if console.exit_code is None:
-            console.complain(error)
-            return FAILED
-    if console.exit_code is not None:
-        os._exit(console.exit_code)
+        console.leave()
+        console.complain(error)
+        return FAILED
+    console.leave()
     return OK
 
 
