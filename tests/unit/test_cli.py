@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
 import sys
 import tomllib
 from pathlib import Path
+from typing import Any
 
 import pytest
 
+from lyra.engine import Engine
 from lyra.manifest import load_manifest
 from lyra.scan import PLACEHOLDER_QUERY
-from tests.toy import TOY_ROOT
+from tests.toy import TOY_ROOT, events, make_home
 
 LYRA = Path(sys.executable).with_name("lyra.exe" if os.name == "nt" else "lyra")
 REPO = Path(__file__).resolve().parents[2]
@@ -36,6 +39,24 @@ def lyra(home: Path, *args: str | Path) -> subprocess.CompletedProcess[str]:
     )
     assert "Traceback" not in done.stderr or "--debug" in args, done.stderr
     return done
+
+
+def statuses(home: Path, project: str = "toy") -> dict[str, str]:
+    """What the lock says about each stage, as the engine reads it."""
+    [found] = [status for status in Engine(home).projects() if status.name == project]
+    return dict(found.locks)
+
+
+def entry(home: Path, stage: str) -> Any:
+    return json.loads((home / "locks" / "toy.json").read_text(encoding="utf-8"))["stages"][stage]
+
+
+def edit(path: Path, *changes: tuple[str, str]) -> None:
+    text = path.read_text(encoding="utf-8")
+    for old, new in changes:
+        assert old in text
+        text = text.replace(old, new)
+    path.write_text(text, encoding="utf-8")
 
 
 @pytest.fixture
@@ -120,3 +141,85 @@ def test_home_wins_over_the_variable(tmp_path: Path, toy: Path) -> None:
     assert done.returncode == 0 and (tmp_path / "given" / "projects" / "toy-rag.toml").is_file()
     assert not (tmp_path / "variable").exists()
     assert f'lyra check toy-rag --home "{tmp_path / "given"}"' in done.stdout
+
+
+# --- check ---------------------------------------------------------------------------------------------------
+
+
+def test_a_draft_passes_once_it_has_a_question(tmp_path: Path, toy: Path) -> None:
+    lyra(tmp_path, "init", toy, "--python", sys.executable)
+    path = tmp_path / "projects" / "toy-rag.toml"
+    refused = lyra(tmp_path, "check")
+    assert refused.returncode == 2 and "placeholder" in refused.stderr and str(path) in refused.stderr
+    assert statuses(tmp_path, "toy-rag")["retrieve"] == "unchecked"
+
+    edit(path, (PLACEHOLDER_QUERY, "Do cats purr?"))
+    done = lyra(tmp_path, "check")
+    assert done.returncode == 0, done.stdout
+    # Nothing in the draft can give the evaluator an answer.
+    assert statuses(tmp_path, "toy-rag") == {"retrieve": "checked", "rerank": "checked", "evaluate": "unchecked"}
+    assert "skipped" in done.stdout and "`answer`" in done.stdout and "`reference`" in done.stdout
+
+
+def test_each_stage_gets_what_the_ones_before_it_returned(tmp_path: Path) -> None:
+    home = make_home(tmp_path)
+    done = lyra(home, "check", "toy")
+    assert done.returncode == 0 and not done.stderr, done.stdout
+    assert statuses(home) == dict.fromkeys(("retrieve", "rerank", "generate", "evaluate"), "checked")
+    retrieve, rerank, generate, evaluate = done.stdout.split("toy.")[1:5]
+    assert "documents: 2" in retrieve and "cat" in retrieve and "0.3333" in retrieve
+    assert "Cats purr when they are happy, and a purr can also calm a cat that is hurt. Cats\n" in retrieve
+    assert 'id = "document_id"' in retrieve and 'content = "content"' in retrieve
+    assert "documents: 2" in rerank and "dog" in rerank
+    # The retriever's best document is the generator's first passage, and the evaluator sees both in full.
+    assert "answer: Cats purr when they are happy" in generate
+    assert "overlap = 1" in evaluate and "context_chars = 970" in evaluate
+    assert all(" s" in stage for stage in (retrieve, rerank, generate, evaluate))
+
+
+def test_a_new_result_shape_is_recorded_by_the_next_check(tmp_path: Path, toy: Path) -> None:
+    home = make_home(tmp_path, toy)
+    assert lyra(home, "check").returncode == 0
+    assert entry(home, "retrieve")["mapping"]["documents"] == "0"
+    edit(toy / "toy" / "search.py", ('return hits, {"total": 0.01}', 'return {"found": hits}'))
+    done = lyra(home, "check")
+    assert done.returncode == 0, done.stdout
+    assert entry(home, "retrieve")["mapping"]["documents"] == "found"
+    assert 'documents = "found"' in done.stdout
+
+
+def test_a_changed_signature_is_named_without_a_call(tmp_path: Path, toy: Path) -> None:
+    """What happened to Orion: its `query` lost a parameter, and only a failing call told. (D9)"""
+    home = make_home(tmp_path, toy)
+    unchecked = lyra(home, "check", "--signatures")
+    assert unchecked.returncode == 1 and unchecked.stdout.count("never been checked") == 4
+    assert lyra(home, "check").returncode == 0
+    same = lyra(home, "check", "--signatures")
+    assert same.returncode == 0 and "4 ok" in same.stdout
+
+    edit(toy / "toy" / "search.py", ("min_score", "threshold"))
+    # Up to here the check's own calls; from here on objects may be built, and nothing else.
+    before = len(events(home))
+    locked = entry(home, "retrieve")
+    changed = lyra(home, "check", "--signatures")
+    assert changed.returncode == 1 and "1 failed" in changed.stdout and "3 ok" in changed.stdout
+    assert "`min_score` is gone" in changed.stdout and "`threshold` is new" in changed.stdout
+    later = events(home)[before:]
+    assert "build retriever" in later and all(event.startswith("build") for event in later)
+    assert entry(home, "retrieve") == locked
+
+
+def test_a_failed_stage_keeps_its_old_entry_and_supplies_nothing(tmp_path: Path, toy: Path) -> None:
+    home = make_home(tmp_path, toy)
+    assert lyra(home, "check").returncode == 0
+    locked = entry(home, "retrieve")
+    edit(toy / "toy" / "search.py", ('count("query")', 'raise RuntimeError("the index is gone: é 漢")'))
+    done = lyra(home, "check")
+    assert done.returncode == 1 and "RuntimeError during call: the index is gone: é 漢" in done.stdout
+    assert entry(home, "retrieve") == locked
+    assert "1 failed" in done.stdout and "3 skipped" in done.stdout and "retrieve gave none" in done.stdout
+
+    edit(home / "projects" / "toy.toml", ("[check]", '[check]\ndocuments = ["Owls turn their heads.", "Dogs bark."]'))
+    done = lyra(home, "check")
+    assert done.returncode == 1 and "1 failed" in done.stdout and "3 ok" in done.stdout
+    assert "answer: Owls turn their heads." in done.stdout

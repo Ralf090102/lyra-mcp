@@ -9,22 +9,36 @@ import argparse
 import contextlib
 import errno
 import io
+import json
 import os
 import signal
 import sys
+import textwrap
 import threading
 import tomllib
 import traceback
-from collections.abc import Callable
+from collections import Counter
+from collections.abc import Callable, Iterator
 from importlib.metadata import version
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from lyra.errors import InputError, LyraError
+from lyra.errors import InputError, LyraError, ManifestError, NotFoundError
+
+if TYPE_CHECKING:
+    from lyra.engine import Engine, StageRun
+    from lyra.manifest import Manifest, Stage
 
 OK, FAILED, UNUSABLE = 0, 1, 2  # the exit codes of a command that wasn't interrupted
 INTERRUPTED, TERMINATED, UNREAD = 130, 143, 141  # what a shell makes of SIGINT, SIGTERM and SIGPIPE
 FINISH_WITHIN_S = 2.0
+SHOWN = 80  # characters of a text in the output of `lyra check`
+NOTHING = {
+    "retrieve": "the check query found nothing; choose one your data answers",
+    "rerank": "it kept none of the documents it was given, so the shape of its result can't be seen",
+}
+# The kind of stage whose result is an input of others.
+SUPPLIERS = {"documents": "retrieve", "answer": "generate"}
 
 
 class _Stopped(Exception):
@@ -159,6 +173,161 @@ def _init(args: argparse.Namespace, console: _Console) -> int:
     return OK
 
 
+def _supplier(manifest: Manifest, stage: Stage, canonical: str) -> str | None:
+    """The stage whose result is this input: the last one that a pipeline has before it, else the first in the file."""
+    kind = SUPPLIERS.get(canonical)
+    for pipeline in manifest.pipelines.values():
+        if stage.name in pipeline.steps:
+            for step in reversed(pipeline.steps[: pipeline.steps.index(stage.name)]):
+                if manifest.stages[step].kind == kind:
+                    return step
+    return next((other.name for other in manifest.stages.values() if other.kind == kind), None)
+
+
+def _needs(manifest: Manifest, name: str) -> set[str]:
+    """The stages that have to run before this one."""
+    stage = manifest.stages[name]
+    direct = {supplier for canonical in stage.input if (supplier := _supplier(manifest, stage, canonical))}
+    return direct.union(*(_needs(manifest, supplier) for supplier in direct))
+
+
+def _short(text: str) -> str:
+    return " ".join(text.split())[:SHOWN]
+
+
+def _seen(run: StageRun) -> Iterator[str]:
+    """What a person needs to tell whether the right fields were read."""
+    output = run.output
+    yield f"ok in {output.seconds:.2f} s"
+    if output.answer is not None:
+        yield f"answer: {_short(output.answer)}"
+    if output.scores is not None:
+        yield "scores: " + ", ".join(f"{name} = {score}" for name, score in output.scores.items())
+    if output.documents is not None:
+        yield f"documents: {len(output.documents)}"
+    if output.documents:
+        first = output.documents[0]
+        score = "no score" if first.score is None else f"score {first.score:.4g}"
+        yield f"the first: id {_short(first.id)}, {score}, {_short(first.content)}"
+    found = output.mapping.model_dump(exclude_none=True)
+    yield "mapping: " + ", ".join(f"{field} = {json.dumps(path, ensure_ascii=False)}" for field, path in found.items())
+    yield from (f"warning: {warning}" for warning in output.warnings)
+
+
+class _Check:
+    """`lyra check` for one project. Its methods return how each stage went: "ok", "failed" or "skipped"."""
+
+    def __init__(self, engine: Engine, manifest: Manifest, console: _Console) -> None:
+        self.engine, self.manifest, self.console = engine, manifest, console
+        self.runs: dict[str, StageRun] = {}  # those that worked, by stage
+
+    def stages(self, wanted: list[Stage]) -> list[str]:
+        """Runs these stages, and first those that supply them, which are neither recorded nor counted."""
+        from lyra.scan import KINDS
+
+        names = {stage.name for stage in wanted}
+        needed = names.union(*(_needs(self.manifest, name) for name in names))
+        results = []
+        for stage in sorted(self.manifest.stages.values(), key=lambda stage: KINDS.index(stage.kind)):
+            if stage.name in needed:
+                result = self.run(stage, record=stage.name in names)
+                if stage.name in names or result == "failed":
+                    results.append(result)
+        return results
+
+    def run(self, stage: Stage, record: bool) -> str:
+        self.title(stage, "" if record else ", only for its result")
+        given, documents_from, missing = self.input(stage)
+        if missing:
+            return self.end("skipped", f"there is nothing to give it as {' or '.join(missing)}")
+        project = self.manifest.name
+        try:
+            description = self.engine.describe(project, stage.name, live=True).description
+            run = self.engine.run_stage(project, stage.name, given, documents_from=documents_from, use_lock=False)
+            if stage.kind in NOTHING and not run.output.documents:
+                return self.end("failed", NOTHING[stage.kind])
+            if record:
+                self.engine.record_check(project, stage.name, description, run)
+        except LyraError as error:
+            return self.end("failed", str(error))
+        self.runs[stage.name] = run
+        for line in _seen(run):
+            self.console.say(f"  {line}")
+        return "ok"
+
+    def input(self, stage: Stage) -> tuple[dict[str, Any], str | None, list[str]]:
+        """The input, the run that its documents come from, and what is missing."""
+        given: dict[str, Any] = {}
+        documents_from, missing = None, []
+        for canonical in stage.input:
+            supplier = _supplier(self.manifest, stage, canonical)
+            run = self.runs.get(supplier) if supplier else None
+            own = getattr(self.manifest.check, canonical)
+            if run and canonical == "documents":
+                documents_from = run.run_id
+            elif run:
+                given[canonical] = run.output.answer
+            elif own and canonical == "documents":
+                given[canonical] = [{"id": f"check-{n}", "content": text} for n, text in enumerate(own, 1)]
+            elif own:
+                given[canonical] = own
+            else:
+                missing.append(f"`{canonical}` ({f'{supplier} gave none, and ' if supplier else ''}[check] has none)")
+        return given, documents_from, missing
+
+    def signature(self, stage: Stage) -> str:
+        """Compares it with the lock. The target is imported and built, but not called."""
+        self.title(stage)
+        if stage.url:
+            return self.end("skipped", "a service doesn't say what it takes")
+        try:
+            live = self.engine.describe(self.manifest.name, stage.name, live=True).description
+            changes = self.engine.compare(self.manifest.name, stage.name, live)
+        except LyraError as error:
+            return self.end("failed", str(error))
+        if changes:
+            return self.end("failed", "\n".join(changes))
+        self.console.say("  ok, as in the last check")
+        return "ok"
+
+    def title(self, stage: Stage, more: str = "") -> None:
+        self.console.say(f"{self.manifest.name}.{stage.name}{more}")
+
+    def end(self, result: str, why: str) -> str:
+        self.console.say(textwrap.indent(f"{result.upper()}: {why}", "  "))
+        return result
+
+
+def _check(engine: Engine, args: argparse.Namespace, console: _Console) -> int:
+    from lyra.scan import PLACEHOLDER_QUERY
+
+    projects = {project.name: project for project in engine.projects()}
+    if not projects:
+        raise InputError(f"there is no project in {engine.home / 'projects'}. `lyra init <repo>` drafts one")
+    for name in args.project:
+        if name not in projects:
+            raise NotFoundError("project", name, projects)
+    results: list[str] = []
+    for name in dict.fromkeys(args.project) or projects:
+        manifest = projects[name].manifest
+        if manifest is None:
+            console.complain(ManifestError(projects[name].problems))
+            results.append("unusable")
+            continue
+        check = _Check(engine, manifest, console)
+        wanted = list(manifest.stages.values())
+        if args.signatures:
+            results += [check.signature(stage) for stage in wanted]
+        elif manifest.check.query == PLACEHOLDER_QUERY:
+            console.complain(InputError(f"{manifest.path}: [check] `query` is still the placeholder"))
+            results.append("unusable")
+        else:
+            results += check.stages(wanted)
+        engine.stop(name)  # so that its models are gone before the next project loads its own
+    console.say("\n" + ", ".join(f"{count} {result}" for result, count in Counter(results).items()))
+    return UNUSABLE if "unusable" in results else FAILED if "failed" in results else OK
+
+
 def _folder(text: str) -> Path:
     return Path(os.path.abspath(os.path.expanduser(text)))
 
@@ -179,7 +348,10 @@ def _parser() -> argparse.ArgumentParser:
     init.add_argument("--python", help="the target's interpreter (default: the one in the repo's .venv)")
     init.add_argument("--force", action="store_true", help="replace a manifest that exists, and keep it as .bak")
 
-    commands.add_parser("check", parents=[common], help="run the stages of a project once, and record what was seen")
+    check = commands.add_parser("check", parents=[common], help="run each stage once, and record what was seen")
+    check.add_argument("project", nargs="*", help="the projects to check (default: all)")
+    signatures = "only compare the functions' parameters with the last check, and call nothing"
+    check.add_argument("--signatures", action="store_true", help=signatures)
     commands.add_parser("serve", parents=[common], help="run the MCP server over stdin and stdout")
     return parser
 
@@ -193,4 +365,9 @@ def main() -> int:
     for name in ("SIGINT", "SIGTERM", "SIGBREAK"):
         if hasattr(signal, name):
             signal.signal(getattr(signal, name), console.interrupt)
-    return _supervise(console, lambda: _init(args, console), lambda: None)
+    if args.command == "init":
+        return _supervise(console, lambda: _init(args, console), lambda: None)
+    from lyra.engine import Engine
+
+    engine = Engine(args.home)
+    return _supervise(console, lambda: _check(engine, args, console), engine.close)
