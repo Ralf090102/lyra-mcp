@@ -19,7 +19,7 @@ from typing import Any
 import pytest
 
 from lyra.manifest import Manifest, load_manifest
-from lyra.models import Param, StageDescription
+from lyra.models import Mapping, Param, StageDescription
 from tests.toy import make_home
 
 pytestmark = pytest.mark.worker_compat
@@ -29,6 +29,7 @@ TARGETS = Path(__file__).resolve().parents[1] / "fixtures" / "worker_targets"
 # An empty value is a mistake in CI, and fails here instead of testing the wrong interpreter.
 PYTHON = os.environ.get("LYRA_COMPAT_PYTHON", sys.executable)
 REPLY_S = 20
+EMPTY = dict.fromkeys(Mapping.model_fields)
 
 
 class Worker:
@@ -177,15 +178,8 @@ def test_the_four_stage_kinds_of_the_toy_rag_in_one_process(start: Start, tmp_pa
     found = worker.good("call", input={"query": query}, args={"k": 2}, **stage("retrieve"))
     assert [(document["id"], document["score"]) for document in found["documents"]] == [("cat", 2 / 6), ("dog", 2 / 6)]
     assert found["documents"][1]["metadata"] == {"length": 58, "source": "dog.txt"}
-    assert found["mapping"] == {
-        "documents": "0",
-        "id": "document_id",
-        "content": "content",
-        "score": "score",
-        "metadata": "metadata",
-        "answer": None,
-        "scores": None,
-    }
+    paths = {"documents": "0", "id": "document_id", "content": "content", "score": "score", "metadata": "metadata"}
+    assert found["mapping"] == EMPTY | paths
     assert found["warnings"] == []
     documents = found["documents"]
     ranked = worker.good("call", input={"query": query, "documents": documents}, **stage("rerank"))
@@ -357,3 +351,64 @@ def test_what_failed_to_load_is_tried_again(start: Start, tmp_path: Path) -> Non
     for call in calls:
         assert contents(worker.good("call", call, hooks=str(hooks), input={"query": "hi"})) == ["hi"]
     assert counter.read_text().splitlines() == ["try", "try"]
+
+
+def test_a_coroutine_is_awaited_on_the_same_loop_each_time(start: Start) -> None:
+    worker = start()
+    for _ in range(2):
+        assert contents(worker.good("call", "results:awaited", input={"query": "hi"})) == ["hi on 1 loop"]
+    assert contents(worker.good("call", "results:Client().search", input={"query": "own loop"})) == ["own loop: True"]
+
+
+@pytest.mark.parametrize("name", ["stream", "async_stream", "awaited_stream"])
+def test_a_stream_is_refused_and_points_to_a_hook(start: Start, name: str) -> None:
+    error = start().bad("call", f"results:{name}", kind="generate", input={"query": "hi"})
+    assert error["phase"] == "shape" and "hook" in error["message"]
+    assert error["shape"] == {"field": "answer", "path": None, "found": []}
+
+
+def test_a_shape_error_says_what_was_looked_for_and_what_was_there(start: Start) -> None:
+    worker = start()
+    error = worker.bad("call", "results:refused", input={"query": "hi"})
+    assert error["phase"] == "shape" and "the index is offline" in error["message"]
+    assert error["shape"] == {"field": "documents", "path": None, "found": ["status"]}
+    error = worker.bad("call", "results:refused", input={"query": "hi"}, mapping={"documents": "hits"}, detect=False)
+    assert error["shape"] == {"field": "documents", "path": "hits", "found": ["status"]}
+
+
+def test_a_given_mapping_wins_and_without_detect_nothing_is_added(start: Start) -> None:
+    worker = start()
+    given = {"documents": "items", "content": "body_text", "score": "relevance"}
+    ask = {"input": {"query": "hi"}, "mapping": given}
+    detected = worker.good("call", "results:renamed", **ask, detect=True)
+    assert contents(detected) == ["hi"] and detected["documents"][0]["score"] == 0.5
+    assert detected["mapping"] == EMPTY | given
+    fixed = worker.good("call", "results:renamed", **ask | {"mapping": given | {"score": None}}, detect=False)
+    assert contents(fixed) == ["hi"] and fixed["documents"][0]["score"] is None
+    assert fixed["mapping"] == EMPTY | given | {"score": None}
+
+
+def test_errors_that_are_hard_to_report_are_still_replies(start: Start, tmp_path: Path) -> None:
+    worker = start(COUNTER=str(tmp_path / "counter"))
+    error = worker.bad("call", "rag:Retriever().query", input={"query": "hi"}, args={"way": "unprintable"})
+    assert (error["phase"], error["type"]) == ("call", "Unprintable")
+    error = worker.bad("call", "rag:Retriever().query", input={"query": "hi"}, args={"way": "huge number"})
+    assert error["phase"] == "shape" and "digits" in error["message"]
+    assert error["shape"] == {"field": None, "path": None, "found": []}
+    assert contents(worker.good("call", "rag:Retriever().query", input={"query": "hi"})) == ["hi"]
+
+
+@pytest.mark.parametrize("line", [b"{not json", b"[1, 2]", b"", b'"\xff"'])
+def test_a_line_that_is_no_request_gets_a_reply_without_an_id(start: Start, line: bytes) -> None:
+    worker = start()
+    worker.write(line)
+    reply = worker.reply()
+    assert reply["id"] is None and not reply["ok"] and reply["error"]["message"]
+    assert contents(worker.good("call", "results:echo", input={"query": "hi"})) == ["hi"]
+
+
+def test_a_keyboard_interrupt_ends_the_worker(start: Start, tmp_path: Path) -> None:
+    worker = start(COUNTER=str(tmp_path / "counter"))
+    worker.send("call", "rag:Retriever().query", input={"query": "hi"}, args={"way": "interrupt"})
+    assert worker.line() == b""
+    assert worker.process.wait(timeout=5) != 0

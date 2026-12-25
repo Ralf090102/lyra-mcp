@@ -1,3 +1,4 @@
+import asyncio
 import importlib
 import importlib.util
 import inspect
@@ -9,7 +10,7 @@ import sys
 import threading
 import traceback
 from types import ModuleType
-from typing import Any, BinaryIO, Callable, Dict, List, Tuple
+from typing import Any, BinaryIO, Callable, Dict, List, Optional, Tuple
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -36,6 +37,7 @@ class Worker:
         self.shape = load("_lyra_shape", os.path.join(HERE, "shape.py"))
         self.resolve = load("_lyra_resolve", os.path.join(HERE, "resolve.py"))
         self.kept: Dict[str, Any] = {}  # what the `()` in a call built
+        self.loop: Optional[asyncio.AbstractEventLoop] = None
 
     def enter(self, phase: str) -> None:
         self.phase = phase
@@ -55,16 +57,33 @@ class Worker:
             return encode({"id": reply["id"], "ok": False, "error": self.error(error)})
 
     def error(self, error: BaseException) -> Dict[str, Any]:
+        try:
+            message = str(error)
+        except Exception:  # noqa: BLE001 - target code
+            message = "(its text can't be read)"
         trace = "".join(traceback.format_exception(type(error), error, error.__traceback__))
-        told = {"phase": self.phase, "type": type(error).__name__, "message": str(error), "traceback": trace[-2000:]}
+        told: Dict[str, Any] = {
+            "phase": self.phase,
+            "type": type(error).__name__,
+            "message": message,
+            "traceback": trace[-2000:],
+        }
         if self.phase == "bind":
             told["params"] = self.params
+        if self.phase == "shape":
+            told["shape"] = {"field": None, "path": None, "found": []}
+            if isinstance(error, self.shape.ShapeMismatch):
+                told["shape"] = {"field": error.field, "path": error.path, "found": error.found}
         return told
 
     def function(self, stage: Dict[str, Any]) -> Tuple[Callable[..., Any], inspect.Signature]:
         self.enter("import")
         name = stage["call"].partition(":")[0]
         module = load("_lyra_hooks", stage["hooks"]) if name == "hooks" else importlib.import_module(name)
+        if self.loop is None:
+            # Here, so that a loop policy set by the target counts and an object built next finds the loop it will use.
+            self.loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(self.loop)
         function = self.resolve.walk(module, stage["call"], self.kept, self.enter)
         return function, self.resolve.signature(function, stage)
 
@@ -84,9 +103,18 @@ class Worker:
             raise TypeError(f"{stage['call']} {misfit}")
         self.enter("call")
         result = function(**arguments)
+        if inspect.isawaitable(result):
+            assert self.loop
+            result = self.loop.run_until_complete(result)
         self.enter("shape")
-        mapping, warnings = self.shape.detect(stage["kind"], result, request["mapping"])
-        data, more = self.shape.apply(stage["kind"], result, mapping)
+        kind, mapping, warnings = stage["kind"], request["mapping"], []
+        if inspect.isgenerator(result) or inspect.isasyncgen(result):
+            message = f"{stage['call']} streams its result; write a hook that collects it and returns the whole"
+            raise self.shape.ShapeMismatch(message, self.shape.RETURNS[kind])
+        if request["detect"]:
+            mapping, warnings = self.shape.detect(kind, result, mapping)
+        data, more = self.shape.apply(kind, result, mapping)
+        mapping = {field: mapping.get(field) for field in self.shape.FIELDS}
         return {**data, "mapping": mapping, "warnings": warnings + more}
 
 
@@ -131,4 +159,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        os._exit(130)  # at once, whatever threads the target left

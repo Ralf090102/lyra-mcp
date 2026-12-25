@@ -5,6 +5,8 @@ from __future__ import annotations
 import datetime
 import os
 import sys
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +30,7 @@ def raise_error() -> None:
 
 
 def interrupt() -> None:
+    threading.Thread(target=time.sleep, args=(30,)).start()
     raise KeyboardInterrupt
 
 
