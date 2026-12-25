@@ -66,6 +66,7 @@ addopts = "-m 'not integration and not live'"
 target-version = "py312"
 line-length = 120
 extend-exclude = [
+    "specs",
     # A deliberate syntax error lives here.
     "tests/fixtures/scan_repos",
     # v1 code: 09 removes the lines for server.py and mcp_models.py, 11 removes the rest.
