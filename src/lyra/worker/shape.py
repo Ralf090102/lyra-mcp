@@ -48,12 +48,16 @@ class ShapeMismatch(Exception):
 # --- reading values -------------------------------------------------------------------------------------------
 
 
+def _is_position(name: str) -> bool:
+    return name.isascii() and name.isdigit() and len(name) < 10
+
+
 def _one(value: Any, name: str) -> Any:
     """One step into a value. Methods don't count, and a property that raises isn't there."""
     if isinstance(value, dict):
-        return value.get(name, value.get(int(name), _MISSING) if name.isdigit() else _MISSING)
+        return value.get(name, value.get(int(name), _MISSING) if _is_position(name) else _MISSING)
     if isinstance(value, (list, tuple)):
-        return value[int(name)] if name.isdigit() and int(name) < len(value) else _MISSING
+        return value[int(name)] if _is_position(name) and int(name) < len(value) else _MISSING
     try:
         found = getattr(value, name, _MISSING)
     except Exception:  # noqa: BLE001 - target code
@@ -171,7 +175,7 @@ def _find_documents(result: Any, warnings: list[str]) -> Optional[dict[str, Opti
     strings = empty = None
     for path, items in _lists(result):
         name = path.rpartition(".")[2]
-        telling = path == "." or name.isdigit() or name in DOCUMENT_LISTS
+        telling = path == "." or _is_position(name) or name in DOCUMENT_LISTS
         if not items:
             if empty is None or (telling and not empty[1]):
                 empty = (path, telling)

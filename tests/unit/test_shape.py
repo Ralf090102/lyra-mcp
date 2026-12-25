@@ -286,6 +286,14 @@ def test_a_database_row_with_decimal_and_uuid_values() -> None:
     }
 
 
+@pytest.mark.parametrize("key", ["\u00b2", "9" * 5000, "\u0663"])
+def test_a_key_that_only_looks_like_a_position(key: str) -> None:
+    """str.isdigit() accepts more than int() does."""
+    assert read("retrieve", {key: 1, "results": [{"content": "a"}]})["documents"][0]["content"] == "a"
+    with pytest.raises(ShapeMismatch):
+        apply("retrieve", [["a"]], {"documents": key})
+
+
 def test_an_id_too_long_to_write_is_replaced() -> None:
     mapping, _ = detect("retrieve", [{"text": "a", "id": HUGE}])
     data, _ = apply("retrieve", [{"text": "a", "id": HUGE}], mapping)
