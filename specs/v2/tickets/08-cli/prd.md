@@ -13,7 +13,7 @@
   - Workers are stopped at the end.
   - Exit codes: 0 all passed or skipped, 1 a stage failed, 2 a usage or manifest error.
 - **`lyra serve`** calls `lyra.server.main(home)`. `lyra-mcp` stays as a second name for it, so existing registrations keep working.
-- Ctrl+C (and Ctrl+Break on Windows) stops the workers and exits with code 130.
+- Ctrl+C (and Ctrl+Break on Windows) stops the workers and exits with code 130. On Windows a main thread that waits for a lock or queue doesn't see Ctrl+C, so the work runs on another thread while the main one waits in short steps.
 - **`lyra --version`**, and `--home` on every command, which wins over `LYRA_HOME`.
 - Errors print one readable block to stderr; a Python traceback of Lyra's own appears only with `--debug`.
 

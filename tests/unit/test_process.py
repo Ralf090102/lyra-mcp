@@ -1,0 +1,458 @@
+"""PythonConnector with real worker processes."""
+
+from __future__ import annotations
+
+import os
+import random
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from lyra.errors import ContractError, InputError, LyraError, ShapeError, StageFailed, StageTimeout, WorkerError
+from lyra.manifest import Manifest, Stage
+from lyra.models import Mapping, StageOutput
+from lyra.runtime import jobs, process
+from lyra.runtime.process import PythonConnector
+
+TARGETS = Path(__file__).resolve().parents[1] / "fixtures" / "process_targets"
+
+
+def stage(call: str, timeout: float = 20, cold: float = 20, name: str = "s") -> Stage:
+    call = call if ":" in call else f"target:{call}"
+    return Stage(
+        name=name, kind="retrieve", call=call, input={"query": "query"}, timeout_s=timeout, cold_timeout_s=cold
+    )
+
+
+def run(connector: PythonConnector, call: str | Stage, query: str = "q", **args: Any) -> StageOutput:
+    one = stage(call) if isinstance(call, str) else call
+    return connector.call(one, {"query": query}, args, Mapping(), detect=True)
+
+
+def pid_of(output: StageOutput) -> int:
+    assert output.documents
+    return int(output.documents[0].id)
+
+
+def exists(pid: int) -> bool:
+    if sys.platform == "win32":
+        import ctypes
+
+        handle = ctypes.windll.kernel32.OpenProcess(0x00100000, False, pid)
+        if not handle:
+            return False
+        waiting = ctypes.windll.kernel32.WaitForSingleObject(handle, 0) != 0
+        ctypes.windll.kernel32.CloseHandle(handle)
+        return waiting
+    try:
+        os.kill(pid, 0)
+        return Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0] != "Z"
+    except (ProcessLookupError, FileNotFoundError):
+        return False
+
+
+def end(pid: int) -> None:
+    """What a crash, `kill -9` or the Task Manager does."""
+    os.kill(pid, 15 if os.name == "nt" else 9)
+
+
+def wait_for(condition: Callable[[], Any], within: float = 5) -> Any:
+    deadline = time.monotonic() + within
+    while not (value := condition()):
+        assert time.monotonic() < deadline, "it didn't happen in time"
+        time.sleep(0.02)
+    return value
+
+
+def lines(path: Path, count: int) -> list[int]:
+    """The pids a target has written, once there are `count`."""
+
+    def read() -> list[str]:
+        text = path.read_text(encoding="utf-8") if path.exists() else ""
+        return text.split() if text.count("\n") >= count else []
+
+    return [int(pid) for pid in wait_for(read, 15)]
+
+
+Make = Callable[..., PythonConnector]
+
+
+@pytest.fixture
+def make(tmp_path: Path) -> Iterator[Make]:
+    made: list[PythonConnector] = []
+
+    def connector(root: Path = TARGETS, python: str = sys.executable, **rest: Any) -> PythonConnector:
+        stages = {"s": stage("echo")}
+        manifest = Manifest(name="demo", path=tmp_path, root=root, python=Path(python), stages=stages, **rest)
+        made.append(PythonConnector(manifest))
+        return made[-1]
+
+    yield connector
+    for one in made:
+        one.stop()
+
+
+def in_background(action: Callable[[], Any]) -> Callable[[], Any]:
+    """Start it on a thread; the result, or what it raised, is returned by calling what this returns."""
+    results: list[Any] = []
+
+    def work() -> None:
+        try:
+            results.append(action())
+        except LyraError as error:
+            results.append(error)
+
+    thread = threading.Thread(target=work, daemon=True)
+    thread.start()
+
+    def result() -> Any:
+        thread.join(30)
+        assert results, "the call never came back"
+        return results[0]
+
+    return result
+
+
+# --- one worker, kept ----------------------------------------------------------------------------------------
+
+
+def test_the_first_call_starts_a_worker_that_the_next_one_uses(make: Make) -> None:
+    connector = make()
+    assert connector.state() == "stopped" and connector.worker_id() is None
+    first, second = run(connector, "echo", "é 日本"), run(connector, "echo")
+    assert first.documents and first.documents[0].content == "é 日本"
+    assert pid_of(first) == pid_of(second) != os.getpid()
+    assert first.cold and not second.cold
+    assert connector.state() == "running" and connector.worker_id() is not None
+
+
+def test_describe_gives_the_parameters_and_leaves_the_stage_cold(make: Make) -> None:
+    connector = make()
+    description = connector.describe(stage("echo"))
+    assert [(p.name, p.required, p.bound_to) for p in description.params] == [
+        ("query", True, "query"),
+        ("times", False, None),
+    ]
+    assert run(connector, "echo").cold
+
+
+def test_what_the_worker_reports_becomes_lyras_errors(make: Make) -> None:
+    connector = make()
+    with pytest.raises(StageFailed, match="RuntimeError during call: can't do q"):
+        run(connector, "fail")
+    with pytest.raises(ShapeError) as shape:
+        run(connector, "shapeless")
+    assert shape.value.field == "documents"
+    with pytest.raises(ContractError, match=r"no parameter 'k'.*It accepts: query, times") as bind:
+        run(connector, "echo", k=3)
+    assert [param.name for param in bind.value.params] == ["query", "times"]
+    with pytest.raises(StageFailed, match="torch_xyz"):  # D2
+        run(connector, "broken:anything")
+    with pytest.raises(InputError, match="JSON"):
+        run(connector, "echo", times=object())
+    assert connector.worker_id() is not None and run(connector, "echo").cold
+
+
+def test_arguments_and_answers_larger_than_a_pipe(make: Make) -> None:
+    [document] = run(make(), "echo", "é" * 500_000, times=2).documents or []
+    assert len(document.content) == 1_000_000
+
+
+def test_a_megabyte_of_stderr_during_a_call(make: Make) -> None:
+    assert run(make(), "chatty").documents
+
+
+# --- what the worker is started with -------------------------------------------------------------------------
+
+
+def test_the_environment_of_the_target(make: Make, monkeypatch: pytest.MonkeyPatch) -> None:
+    scripts = str(Path(sys.prefix) / ("Scripts" if os.name == "nt" else "bin"))
+    monkeypatch.setenv("VIRTUAL_ENV", "ours")
+    monkeypatch.setenv("PYTHONPATH", "ours")
+    monkeypatch.setenv("UV_PROJECT", "ours")
+    monkeypatch.setenv("KEPT", "yes")
+    monkeypatch.setenv("PATH", os.pathsep.join([scripts, os.environ["PATH"]]))
+    output = run(make(env={"MODEL": "é", "KEPT": "over"}), "environment")
+    assert output.documents
+    seen = output.documents[0].metadata
+    assert seen.keys().isdisjoint(("VIRTUAL_ENV", "PYTHONPATH", "UV_PROJECT"))
+    assert seen["MODEL"] == "é" and seen["KEPT"] == "over" and seen["PYTHONIOENCODING"] == "utf-8"
+    assert scripts not in seen["PATH"].split(os.pathsep) and seen["PATH"]
+
+
+def test_a_root_with_spaces_and_other_letters(make: Make, tmp_path: Path) -> None:
+    root = tmp_path / "mga dokumento é 日本"
+    shutil.copytree(TARGETS, root)
+    output = run(make(root=root), "environment")
+    assert output.documents and Path(output.documents[0].metadata["cwd"]) == root
+
+
+def test_an_interpreter_that_cannot_serve(make: Make, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    with pytest.raises(WorkerError, match="couldn't be started"):
+        run(make(python=str(tmp_path / "no-python")), "echo")
+    script = tmp_path / "script.py"
+    monkeypatch.setattr(process, "SCRIPT", script)
+    script.write_text("raise SystemExit('bad interpreter')", encoding="utf-8")
+    with pytest.raises(WorkerError, match=r"exit code 1\)\n(?s:.*)bad interpreter"):
+        run(make(), "echo")
+    script.write_text("print('hello')\ninput()", encoding="utf-8")
+    with pytest.raises(WorkerError, match="isn't a reply while it started"):
+        run(make(), "echo")
+    monkeypatch.setattr(process, "READY_WITHIN_S", 0.3)
+    script.write_text("import time\ntime.sleep(60)", encoding="utf-8")
+    with pytest.raises(WorkerError, match="ready within 0.3 s"):
+        run(make(), "echo")
+
+
+@pytest.mark.parametrize("reply", ["nonsense", '{"id": 0, "ok": true, "data": {}}', "[]", '{"id": 0}'])
+def test_a_line_that_is_no_reply_ends_the_worker(
+    make: Make, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reply: str
+) -> None:
+    script = tmp_path / "script.py"
+    script.write_text(
+        f"import time\nprint('{{\"ready\": true}}', flush=True)\ninput()\nprint({reply!r}, flush=True)\ntime.sleep(60)",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(process, "SCRIPT", script)
+    connector = make()
+    with pytest.raises(WorkerError, match="isn't a reply during the call"):
+        run(connector, "echo")
+    assert connector.state() == "stopped"
+
+
+# --- limits --------------------------------------------------------------------------------------------------
+
+
+def test_waiting_and_running_have_separate_clocks(make: Make, tmp_path: Path) -> None:
+    connector, started = make(), tmp_path / "started"
+    run(connector, "echo")
+    long_call = in_background(lambda: run(connector, "slow", seconds=2, started=str(started)))
+    lines(started, 1)
+    asked = time.perf_counter()
+    with pytest.raises(StageTimeout) as refused:  # D10
+        run(connector, stage("other", cold=0.3))
+    assert time.perf_counter() - asked < 1
+    assert refused.value.ran_s == 0 and refused.value.waited_s > 0.29
+    assert long_call().documents
+
+
+def test_time_spent_waiting_is_not_taken_from_the_run(make: Make, tmp_path: Path) -> None:
+    connector, started = make(), tmp_path / "started"
+    run(connector, "slow", seconds=0)
+    first = in_background(lambda: run(connector, "slow", seconds=0.8, started=str(started)))
+    lines(started, 1)
+    output = run(connector, stage("slow", timeout=1.2), seconds=0.8)
+    assert output.waited > 0.4 and output.seconds > 0.79 and output.waited + output.seconds > 1.2
+    assert first().documents
+
+
+def test_a_run_over_its_limit_ends_the_worker(make: Make) -> None:
+    connector = make()
+    old = pid_of(run(connector, "echo"))
+    with pytest.raises(StageTimeout, match="next call is cold") as late:
+        run(connector, stage("slow", cold=0.3), seconds=60)
+    assert late.value.ran_s > 0.29 and late.value.waited_s < 0.3
+    wait_for(lambda: not exists(old))
+    after = run(connector, "echo")
+    assert after.cold and pid_of(after) != old
+
+
+def test_each_stage_is_cold_until_it_has_succeeded(make: Make) -> None:
+    connector = make()
+    run(connector, stage("echo", name="a"))
+    with pytest.raises(StageFailed):
+        run(connector, stage("fail", name="b"))
+    slow = stage("slow", timeout=0.1, cold=20, name="b")  # the same name with another call is another stage
+    assert run(connector, slow, seconds=0.5).cold
+    with pytest.raises(StageTimeout):
+        run(connector, slow, seconds=0.5)
+
+
+# --- death and replacement -----------------------------------------------------------------------------------
+
+
+def test_a_worker_that_died_between_calls_is_replaced(make: Make) -> None:
+    connector = make()
+    old, number = pid_of(run(connector, "echo")), connector.worker_id()
+    end(old)
+    wait_for(lambda: connector.state() == "stopped")
+    assert connector.worker_id() is None
+    assert pid_of(run(connector, "echo")) != old and connector.worker_id() not in (None, number)
+
+
+def test_a_worker_that_dies_during_a_call_fails_that_call_once(make: Make, tmp_path: Path) -> None:
+    connector, attempts = make(), tmp_path / "attempts"
+    with pytest.raises(WorkerError, match=r"ended during the call \(exit code 7\)\n(?s:.*)out of VRAM"):
+        run(connector, "crash", attempts=str(attempts))
+    assert len(attempts.read_text().split()) == 1
+    assert run(connector, "echo").documents
+
+
+def test_a_late_cleanup_cannot_hit_the_replacement(make: Make, monkeypatch: pytest.MonkeyPatch) -> None:
+    """D5. The end of worker A hangs until B, its replacement, is busy with a call."""
+    connector, b_is_busy, real_end = make(), threading.Event(), jobs.ProcessTree.end
+    old = pid_of(run(connector, "echo"))
+    first = threading.Lock()
+
+    def held_back(tree: jobs.ProcessTree) -> None:
+        if first.acquire(blocking=False):
+            b_is_busy.wait(20)
+        real_end(tree)
+
+    monkeypatch.setattr(jobs.ProcessTree, "end", held_back)
+    stopping = in_background(connector.stop)
+    wait_for(lambda: connector.state() == "stopped")
+    call = in_background(lambda: run(connector, "slow", seconds=1))
+    wait_for(lambda: connector.state() == "busy" and connector.worker_id())
+    b_is_busy.set()
+    assert stopping() is True
+    assert pid_of(call()) != old
+    wait_for(lambda: not exists(old))
+
+
+# --- the whole tree ------------------------------------------------------------------------------------------
+
+
+def test_a_timeout_ends_what_the_target_started_too(
+    make: Make, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On Windows a venv's `python.exe` starts the real interpreter as a child. With the job entered late, as on a
+    slow machine, that child is only in it if nothing ran before."""
+    pids, enter = tmp_path / "pids", jobs._enter_job
+    monkeypatch.setattr(jobs, "_enter_job", lambda job, pid: (time.sleep(0.5), enter(job, pid)))
+    with pytest.raises(StageTimeout):
+        run(make(), stage("with_child", cold=1.5), pids=str(pids), seconds=60)
+    both = lines(pids, 2)
+    wait_for(lambda: not any(map(exists, both)))
+
+
+def test_what_a_dead_worker_left_running_goes_with_its_replacement(make: Make, tmp_path: Path) -> None:
+    connector, pids = make(), tmp_path / "pids"
+    worker = pid_of(run(connector, "with_child", pids=str(pids)))
+    _, child = lines(pids, 2)
+    end(worker)
+    wait_for(lambda: connector.state() == "stopped")
+    run(connector, "echo")
+    wait_for(lambda: not exists(child))
+
+
+def test_no_worker_outlives_lyra(tmp_path: Path) -> None:
+    pids = tmp_path / "pids"
+    code = f"""
+import sys; sys.path.insert(0, {str(Path(__file__).resolve().parents[2])!r})
+from tests.unit.test_process import *
+manifest = Manifest(name="demo", path=Path("."), root=TARGETS, python=Path(sys.executable), stages={{"s": stage("echo")}})
+run(PythonConnector(manifest), "with_child", seconds=60, pids={str(pids)!r})
+"""
+    lyra = subprocess.Popen([sys.executable, "-c", code])
+    try:
+        worker, child = lines(pids, 2)
+        assert exists(worker) and exists(child)
+    finally:
+        lyra.kill()
+        lyra.wait(10)
+    wait_for(lambda: not exists(worker))
+    if os.name == "nt":  # elsewhere nothing ends a dead worker's children
+        wait_for(lambda: not exists(child))
+    else:
+        end(child)
+
+
+# --- stopping ------------------------------------------------------------------------------------------------
+
+
+def test_stop_ends_a_running_call_and_turns_the_waiting_ones_away(make: Make, tmp_path: Path) -> None:
+    connector, started = make(), tmp_path / "started"
+    running = in_background(lambda: run(connector, "slow", seconds=60, started=str(started)))
+    [worker] = lines(started, 1)
+    waiting = in_background(lambda: run(connector, "echo"))
+    time.sleep(0.1)
+    asked = time.perf_counter()
+    assert connector.stop() is True
+    assert time.perf_counter() - asked < 5
+    assert isinstance(running(), WorkerError) and "stopped during the call" in str(running())
+    assert isinstance(waiting(), WorkerError) and "stopped before" in str(waiting())
+    assert not exists(worker) and connector.state() == "stopped"
+    assert connector.stop() is False
+    assert run(connector, "echo").cold  # a call made after the stop is a new beginning
+
+
+def test_stop_while_the_worker_starts(make: Make, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    script, started = tmp_path / "script.py", tmp_path / "started"
+    script.write_text(
+        f"import os, time\nprint(os.getpid(), file=open({str(started)!r}, 'w'), flush=True)\ntime.sleep(60)",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(process, "SCRIPT", script)
+    connector = make()
+    call = in_background(lambda: run(connector, "echo"))
+    [worker] = lines(started, 1)
+    assert connector.stop() is True
+    assert isinstance(call(), WorkerError) and "stopped" in str(call())
+    assert not exists(worker)
+
+
+def test_stop_after_the_current_call(make: Make, tmp_path: Path) -> None:
+    connector, started = make(), tmp_path / "started"
+    running = in_background(lambda: run(connector, "slow", seconds=0.6, started=str(started)))
+    [worker] = lines(started, 1)
+    assert connector.stop(after_current_call=True) is True
+    assert exists(worker)
+    assert running().documents
+    wait_for(lambda: not exists(worker))
+    assert connector.state() == "stopped"
+    run(connector, "echo")
+    assert connector.stop(after_current_call=True) is True and connector.state() == "stopped"
+
+
+def test_an_idle_worker_is_stopped_but_never_during_a_call(make: Make) -> None:
+    connector = make(idle_timeout_s=0.5)
+    worker = pid_of(run(connector, "echo"))
+    assert pid_of(run(connector, "slow", seconds=1)) == worker
+    wait_for(lambda: connector.state() == "stopped")
+    wait_for(lambda: not exists(worker))
+    assert run(connector, "echo").cold
+
+
+def test_no_idle_limit(make: Make) -> None:
+    connector = make(idle_timeout_s=0)
+    worker = pid_of(run(connector, "echo"))
+    time.sleep(0.5)
+    assert pid_of(run(connector, "echo")) == worker
+
+
+# --- many callers --------------------------------------------------------------------------------------------
+
+
+def test_twenty_threads_get_their_own_answers(make: Make) -> None:
+    connector, dice = make(), random.Random(6)
+    kinds = ["echo"] * 160 + ["fail"] * 32 + ["late"] * 8
+    dice.shuffle(kinds)
+    pids: set[int] = set()
+
+    def one(job: tuple[int, str]) -> None:
+        number, kind = job
+        if kind == "echo":
+            output = run(connector, stage("echo", 60, 60), f"query {number}")
+            assert output.documents and output.documents[0].content == f"query {number}"
+            pids.add(pid_of(output))
+        elif kind == "fail":
+            with pytest.raises(StageFailed, match=f"can't do query {number}$|can't do query {number}\n"):
+                run(connector, stage("fail", 60, 60), f"query {number}")
+        else:
+            with pytest.raises(StageTimeout) as late:
+                run(connector, stage("slow", 60, 0.2, name=f"late {number}"), seconds=60)
+            assert late.value.ran_s > 0.19 or late.value.waited_s > 0.19
+
+    with ThreadPoolExecutor(20) as pool:
+        list(pool.map(one, enumerate(kinds)))
+    connector.stop()
+    wait_for(lambda: not any(map(exists, pids)))
