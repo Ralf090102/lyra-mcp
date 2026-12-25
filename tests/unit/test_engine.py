@@ -10,6 +10,7 @@ from __future__ import annotations
 import inspect
 import os
 import threading
+import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -70,6 +71,7 @@ class Fake:
         self.starts = 0
         self.running = False
         self.busy = 0
+        self.stopping: Callable[[], Any] = lambda: None  # what a stop has to wait for
 
     def _start(self) -> None:
         if not self.running:
@@ -124,6 +126,7 @@ class Fake:
     def stop(self, *, after_current_call: bool = False) -> bool:
         assert not (after_current_call and self.busy), "the engine waits for the call itself"
         self.stops += 1
+        self.stopping()
         was, self.running = self.running, False
         return was
 
@@ -737,3 +740,197 @@ def test_an_unknown_pipeline_lists_the_known_ones(home: Path) -> None:
     with pytest.raises(NotFoundError, match="unknown pipeline 'ful'. Known: query, full"):
         Engine(home, fakes).run_pipeline("toy", "ful", {"query": "x"})
     assert fakes.made == []
+
+
+API = """
+[stages.api]
+kind = "retrieve"
+url = "http://127.0.0.1:1/query"
+input = { query = "query" }
+headers = { Authorization = "Bearer ${TOKEN}" }
+"""
+
+
+def add_project(home: Path, name: str, extra: str = "", keep: bool = True) -> None:
+    """A second project: a copy of toy, or with `keep=False` only what is in `extra`."""
+    text = (home / "projects" / "toy.toml").read_text(encoding="utf-8") if keep else 'schema = 1\nname = "toy"\n'
+    (home / "projects" / f"{name}.toml").write_text(text.replace('"toy"', f'"{name}"') + extra, encoding="utf-8")
+
+
+def test_projects_lists_everything_there_is_without_starting_it(home: Path) -> None:
+    check(home, "retrieve", "evaluate")
+    add_project(home, "api", API, keep=False)
+    (home / "projects" / "broken.toml").write_text("colour = 1", encoding="utf-8")
+    fakes = Fakes()
+    api, broken, toy = Engine(home, fakes).projects()
+    assert fakes.made == []
+    assert [status.name for status in (api, broken, toy)] == ["api", "broken", "toy"]
+    assert api.state == "running" and api.locks == {"api": "unchecked"}  # nothing of Lyra's has to start
+    assert broken.manifest is None and any("colour" in problem for problem in broken.problems)
+    assert toy.manifest and toy.problems == [] and toy.state == "stopped"
+    assert toy.locks == {"retrieve": "checked", "rerank": "unchecked", "generate": "unchecked", "evaluate": "checked"}
+    assert toy.inputs == {"query": {"query": True}, "full": {"query": True, "reference": True}}
+
+
+def test_projects_of_an_empty_or_missing_home(tmp_path: Path) -> None:
+    assert Engine(tmp_path / "nowhere", Fakes()).projects() == []
+
+
+def test_the_state_of_a_worker_is_seen_during_its_call(home: Path) -> None:
+    gate = Gate()
+    engine = Engine(home, Fakes(retrieve=gate))
+    running = in_thread(lambda: engine.run_stage("toy", "retrieve", {"query": "x"}))
+    assert gate.started.wait(10)
+    assert [status.state for status in engine.projects()] == ["busy"]
+    gate.go.set()
+    running()
+    assert [status.state for status in engine.projects()] == ["running"]
+
+
+def test_a_problem_with_the_lock_file_is_a_warning_of_its_project(home: Path) -> None:
+    check(home, "retrieve")
+    (home / "locks" / "toy.json").write_text("{", encoding="utf-8")
+    (toy,) = Engine(home, Fakes()).projects()
+    assert toy.locks["retrieve"] == "unchecked" and any("toy.json" in warning for warning in toy.warnings)
+
+
+def test_two_projects_run_at_the_same_time(home: Path) -> None:
+    both = threading.Barrier(2, timeout=10)
+
+    def meeting(query_text: str, k: int = 3) -> Any:
+        both.wait()  # passes only if the other project's call is running too
+        return FOUND
+
+    add_project(home, "other")
+    engine = Engine(home, Fakes(retrieve=meeting))
+    first = in_thread(lambda: engine.run_stage("toy", "retrieve", {"query": "x"}))
+    second = in_thread(lambda: engine.run_stage("other", "retrieve", {"query": "x"}))
+    assert {first().run_id, second().run_id} == {"r1", "r2"}
+
+
+def test_a_project_with_calls_and_urls_gets_a_connector_of_each_kind(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The real classes are replaced; this shows only which one a stage gets."""
+    python, http = Fakes(), Fakes(api=lambda query: FOUND)
+    monkeypatch.setattr("lyra.engine.PythonConnector", python)
+    monkeypatch.setattr("lyra.engine.HttpConnector", http)
+    add_project(home, "mixed", API)
+    engine = Engine(home)
+    engine.run_stage("mixed", "api", {"query": "x"})
+    assert len(http.made) == 1 and python.made == []
+    for stage in ("retrieve", "generate"):
+        engine.run_stage("mixed", stage, {"query": "x"})
+    assert [name for name, _ in python.calls] == ["retrieve", "generate"] and len(python.made) == len(http.made) == 1
+    engine.close()
+    assert python.made[0].stops == http.made[0].stops == 1
+
+
+def test_stop_ends_the_worker_and_says_whether_there_was_one(home: Path) -> None:
+    fakes = Fakes()
+    engine = Engine(home, fakes)
+    assert engine.stop("toy") is False
+    engine.run_stage("toy", "retrieve", {"query": "x"})
+    assert engine.stop("toy") is True and engine.stop("toy") is False
+    assert not fakes.made[0].running
+    assert engine.run_stage("toy", "retrieve", {"query": "x"}).run_id == "r2"  # it starts again when needed
+    with pytest.raises(NotFoundError, match="unknown project 'toi'. Known: toy"):
+        engine.stop("toi")
+
+
+def test_stop_reaches_a_worker_whose_manifest_is_gone(home: Path) -> None:
+    fakes = Fakes()
+    engine = Engine(home, fakes)
+    engine.run_stage("toy", "retrieve", {"query": "x"})
+    (home / "projects" / "toy.toml").unlink()
+    assert engine.stop("toy") is True
+
+
+def test_a_stopped_project_starts_nothing_more_for_a_pipeline_that_was_running(home: Path) -> None:
+    gate = Gate()
+    fakes = Fakes(retrieve=gate)
+    engine = Engine(home, fakes)
+    running = in_thread(lambda: engine.run_pipeline("toy", "query", {"query": "x"}))
+    assert gate.started.wait(10)
+    assert engine.stop("toy") is True
+    gate.go.set()  # the fake can't kill a call; here it ends in time by itself
+    failed = running()
+    assert (failed.status, failed.failed_step, failed.error.type) == ("failed", "rerank", "WorkerError")
+    assert [name for name, _ in fakes.calls] == ["retrieve"] and not fakes.made[0].running
+
+
+def test_close_stops_every_worker_at_the_same_time_and_for_good(home: Path) -> None:
+    add_project(home, "other")
+    fakes = Fakes()
+    engine = Engine(home, fakes)
+    for project in ("toy", "other"):
+        engine.run_stage(project, "retrieve", {"query": "x"})
+    both = threading.Barrier(2, timeout=10)
+    for fake in fakes.made:
+        fake.stopping = both.wait  # each stop waits until the other has begun
+    engine.close()
+    engine.close()
+    assert [fake.running for fake in fakes.made] == [False, False]
+    with pytest.raises(WorkerError, match="stopped"):
+        engine.run_stage("toy", "retrieve", {"query": "x"})
+    assert len(fakes.made) == 2
+
+
+def test_close_does_not_wait_for_a_worker_that_will_not_stop(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("lyra.engine.CLOSE_WITHIN_S", 0.1)
+    fakes = Fakes()
+    engine = Engine(home, fakes)
+    engine.run_stage("toy", "retrieve", {"query": "x"})
+    never = threading.Event()
+    fakes.made[0].stopping = lambda: never.wait(5)
+    began = time.monotonic()
+    engine.close()
+    assert time.monotonic() - began < 2
+    never.set()
+
+
+def test_close_also_stops_a_worker_that_an_edit_has_replaced_during_its_call(home: Path) -> None:
+    gate = Gate()
+    fakes = Fakes(retrieve=gate)
+    engine = Engine(home, fakes)
+    running = in_thread(lambda: engine.run_stage("toy", "retrieve", {"query": "x"}))
+    assert gate.started.wait(10)
+    edit(home / "projects" / "toy_hooks.py", 'model="toy-1"', 'model="toy-2"')
+    engine.run_stage("toy", "generate", {"query": "x"})
+    engine.close()
+    assert [fake.running for fake in fakes.made] == [False, False]
+    gate.go.set()
+    running()
+
+
+def test_a_hook_edited_while_it_is_checked_is_not_recorded_as_checked(home: Path) -> None:
+    engine = Engine(home, Fakes())
+    description = engine.describe("toy", "generate", live=True).description
+    run = engine.run_stage("toy", "generate", {"query": "x"}, use_lock=False)
+    edit(home / "projects" / "toy_hooks.py", 'model="toy-1"', 'model="toy-2"')
+    engine.record_check("toy", "generate", description, run)
+    assert engine.projects()[0].locks["generate"] == "stale"
+
+
+def test_a_lock_that_could_not_be_opened_for_a_moment_is_read_again(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Another process that is just replacing the file, on Windows."""
+
+    def refuse(path: Path) -> Any:
+        monkeypatch.undo()
+        raise PermissionError(13, "Permission denied")
+
+    check(home, "retrieve")
+    engine = Engine(home, Fakes())
+    monkeypatch.setattr("lyra.engine.read_lock", refuse)
+    assert engine.projects()[0].locks["retrieve"] == "unchecked"
+    assert engine.projects()[0].locks["retrieve"] == "checked"
+
+
+def test_many_threads_on_one_project_share_its_worker(home: Path) -> None:
+    fakes = Fakes()
+    engine = Engine(home, fakes)
+    runs = [in_thread(lambda: engine.run_stage("toy", "retrieve", {"query": "x"})) for _ in range(12)]
+    assert {run().run_id for run in runs} == {f"r{number}" for number in range(1, 13)}
+    assert len(fakes.made) == 1 and fakes.made[0].stops == 0

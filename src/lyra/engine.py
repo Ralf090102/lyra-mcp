@@ -1,9 +1,14 @@
-"""Runs the stages and pipelines of every project in a Lyra home. The command line and the MCP server both call this."""
+"""Runs the stages and pipelines of every project in a Lyra home. The command line and the MCP server both call this.
+
+An `Engine` may be used from several threads at once.
+"""
 
 from __future__ import annotations
 
 import copy
+import logging
 import threading
+import time
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
@@ -13,7 +18,7 @@ from typing import Any, Literal
 
 from pydantic import ValidationError
 
-from lyra.errors import ContractError, InputError, LyraError, ManifestError, NotFoundError, ShapeError
+from lyra.errors import ContractError, InputError, LyraError, ManifestError, NotFoundError, ShapeError, WorkerError
 from lyra.lock import (
     LockStatus,
     Sample,
@@ -26,11 +31,12 @@ from lyra.lock import (
 )
 from lyra.manifest import Manifest, Stage, load_manifest, lyra_home
 from lyra.models import KIND_INPUTS, KIND_RETURNS, Document, Param, StageDescription, StageOutput
-from lyra.runtime.connector import Connector, ConnectorFactory
+from lyra.runtime.connector import Connector, ConnectorFactory, State
 from lyra.runtime.http import HttpConnector
 from lyra.runtime.process import PythonConnector
 
 KEPT_RUNS = 20
+CLOSE_WITHIN_S = 10.0
 # How each canonical input is given, for people who got it wrong.
 FORMS = {
     "query": "text",
@@ -72,6 +78,20 @@ class PipelineRun:
 
 
 @dataclass(frozen=True)
+class ProjectStatus:
+    """A project as its files are now. A broken manifest has `problems` and no `manifest`."""
+
+    name: str
+    path: Path
+    manifest: Manifest | None
+    problems: list[str]
+    state: State  # of the worker; always "running" when every stage has a `url`
+    locks: dict[str, LockStatus]  # by stage
+    inputs: dict[str, dict[str, bool]]  # by pipeline: what the caller gives, and whether it is required
+    warnings: list[str]
+
+
+@dataclass(frozen=True)
 class StageView:
     """What a stage is and which arguments it takes."""
 
@@ -101,7 +121,7 @@ def _stamp(path: Path) -> _Stamp:
     return now.st_mtime_ns, now.st_size
 
 
-@dataclass
+@dataclass(eq=False)
 class _Workers:
     """The connectors made for one version of a project's environment, and how many callers hold them."""
 
@@ -109,6 +129,7 @@ class _Workers:
     environment: Any  # an edit that changes this needs a new worker
     users: int = 0
     retired: bool = False  # nobody new gets these; the last user has them stopped
+    stopped: bool = False  # on request, so those who still hold them can't start anything either
     connectors: dict[str, Connector] = field(default_factory=dict)  # by "call" and "url"
     # Per stage: the worker process and definition a live description is from, and the description.
     seen: dict[str, tuple[int | None, str, StageDescription]] = field(default_factory=dict)
@@ -175,8 +196,24 @@ class Engine:
         self._factory = connectors
         self._lock = threading.Lock()  # for bookkeeping and reading small files; never held while a connector works
         self._known: dict[str, _Project] = {}
+        self._alive: list[_Workers] = []  # the retired ones included, until they are stopped
+        self._closed = False
         self._runs: dict[str, StageRun] = {}  # the last ones, the oldest first
         self._count = 0
+
+    def projects(self) -> list[ProjectStatus]:
+        """Every manifest in the home, by name. Starts nothing."""
+        found: list[tuple[Path, _Project | None, list[str], list[Connector]]] = []
+        with self._bookkeeping() as unused:
+            for path in self._paths(unused).values():
+                target, problems = None, []
+                try:
+                    target = self._refresh(path, unused)
+                except ManifestError as error:
+                    problems = error.problems
+                mine = [workers.connectors for workers in self._alive if workers.project == path.stem]
+                found.append((path, target, problems, [kinds["call"] for kinds in mine if "call" in kinds]))
+        return [_status(*project) for project in found]
 
     def describe(self, project: str, stage: str, live: bool = False) -> StageView:
         """From the lock when the stage is checked. Otherwise, or with `live`, the target is asked, which can take
@@ -277,6 +314,43 @@ class Engine:
                 return [target.lock_problem or "it has never been checked, so there is nothing to compare with"]
             return differences(entry, description)
 
+    def stop(self, project: str) -> bool:
+        """End the project's worker, a running call included. Returns whether there was one.
+
+        The next run starts a new worker, which loads the target's code again.
+        """
+        with self._bookkeeping() as unused:
+            self._known.pop(project, None)
+            mine = [workers for workers in self._alive if workers.project == project]
+            for workers in mine:
+                workers.retired = workers.stopped = True
+            if not mine:
+                paths = self._paths(unused)
+                if project not in paths:
+                    raise NotFoundError("project", project, paths)
+        running = any([workers.stop() for workers in mine])
+        with self._lock:  # those still held go when their last user leaves
+            self._alive = [workers for workers in self._alive if workers not in mine or workers.users]
+        return running
+
+    def close(self) -> None:
+        """Stop every worker at the same time, running calls included. The engine can't run anything afterwards."""
+        with self._lock:
+            self._closed = True
+            self._known.clear()
+            for workers in self._alive:
+                workers.retired = workers.stopped = True
+            connectors = [connector for workers in self._alive for connector in workers.connectors.values()]
+        deadline = time.monotonic() + CLOSE_WITHIN_S
+        # Daemon threads: one that hangs must not keep the process from ending.
+        threads = [threading.Thread(target=connector.stop, daemon=True) for connector in connectors]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(max(0.0, deadline - time.monotonic()))
+        if any(thread.is_alive() for thread in threads):
+            logging.getLogger(__name__).warning("a worker is still stopping after %s s", CLOSE_WITHIN_S)
+
     def _run(
         self, target: _Project, stage: Stage, input: dict[str, Any], args: dict[str, Any], use_lock: bool = True
     ) -> StageRun:
@@ -349,12 +423,10 @@ class Engine:
         refused = _unknown(passed, live)
         if refused:
             locked = {param.name for param in entry.params}
-            gone = [f"`{name}`" for name in refused if name in locked]
-            never = [f"`{name}`" for name in refused if name not in locked]
-            what = (
-                [f"no longer has {', '.join(gone)}, seen at its check of {entry.checked_at:%Y-%m-%d}"] if gone else []
-            )
-            what += [f"has no parameter {', '.join(never)}"] if never else []
+            gone = ", ".join(f"`{name}`" for name in refused if name in locked)
+            never = ", ".join(f"`{name}`" for name in refused if name not in locked)
+            what = [f"no longer has {gone}, seen at its check of {entry.checked_at:%Y-%m-%d}"] if gone else []
+            what += [f"has no parameter {never}"] if never else []
             raise ContractError(f"{target.name}.{stage.name} {' and '.join(what)}", live.params)
         return live
 
@@ -371,6 +443,8 @@ class Engine:
     def _connector(self, target: _Project, stage: Stage) -> Connector:
         kind = "call" if stage.call else "url"
         with self._lock:
+            if self._closed or target.workers.stopped:
+                raise WorkerError(f"{target.name} was stopped, so {stage.name} wasn't run")
             connectors = target.workers.connectors
             if kind not in connectors:
                 factory = self._factory or (PythonConnector if stage.call else HttpConnector)
@@ -401,22 +475,32 @@ class Engine:
         finally:
             for workers in unused:
                 workers.stop()
+            if unused:
+                with self._lock:
+                    self._alive = [workers for workers in self._alive if workers not in unused]
 
-    def _read(self, name: str, unused: list[_Workers]) -> _Project:
-        """Reads the project's files if they changed. Needs the lock."""
-        # Only names that are listed: a caller's text never becomes a path.
+    def _paths(self, unused: list[_Workers]) -> dict[str, Path]:
+        """The manifests there are, by project. Needs the lock."""
         paths = {path.stem: path for path in sorted((self.home / "projects").glob("*.toml"))}
         for gone in self._known.keys() - paths.keys():
             self._retire(gone, unused)
-        if name not in paths:
-            raise NotFoundError("project", name, paths)
-        known = self._known.get(name)
-        if known is None or known.stamps != (_stamp(paths[name]), known.hooks_stamp()):
-            known = self._load(paths[name], unused)
-        stamp = _stamp(self._lock_path(name))
+        return paths
+
+    def _read(self, project: str, unused: list[_Workers]) -> _Project:
+        paths = self._paths(unused)
+        if project not in paths:  # only names from the listing: a caller's text never becomes a path
+            raise NotFoundError("project", project, paths)
+        return self._refresh(paths[project], unused)
+
+    def _refresh(self, path: Path, unused: list[_Workers]) -> _Project:
+        """The project of a manifest, read again as far as its files have changed. Needs the lock."""
+        known = self._known.get(path.stem)
+        if known is None or known.stamps != (_stamp(path), known.hooks_stamp()):
+            known = self._load(path, unused)
+        stamp = _stamp(self._lock_path(path.stem))
         if stamp != known.lock_stamp:
-            known = replace(known, lock_stamp=stamp, **self._read_lock(name))
-        self._known[name] = known
+            known = self._with_lock(known, stamp)
+        self._known[path.stem] = known
         return known
 
     def _load(self, path: Path, unused: list[_Workers]) -> _Project:
@@ -439,6 +523,7 @@ class Engine:
         else:
             self._retire(path.stem, unused)
             workers = _Workers(path.stem, environment)
+            self._alive.append(workers)
         return _Project(manifest, hooks, (stamp, hooks_stamp), workers)
 
     def _retire(self, project: str, unused: list[_Workers]) -> None:
@@ -451,15 +536,36 @@ class Engine:
     def _lock_path(self, project: str) -> Path:
         return self.home / "locks" / f"{project}.json"
 
-    def _read_lock(self, project: str) -> dict[str, Any]:
-        path = self._lock_path(project)
+    def _with_lock(self, known: _Project, stamp: _Stamp) -> _Project:
+        path = self._lock_path(known.name)
         try:
-            return {"entries": read_lock(path), "lock_problem": ""}
-        except (OSError, ValueError) as error:
-            return {
-                "entries": {},
-                "lock_problem": f"the lock {path} can't be read ({' '.join(str(error).split())[:200]})",
-            }
+            return replace(known, entries=read_lock(path), lock_problem="", lock_stamp=stamp)
+        except OSError as error:
+            reason, stamp = str(error), _UNREAD  # perhaps only for a moment, so the next call tries again
+        except ValueError as error:
+            reason = " ".join(str(error).split())[:200]
+        return replace(known, entries={}, lock_problem=f"the lock {path} can't be read ({reason})", lock_stamp=stamp)
+
+
+def _status(path: Path, target: _Project | None, problems: list[str], workers: list[Connector]) -> ProjectStatus:
+    states = {connector.state() for connector in workers}
+    state: State = "busy" if "busy" in states else "running" if "running" in states else "stopped"
+    if target is None:
+        return ProjectStatus(path.stem, path, None, problems, state, {}, {}, [])
+    stages = target.manifest.stages
+    if all(stage.url for stage in stages.values()):
+        state = "running"
+    entries = {name: target.checked(stage) for name, stage in stages.items()}
+    return ProjectStatus(
+        name=path.stem,
+        path=path,
+        manifest=target.manifest,
+        problems=[],
+        state=state,
+        locks={name: target.status(stage) for name, stage in stages.items()},
+        inputs={name: _takes(target.steps(name), entries) for name in target.manifest.pipelines},
+        warnings=[target.lock_problem] if target.lock_problem else [],
+    )
 
 
 def _since_check(project: str, entry: StageLock, args: dict[str, Any]) -> str:
