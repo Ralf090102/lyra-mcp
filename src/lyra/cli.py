@@ -265,13 +265,15 @@ class _Check:
             return self.end("skipped", f"there is nothing to give it as {' or '.join(missing)}")
         project = self.manifest.name
         try:
-            self.engine.describe(project, stage.name, live=True)
+            before = self.engine.describe(project, stage.name, live=True).description
             run = self.engine.run_stage(project, stage.name, given, documents_from=documents_from, use_lock=False)
             if stage.kind in NOTHING and not run.output.documents:
                 return self.end("failed", NOTHING[stage.kind])
-            if record:  # described again: an edit since the first time may have made the run call another function
-                description = self.engine.describe(project, stage.name, live=True).description
-                self.engine.record_check(project, stage.name, description, run)
+            if record:
+                # An edit meanwhile: the lock would get the parameters of one version and the result of another.
+                if self.engine.describe(project, stage.name, live=True).description != before:
+                    return self.end("failed", "its parameters changed during the check, so nothing was recorded")
+                self.engine.record_check(project, stage.name, before, run)
         except LyraError as error:
             return self.end("failed", _why(error, self.console.debug))
         self.runs[stage.name] = run

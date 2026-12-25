@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -48,13 +49,16 @@ def lyra(home: Path, *args: str | Path) -> subprocess.CompletedProcess[str]:
 
 TARGET = '''
 import os
+import subprocess
+import sys
 import time
 from pathlib import Path
 
 
 def find(query, pids, go):
-    """Notes its process and the one that started it, then waits until the file `go` is there."""
-    Path(pids).write_text(f"{os.getpid()} {os.getppid()}.", encoding="utf-8")
+    """Notes its process, one that it starts and the one that started it, then waits until the file `go` is there."""
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"], stdin=subprocess.DEVNULL)
+    Path(pids).write_text(f"{os.getpid()} {child.pid} {os.getppid()}.", encoding="utf-8")
     while not Path(go).exists():
         time.sleep(0.01)
     return [{"id": "1", "content": "mañana 漢字\\n\\x1b[31mred\\x1b[0m"}]
@@ -110,9 +114,10 @@ query = "q"
         return process
 
     def workers(self) -> list[int]:
-        """The interpreter that runs the target, and the `python` that was started, which on Windows is another."""
-        interpreter, parent = map(int, self.pids.read_text(encoding="utf-8").rstrip(".").split())
-        return [interpreter, parent] if os.name == "nt" else [interpreter]
+        """The interpreter that runs the target, a process that the target has started, and on Windows the `python` that
+        Lyra has started, which is another."""
+        interpreter, child, parent = map(int, self.pids.read_text(encoding="utf-8").rstrip(".").split())
+        return [interpreter, child, parent] if os.name == "nt" else [interpreter, child]
 
 
 @pytest.fixture
@@ -263,7 +268,7 @@ def test_each_stage_gets_what_the_ones_before_it_returned(tmp_path: Path) -> Non
     # The retriever's best document is the generator's first passage, and the evaluator sees both in full.
     assert "answer: Cats purr when they are happy" in generate
     assert "overlap = 1" in evaluate and "context_chars = 970" in evaluate
-    assert all(" s" in stage for stage in (retrieve, rerank, generate, evaluate))
+    assert all(re.search(r"ok in \d+\.\d\d s\n", stage) for stage in (retrieve, rerank, generate, evaluate))
 
 
 def test_a_new_result_shape_is_recorded_by_the_next_check(tmp_path: Path, toy: Path) -> None:
@@ -342,12 +347,20 @@ def test_a_reranker_that_drops_everything_proves_nothing(tmp_path: Path) -> None
     assert statuses(home)["rerank"] == "unchecked"
 
 
+BROKEN = """schema = 1
+name = "other"
+nope = 1
+"漢 \\u001b[31mred" = 1
+"""
+
+
 def test_a_broken_manifest_does_not_stop_the_others(tmp_path: Path) -> None:
     home = make_home(tmp_path)
-    (home / "projects" / "broken.toml").write_text('schema = 1\nname = "other"\nnope = 1\n', encoding="utf-8")
+    (home / "projects" / "broken.toml").write_text(BROKEN, encoding="utf-8")
     done = lyra(home, "check")
     assert done.returncode == 2 and "4 ok" in done.stdout
     assert "nope: unknown key" in done.stderr and "stages: at least one is needed" in done.stderr
+    assert "漢" in done.stderr and "\x1b" not in done.stderr
     assert set(statuses(home).values()) == {"checked"}
     # Nobody can say whether the broken one has the stage.
     stage = lyra(home, "check", "--stage", "search")
@@ -355,6 +368,9 @@ def test_a_broken_manifest_does_not_stop_the_others(tmp_path: Path) -> None:
     assert "toy: it has no stage 'search'" in stage.stdout
     alone = lyra(home, "check", "toy", "--signatures")
     assert alone.returncode == 0 and not alone.stderr
+    edit(home / "projects" / "toy.toml", ("Do cats purr or do dogs bark?", "zzz"))
+    both = lyra(home, "check", "--stage", "retrieve")
+    assert both.returncode == 2 and "1 failed" in both.stdout
 
 
 def test_a_manifest_removed_during_its_check_does_not_stop_the_others(waiting: Waiting) -> None:
@@ -369,24 +385,30 @@ def test_a_manifest_removed_during_its_check_does_not_stop_the_others(waiting: W
     assert statuses(waiting.home, "later") == {"find": "checked"} and not any(map(exists, workers))
 
 
-def test_an_edit_during_a_check_leaves_no_mixed_entry(waiting: Waiting) -> None:
-    """The target is still being imported when its manifest gets another function."""
-    slow = f"""from target import find
+@pytest.mark.parametrize("edited_during", ["import", "call"])
+def test_a_stage_edited_during_its_check_is_not_recorded(waiting: Waiting, edited_during: str) -> None:
+    """An entry with one version's parameters and another's result would pass for a proof of both."""
+    wait = f'find("", {str(waiting.pids)!r}, {str(waiting.go)!r})'
+    code = f"""from target import find
 
-def first(query): return [{{"id": "1", "content": "a"}}]
+def first(query):
+    {wait if edited_during == "call" else "pass"}
+    return [{{"id": "1", "content": "a"}}]
+
 def second(query, extra=0): return [{{"id": "1", "content": "a"}}]
 
-find("", {str(waiting.pids)!r}, {str(waiting.go)!r})
+{wait if edited_during == "import" else ""}
 """
-    (waiting.go.parent / "slow.py").write_text(slow, encoding="utf-8")
+    (waiting.go.parent / "slow.py").write_text(code, encoding="utf-8")
     edit(waiting.manifest, ("target:find", "slow:first"), ("args = {", "# args = {"))
     process = waiting.start("check")
     edit(waiting.manifest, ("slow:first", "slow:second"))
     waiting.go.touch()
-    process.communicate(timeout=50)
-    assert process.returncode == 0 and statuses(waiting.home, "demo") == {"find": "checked"}
-    same = lyra(waiting.home, "check", "--signatures")
-    assert same.returncode == 0, same.stdout
+    out, _ = process.communicate(timeout=50)
+    assert process.returncode == 1 and "its parameters changed during the check" in out
+    assert statuses(waiting.home, "demo") == {"find": "unchecked"}
+    assert lyra(waiting.home, "check").returncode == 0
+    assert lyra(waiting.home, "check", "--signatures").returncode == 0
 
 
 def test_a_traceback_is_shown_when_it_leads_into_the_target(tmp_path: Path, toy: Path) -> None:
@@ -437,22 +459,30 @@ def test_one_stage_is_checked_with_what_supplies_it(tmp_path: Path) -> None:
 
 
 def test_which_of_two_retrievers_supplies_a_stage(tmp_path: Path) -> None:
+    """The first in the file, unless a pipeline says otherwise. Never the texts under [check]."""
     home = make_home(tmp_path)
-    second = """[stages.narrow]
+    manifest = home / "projects" / "toy.toml"
+    text = manifest.read_text(encoding="utf-8")
+    stages, check = text[: text.index("[pipelines.query]")], text[text.index("[check]") :]
+    narrow = """[stages.narrow]
 kind = "retrieve"
 call = "toy.search:Retriever().query"
 input = { query = "query_text" }
 args = { k = 1 }
-
-[pipelines.query]"""
-    manifest = home / "projects" / "toy.toml"
-    edit(manifest, ("[pipelines.query]", second))
+"""
+    texts = 'documents = ["Owls turn their heads.", "Fish sleep.", "Dogs bark."]\n'
+    manifest.write_text(stages + narrow + check + texts, encoding="utf-8")
     first_in_file = lyra(home, "check", "--stage", "rerank")
-    assert first_in_file.returncode == 0 and "documents: 2" in first_in_file.stdout.partition("rerank")[2]
-    edit(manifest, ('steps = ["retrieve", "rerank"]', 'steps = ["retrieve", "narrow", "rerank"]'))
+    assert first_in_file.returncode == 0 and "1 ok" in first_in_file.stdout
+    assert "toy.retrieve" in first_in_file.stdout and "toy.narrow" not in first_in_file.stdout
+    assert "documents: 2\n  the first: id dog" in first_in_file.stdout.partition("toy.rerank")[2]
+
+    pipeline = '[pipelines.query]\nsteps = ["retrieve", "narrow", "rerank"]\n'
+    manifest.write_text(stages + narrow + pipeline + check + texts, encoding="utf-8")
     named_by_a_pipeline = lyra(home, "check", "--stage", "rerank")
-    assert named_by_a_pipeline.returncode == 0
-    assert "documents: 1\n" in named_by_a_pipeline.stdout.partition("rerank")[2]
+    # `narrow` comes after `rerank` in the file, and still runs before it.
+    before, _, rerank = named_by_a_pipeline.stdout.partition("toy.rerank")
+    assert named_by_a_pipeline.returncode == 0 and "toy.narrow" in before and "documents: 1\n" in rerank
 
 
 def test_a_service_has_no_signature_to_compare(tmp_path: Path) -> None:
@@ -492,11 +522,18 @@ def test_lyras_own_traceback_needs_debug(tmp_path: Path) -> None:
     assert debug.returncode == 2 and "Traceback" in debug.stderr and plain.stderr in debug.stderr
 
 
-def test_no_worker_is_left_after_a_check(waiting: Waiting) -> None:
+def test_no_worker_is_left_after_a_check(waiting: Waiting, tmp_path: Path) -> None:
+    later = Waiting(tmp_path / "later")
+    text = later.manifest.read_text(encoding="utf-8").replace('"demo"', '"later"')
+    waiting.manifest.with_name("later.toml").write_text(text, encoding="utf-8")
     process = waiting.start("check")
     waiting.go.touch()
+    wait_for(lambda: later.pids.exists() and later.pids.read_text(encoding="utf-8").endswith("."), 30)
+    # One project's models are gone before the next one's are loaded.
+    assert not any(map(exists, waiting.workers())) and all(map(exists, later.workers()))
+    later.go.touch()
     process.communicate(timeout=50)
-    assert process.returncode == 0 and not any(map(exists, waiting.workers()))
+    assert process.returncode == 0 and not any(map(exists, later.workers()))
 
 
 INTERRUPT = signal.CTRL_BREAK_EVENT if sys.platform == "win32" else signal.SIGINT
