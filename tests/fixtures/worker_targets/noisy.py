@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import multiprocessing
 import os
 import subprocess
 import sys
@@ -40,3 +41,30 @@ def sleeps(query: str) -> list[str]:
     Path(query).touch()
     time.sleep(30)
     return ["woke up"]
+
+
+def leaves_a_fork(query: str) -> list[str]:
+    """A child that shares all of the worker's descriptors, as multiprocessing makes them on Linux."""
+    if os.fork() == 0:
+        for _ in range(200):
+            os.path.exists(query) or time.sleep(0.1)
+        os._exit(0)
+    return ["left"]
+
+
+def exits_in_a_fork(query: str) -> list[str]:
+    child = os.fork()
+    if child == 0:
+        sys.exit(0)
+    os.waitpid(child, 0)
+    return [query]
+
+
+def shout(text: str) -> str:
+    return text.upper()
+
+
+def uses_a_spawned_process(query: str) -> list[str]:
+    """The new process runs the worker script again, under another `__name__`."""
+    with multiprocessing.get_context("spawn").Pool(1) as pool:
+        return pool.map(shout, [query])

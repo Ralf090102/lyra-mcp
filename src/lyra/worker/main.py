@@ -1,3 +1,9 @@
+"""Lyra's worker: serves the functions of one target over a pair of pipes, run by the target's own interpreter.
+
+One request per line on stdin, one reply per line on stdout, as JSON. Standard library only, nothing imported from Lyra.
+This file keeps to syntax that Python 3.6 can read, so that an interpreter which is too old gets told so.
+"""
+
 import asyncio
 import importlib
 import importlib.util
@@ -50,11 +56,15 @@ class Worker:
             request = json.loads(line)
             reply["id"] = request["id"]
             reply["data"] = {"describe": self.describe, "call": self.call}[request["op"]](request)
-            return encode(reply)
+            done = encode(reply)
+            log(f"{request['op']} {request['stage']['call']}: ok")
+            return done
         except KeyboardInterrupt:
             raise
         except BaseException as error:  # noqa: BLE001 - the target's error, `sys.exit()` included, is the answer
-            return encode({"id": reply["id"], "ok": False, "error": self.error(error)})
+            told = self.error(error)
+            log(f"request {reply['id']}: {told['type']} during {told['phase']}")
+            return encode({"id": reply["id"], "ok": False, "error": told})
 
     def error(self, error: BaseException) -> Dict[str, Any]:
         try:
@@ -119,14 +129,28 @@ class Worker:
 
 
 def encode(message: Dict[str, Any]) -> bytes:
-    return json.dumps(message).encode() + b"\n"
+    # Half a surrogate pair, which PDF extractors leave in text, has no UTF-8 form and becomes a question mark.
+    return json.dumps(message, ensure_ascii=False).encode("utf-8", "replace") + b"\n"
+
+
+def log(text: str) -> None:
+    if os.environ.get("LYRA_WORKER_DEBUG") == "1":
+        print("lyra worker:", text, file=sys.stderr, flush=True)
 
 
 def take_pipes() -> Tuple[BinaryIO, BinaryIO]:
     """Keep the pipes to Lyra private. Targets, and the processes they start, get no input, and print to stderr."""
-    pipes = os.dup(0), os.dup(1)
+    pipes = [os.dup(0), os.dup(1)]
+    requests, replies = os.fdopen(pipes[0], "rb", closefd=False), os.fdopen(pipes[1], "wb", closefd=False)
     for pipe in pipes:
         os.set_inheritable(pipe, False)  # Windows: a copy of a standard descriptor starts out inheritable
+
+    def forget() -> None:
+        while pipes:
+            os.close(pipes.pop())
+
+    if hasattr(os, "register_at_fork"):
+        os.register_at_fork(after_in_child=forget)  # a fork without an exec shares even what isn't inheritable
     null = os.open(os.devnull, os.O_RDONLY)
     os.dup2(null, 0)
     os.close(null)
@@ -134,7 +158,7 @@ def take_pipes() -> Tuple[BinaryIO, BinaryIO]:
     if isinstance(sys.stdout, io.TextIOWrapper):
         # The process ends without flushing, and a character that can't be encoded shouldn't fail a call.
         sys.stdout.reconfigure(errors="backslashreplace", line_buffering=True)
-    return os.fdopen(pipes[0], "rb"), os.fdopen(pipes[1], "wb")
+    return requests, replies
 
 
 def read(requests: BinaryIO, lines: "queue.SimpleQueue[bytes]") -> None:
@@ -146,13 +170,19 @@ def read(requests: BinaryIO, lines: "queue.SimpleQueue[bytes]") -> None:
 
 
 def main() -> None:
+    if sys.version_info < (3, 9):
+        sys.stderr.write("Lyra needs Python 3.9 or newer in the target, and this is %s\n" % sys.version.split()[0])
+        sys.exit(3)
     requests, replies = take_pipes()
-    sys.path[0] = os.getcwd()
+    if not getattr(sys.flags, "safe_path", False):
+        del sys.path[0]  # this script's folder
+    sys.path.insert(0, os.getcwd())
     worker = Worker()
     lines: "queue.SimpleQueue[bytes]" = queue.SimpleQueue()
     threading.Thread(target=read, args=(requests, lines), daemon=True).start()
     line = encode({"ready": True, "python": sys.version.split()[0]})
-    while True:
+    process = os.getpid()
+    while os.getpid() == process:  # a child the target forked may come back here, and must not go on as a worker
         replies.write(line)
         replies.flush()
         line = worker.answer(lines.get())

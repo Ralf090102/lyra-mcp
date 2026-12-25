@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import queue
@@ -19,7 +20,7 @@ from typing import Any
 import pytest
 
 from lyra.manifest import Manifest, load_manifest
-from lyra.models import Mapping, Param, StageDescription
+from lyra.models import Document, Mapping, Param, StageDescription
 from tests.toy import make_home
 
 pytestmark = pytest.mark.worker_compat
@@ -209,15 +210,30 @@ def test_a_child_that_reads_stdin_neither_hangs_nor_takes_the_next_request(start
     assert [(reply["id"], contents(reply["data"])) for reply in replies] == [(first, ["one"]), (second, ["two"])]
 
 
-def test_a_child_that_outlives_the_worker_does_not_hold_its_pipes(start: Start, tmp_path: Path) -> None:
+FORKS = pytest.mark.skipif(not hasattr(os, "fork"), reason="this system has no fork")
+
+
+@pytest.mark.parametrize("name", ["leaves_a_child", pytest.param("leaves_a_fork", marks=FORKS)])
+def test_a_child_that_outlives_the_worker_does_not_hold_its_pipes(start: Start, tmp_path: Path, name: str) -> None:
     worker = start()
     stop = tmp_path / "stop"
-    worker.good("call", "noisy:leaves_a_child", input={"query": str(stop)})
+    worker.good("call", f"noisy:{name}", input={"query": str(stop)})
     try:
         worker.close()
         assert worker.line(within=2) == b""
     finally:
         stop.touch()
+
+
+@FORKS
+def test_a_forked_child_that_exits_does_not_answer(start: Start) -> None:
+    worker = start()
+    for query in ("one", "two"):
+        assert contents(worker.good("call", "noisy:exits_in_a_fork", input={"query": query})) == [query]
+
+
+def test_a_target_can_use_multiprocessing(start: Start) -> None:
+    assert contents(start().good("call", "noisy:uses_a_spawned_process", input={"query": "hi"})) == ["HI"]
 
 
 def test_closing_stdin_ends_the_worker_during_a_call(start: Start, tmp_path: Path) -> None:
@@ -412,3 +428,62 @@ def test_a_keyboard_interrupt_ends_the_worker(start: Start, tmp_path: Path) -> N
     worker.send("call", "rag:Retriever().query", input={"query": "hi"}, args={"way": "interrupt"})
     assert worker.line() == b""
     assert worker.process.wait(timeout=5) != 0
+
+
+def test_a_target_imports_its_own_files_where_names_are_the_same_as_ours(start: Start) -> None:
+    worker = start(TARGETS / "own_names")
+    data = worker.good("call", "rag:search", input={"query": "hi"})
+    assert contents(data) == ["the target's main", "the target's resolve", "the target's shape"]
+
+
+@pytest.mark.parametrize("env", [{}, {"PYTHONSAFEPATH": "1"}])
+def test_the_root_comes_first_and_the_scripts_folder_is_gone(start: Start, env: dict[str, str]) -> None:
+    def found(root: Path) -> list[str]:
+        return contents(start(root, **env).good("call", "paths:search_path", input={"query": "hi"}))
+
+    path = found(TARGETS)
+    assert path[0] == str(TARGETS) and str(WORKER.parent) not in path
+    code = "import sys; print(*sys.path[1:], sep='\\n')"
+    clean = subprocess.run([PYTHON, "-c", code], capture_output=True, text=True, timeout=30).stdout.splitlines()
+    assert path[1:] == clean
+
+
+def test_a_target_may_change_the_working_directory(start: Start, tmp_path: Path) -> None:
+    worker = start()
+    moved = contents(worker.good("call", "paths:moves", input={"query": str(tmp_path)}))
+    assert Path(moved[0]).samefile(tmp_path)
+    assert contents(worker.good("call", "paths:imports_late", input={"query": "hi"})) == ["found"]
+
+
+def test_text_survives_both_ways(start: Start) -> None:
+    worker = start()
+    text = "日本語 ñ 🙂 \u2028 \r\n end"
+    assert contents(worker.good("call", "results:echo", input={"query": text})) == [text]
+    big = worker.good("call", "results:echo", input={"query": "é"}, args={"times": 5_000_000})
+    assert contents(big) == ["é" * 5_000_000]
+
+
+def test_text_that_is_not_unicode_can_still_be_used(start: Start) -> None:
+    """Half a surrogate pair, as PDF extractors leave behind, can't be written as JSON for an MCP client."""
+    data = start().good("call", "results:echo", input={"query": "a \ud800 b"})
+    assert '"a ? b"' in Document.model_validate(data["documents"][0]).model_dump_json()
+
+
+def test_an_old_python_is_refused_in_one_line() -> None:
+    """The version is faked here; the script was run once with a real 3.8."""
+    code = "import runpy, sys; sys.version_info = (3, 8, 19); runpy.run_path(sys.argv[1], run_name='__main__')"
+    done = subprocess.run([PYTHON, "-c", code, str(WORKER)], capture_output=True, text=True, timeout=30)
+    assert (done.returncode, done.stdout) == (3, "")
+    assert len(done.stderr.splitlines()) == 1 and "3.9" in done.stderr
+    ast.parse(WORKER.read_text(encoding="utf-8"), feature_version=(3, 6))
+
+
+def test_it_logs_only_when_asked(start: Start) -> None:
+    for env, wanted in (({}, 0), ({"LYRA_WORKER_DEBUG": "1"}, 2)):
+        worker = start(**env)
+        worker.good("call", "results:echo", input={"query": "hi"})
+        worker.bad("call", "results:refused", input={"query": "hi"})
+        worker.close()
+        logged = worker.errors().splitlines()
+        assert len(logged) == wanted
+        assert not wanted or ("results:echo" in logged[0] and "ShapeMismatch" in logged[1])
