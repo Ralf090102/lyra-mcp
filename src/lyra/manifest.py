@@ -105,6 +105,19 @@ def split_call(call: str) -> tuple[str, list[tuple[str, bool]]]:
     return module, parts
 
 
+def _url_problem(url: str) -> str | None:
+    try:
+        parts = urlsplit(url)
+        usable = parts.scheme in ("http", "https") and bool(parts.hostname) and parts.port != 0
+    except ValueError:  # brackets or a port that can't be read
+        usable = False
+    if not usable:
+        return "must be an http:// or https:// address"
+    if "@" in parts.netloc:
+        return "can't hold a user name or password; send them in `headers`, with the secret as ${VARIABLE}"
+    return None
+
+
 class _File(BaseModel):
     """The top level of the file, before its parts are read."""
 
@@ -157,8 +170,8 @@ class _Reader:
                     self.say(f"{key}.call", "uses `hooks:`, but the manifest names no `hooks` file")
             except ValueError as problem:
                 self.say(f"{key}.call", str(problem))
-        if isinstance(url, str) and (urlsplit(url).scheme not in ("http", "https") or not urlsplit(url).hostname):
-            self.say(f"{key}.url", "must be an http:// or https:// address")
+        if isinstance(url, str) and (wrong := _url_problem(url)):
+            self.say(f"{key}.url", wrong)
         if "headers" in data and url is None:
             self.say(f"{key}.headers", "only a stage with a `url` has headers")
         accepted = KIND_INPUTS.get(str(data.get("kind")))
@@ -242,7 +255,7 @@ def load_manifest(path: Path) -> Manifest:
         data = tomllib.loads(path.read_bytes().decode("utf-8-sig"))
     except OSError as error:
         raise ManifestError([f"{path.name}: can't be read: {error}"]) from error
-    except ValueError as error:  # not UTF-8, or not TOML
+    except (ValueError, RecursionError) as error:  # not UTF-8, not TOML, or nested too deep
         raise ManifestError([f"{path.name}: isn't valid TOML: {error}"]) from error
 
     file = reader.parse(_File, data)
