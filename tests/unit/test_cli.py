@@ -62,6 +62,19 @@ def half(query):
 '''
 
 
+def start(command: list[str | Path], home: Path) -> subprocess.Popen[str]:
+    """In a process group of its own, the only kind that Ctrl+Break can be sent to on Windows."""
+    return subprocess.Popen(
+        command,
+        env=environment(home),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        encoding="utf-8",
+        creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0,
+    )
+
+
 class Waiting:
     """A home with one project, `demo`, whose stage runs until it is let go."""
 
@@ -88,15 +101,7 @@ query = "q"
 
     def start(self, *args: str) -> subprocess.Popen[str]:
         """Returns once the target's function is running."""
-        process = subprocess.Popen(
-            [LYRA, *args],
-            env=environment(self.home),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            encoding="utf-8",
-            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0,
-        )
+        process = start([LYRA, *args], self.home)
         wait_for(lambda: self.pids.exists() and self.pids.read_text(encoding="utf-8").endswith("."), 30)
         assert all(map(exists, self.workers()))
         return process
@@ -431,3 +436,53 @@ def test_a_reader_that_goes_away_ends_the_check(waiting: Waiting) -> None:
     waiting.go.touch()
     assert process.stderr.read() == ""
     assert process.wait(50) == 141 and not any(map(exists, waiting.workers()))
+
+
+# --- serve ---------------------------------------------------------------------------------------------------
+
+SERVER = """
+import sys
+import time
+import types
+
+
+def main(home):
+    print(home, flush=True)
+    try:
+        while {interrupted}:
+            time.sleep(0.01)
+    finally:
+        print("stopped", flush=True)
+        while {hangs}:
+            time.sleep(0.01)
+
+
+sys.modules["lyra.server"] = types.SimpleNamespace(main=main)
+from lyra.cli import main as lyra
+
+sys.exit(lyra())
+"""
+
+
+def serve(home: Path, *args: str, interrupted: bool = False, hangs: bool = False) -> subprocess.Popen[str]:
+    """`lyra serve` with a stand-in for `lyra.server`, which tests/integration/test_stdio.py runs for real.
+
+    Like the real one it cleans up when it is interrupted, and may then wait for a client that says nothing.
+    """
+    code = SERVER.format(interrupted=interrupted, hangs=hangs)
+    return start([sys.executable, "-c", code, "serve", *args], home)
+
+
+def test_serve_runs_the_server_for_its_home(tmp_path: Path) -> None:
+    given = serve(tmp_path, "--home", str(tmp_path / "given"))
+    assert given.communicate(timeout=50) == (f"{tmp_path / 'given'}\nstopped\n", "") and given.returncode == 0
+    default = serve(tmp_path)
+    assert default.communicate(timeout=50) == ("None\nstopped\n", "") and default.returncode == 0
+
+
+@pytest.mark.parametrize("hangs", [False, True])
+def test_an_interrupted_server_cleans_up_and_ends(tmp_path: Path, hangs: bool) -> None:
+    process = serve(tmp_path, interrupted=True, hangs=hangs)
+    assert process.stdout and process.stdout.readline() == "None\n"
+    process.send_signal(INTERRUPT)
+    assert process.communicate(timeout=50) == ("stopped\n", "") and process.returncode == 130

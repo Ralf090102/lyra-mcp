@@ -72,7 +72,7 @@ class _Console:
             self.exit_code = UNREAD
             raise _Stopped from None
 
-    def complain(self, error: Exception) -> None:
+    def complain(self, error: BaseException) -> None:
         self.go_on()
         if isinstance(error, LyraError):
             text = str(error)
@@ -343,6 +343,34 @@ def _check(engine: Engine, args: argparse.Namespace, console: _Console) -> int:
     return UNUSABLE if "unusable" in results else FAILED if "failed" in results else OK
 
 
+def _serve(args: argparse.Namespace, console: _Console) -> int:
+    """Runs on the main thread, as under the name `lyra-mcp`: only there can Ctrl+C cancel the session, whose end stops
+    the workers."""
+    # The thread that reads stdin can't be cancelled, so the process would stay until the client sends something.
+    guard = threading.Timer(FINISH_WITHIN_S, lambda: os._exit(console.exit_code or OK))
+    guard.daemon = True
+
+    def interrupt(number: int, frame: object) -> None:
+        if console.exit_code is not None:
+            os._exit(console.exit_code)
+        console.interrupt(number, frame)
+        guard.start()
+        raise KeyboardInterrupt
+
+    try:
+        _on_interrupt(interrupt)
+        from lyra.server import main as serve
+
+        serve(args.home)
+    except (Exception, KeyboardInterrupt, BaseExceptionGroup) as error:  # noqa: BLE001 - told like every error
+        if console.exit_code is None:
+            console.complain(error)
+            return FAILED
+    if console.exit_code is not None:
+        os._exit(console.exit_code)
+    return OK
+
+
 def _folder(text: str) -> Path:
     return Path(os.path.abspath(os.path.expanduser(text)))
 
@@ -372,15 +400,21 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _on_interrupt(handler: Callable[[int, Any], None]) -> None:
+    for name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), handler)
+
+
 def main() -> int:
     for stream in (sys.stdout, sys.stderr):
         if isinstance(stream, io.TextIOWrapper):  # there may be none
             stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     args = _parser().parse_args()
     console = _Console(args.debug)
-    for name in ("SIGINT", "SIGTERM", "SIGBREAK"):
-        if hasattr(signal, name):
-            signal.signal(getattr(signal, name), console.interrupt)
+    if args.command == "serve":
+        return _serve(args, console)
+    _on_interrupt(console.interrupt)
     if args.command == "init":
         return _supervise(console, lambda: _init(args, console), lambda: None)
     from lyra.engine import Engine
