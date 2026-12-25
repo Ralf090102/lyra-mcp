@@ -1,0 +1,112 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main, "v*/build"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  UV_LOCKED: "1"
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - run: uv run mypy
+
+  tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ["3.12", "3.14"]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      UV_PYTHON: ${{ matrix.python }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Tests
+        shell: bash
+        # The v1 tests assert Windows paths, so they run on Windows only. Ticket 11 deletes them and this list.
+        run: |
+          ignore=()
+          if [ "$RUNNER_OS" != "Windows" ]; then
+            for name in executor orion_rerank_stage orion_retrieval_stage pipeline_graph pipeline_runtime_state \
+                        registry stage_base subprocess_adapter wiqas_eval_stage wiqas_rerank_stage \
+                        wiqas_retrieval_stage worker_pool; do
+              ignore+=("--ignore=tests/unit/test_$name.py")
+            done
+          fi
+          uv run pytest -q "${ignore[@]}" || { code=$?; [ "$code" = 5 ] && echo "::notice::no tests selected yet" || exit "$code"; }
+
+  worker-compat:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Worker tests with a Python 3.9 target
+        run: |
+          uv python install 3.9
+          export LYRA_COMPAT_PYTHON="$(uv python find --no-project 3.9)"
+          uv run pytest -q -m worker_compat || { code=$?; [ "$code" = 5 ] && echo "::notice::no worker_compat tests yet" || exit "$code"; }
+
+  frameworks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Tests against real frameworks
+        run: |
+          uv run --group frameworks pytest -q -m frameworks || { code=$?; [ "$code" = 5 ] && echo "::notice::no frameworks tests yet" || exit "$code"; }
+
+  wheel:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uv run python scripts/smoke_wheel.py
+
+  # The one check branch protection needs to name.
+  summary:
+    if: always()
+    needs: [lint, tests, worker-compat, frameworks, wheel]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "$RESULTS"
+          for result in $RESULTS; do [ "$result" = success ] || exit 1; done

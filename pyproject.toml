@@ -1,36 +1,110 @@
 [project]
 name = "lyra-mcp"
-version = "0.1.0"
-description = "Typed pipeline-stage abstraction + MCP tool surface for RAG/agent pipelines"
+version = "0.2.0.dev0"
+description = "An MCP server that runs the stages of any RAG pipeline: retrieve, rerank, generate, evaluate"
+readme = "README.md"
 requires-python = ">=3.12"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Ralf090102" }]
+keywords = ["mcp", "rag", "retrieval", "reranking", "evaluation"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.14",
+]
 dependencies = [
-    "mcp[cli]>=2.1.1",
-    "pydantic>=2",
+    "anyio>=4.9",
+    "mcp>=2.1.1,<3",
+    "pydantic>=2.12,<3",
 ]
 
-[project.optional-dependencies]
-dev = [
-    "pytest>=8",
-]
+[project.urls]
+Repository = "https://github.com/Ralf090102/lyra-mcp"
+Issues = "https://github.com/Ralf090102/lyra-mcp/issues"
 
 [project.scripts]
 lyra-mcp = "lyra.server:main"
 
-[tool.pytest.ini_options]
-markers = [
-    "integration: requires a real WiQAS venv + ingested Chroma collection (opt-in, `pytest -m integration`)",
-]
-addopts = "-m 'not integration'"
-testpaths = ["tests"]
-
-[build-system]
-requires = ["setuptools>=68"]
-build-backend = "setuptools.build_meta"
-
 [dependency-groups]
 dev = [
+    "jsonschema>=4.20",
+    "mypy>=1.18",
     "pytest>=9.1.1",
+    "pytest-timeout>=2.4",
+    "ruff>=0.17,<0.18",
+]
+# Real frameworks for the tests marked `frameworks`; not installed by default.
+frameworks = [
+    "langchain-core>=1",
+    "llama-index-core>=0.14",
+    "numpy>=2",
 ]
 
-[tool.setuptools.packages.find]
-where = ["src"]
+[build-system]
+requires = ["uv_build>=0.12,<0.13"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "lyra"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+timeout = 60
+markers = [
+    "integration: v1 tests that need a real WiQAS or Orion (removed by ticket 11)",
+    "live: needs Orion or WiQAS on this machine; never runs in CI",
+    "frameworks: needs the `frameworks` dependency group",
+    "worker_compat: starts workers with the interpreter named in LYRA_COMPAT_PYTHON",
+]
+addopts = "-m 'not integration and not live'"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+extend-exclude = [
+    # A deliberate syntax error lives here.
+    "tests/fixtures/scan_repos",
+    # v1 code: 09 removes the lines for server.py and mcp_models.py, 11 removes the rest.
+    "src/lyra/core",
+    "src/lyra/adapters",
+    "src/lyra/pipelines",
+    "src/lyra/registry.py",
+    "src/lyra/server.py",
+    "src/lyra/mcp_models.py",
+    "tests/fixtures/fake_runner_echo.py",
+    "tests/integration/test_orion_live_pipeline.py",
+    "tests/integration/test_wiqas_eval_live.py",
+    "tests/integration/test_wiqas_live_pipeline.py",
+    "tests/unit/conftest.py",
+    "tests/unit/test_executor.py",
+    "tests/unit/test_orion_rerank_stage.py",
+    "tests/unit/test_orion_retrieval_stage.py",
+    "tests/unit/test_pipeline_graph.py",
+    "tests/unit/test_pipeline_runtime_state.py",
+    "tests/unit/test_registry.py",
+    "tests/unit/test_stage_base.py",
+    "tests/unit/test_subprocess_adapter.py",
+    "tests/unit/test_wiqas_eval_stage.py",
+    "tests/unit/test_wiqas_rerank_stage.py",
+    "tests/unit/test_wiqas_retrieval_stage.py",
+    "tests/unit/test_worker_pool.py",
+]
+
+[tool.ruff.per-file-target-version]
+# The worker runs under the target's own interpreter, which may be old.
+"src/lyra/worker/*.py" = "py39"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "B", "BLE", "S110", "TRY2", "TRY4"]
+
+[tool.mypy]
+python_version = "3.12"
+files = ["src/lyra", "scripts"]
+exclude = ["src/lyra/(core|adapters|pipelines)/", "src/lyra/(registry|server|mcp_models)\\.py$"]
+disallow_untyped_defs = true
+warn_unused_ignores = true
+warn_redundant_casts = true
