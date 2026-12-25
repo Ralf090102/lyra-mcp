@@ -101,7 +101,8 @@ def _is_number(value: Any) -> bool:
 
 
 def _pick(item: Any, names: tuple[str, ...], wanted: Any, warnings: list[str], field: str) -> Optional[str]:
-    present = [(name, value) for name in names for value in [_one(item, name)] if isinstance(value, wanted)]
+    values = [(name, _one(item, name)) for name in names]
+    present = [(name, value) for name, value in values if value is not _MISSING and isinstance(value, wanted)]
     if not present:
         return None
     (first, value), *others = present
