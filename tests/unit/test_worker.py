@@ -223,10 +223,13 @@ def test_a_child_that_outlives_the_worker_does_not_hold_its_pipes(start: Start, 
 
 
 @FORKS
-def test_a_forked_child_that_exits_does_not_answer(start: Start) -> None:
+@pytest.mark.parametrize(("way", "status"), [("exits", "3"), ("fails", "1"), ("returns", "0")])
+def test_a_forked_child_ends_as_it_would_without_a_worker(start: Start, way: str, status: str) -> None:
+    """It neither answers in the worker's place nor waits for requests, and its parent sees its real exit code."""
     worker = start()
-    for query in ("one", "two"):
-        assert contents(worker.good("call", "noisy:exits_in_a_fork", input={"query": query})) == [query]
+    assert contents(worker.good("call", "noisy:forks", input={"query": way})) == [status]
+    assert ("LookupError: in the child" in worker.errors()) == (way == "fails")
+    assert contents(worker.good("call", "loops:in_a_thread", input={"query": "hi"})) == ["hi"]
 
 
 def test_a_target_can_use_multiprocessing(start: Start) -> None:

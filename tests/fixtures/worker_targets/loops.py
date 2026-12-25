@@ -30,6 +30,11 @@ async def count(query: str) -> list[str]:
     return [str(len(seen))]
 
 
+async def in_a_thread(query: str) -> list[str]:
+    """Needs the loop to be woken from outside."""
+    return await asyncio.get_running_loop().run_in_executor(None, lambda: [query])
+
+
 def runs_its_own(query: str) -> list[str]:
     async def answer() -> list[str]:
         return [query]

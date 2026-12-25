@@ -44,6 +44,7 @@ class Worker:
     def __init__(self) -> None:
         self.shape = load("_lyra_shape", os.path.join(HERE, "shape.py"))
         self.resolve = load("_lyra_resolve", os.path.join(HERE, "resolve.py"))
+        self.process = os.getpid()
         self.kept: Dict[str, Any] = {}  # what the `()` in a call built
         self.loop: Optional[asyncio.AbstractEventLoop] = None
         self.policy: Any = None
@@ -63,9 +64,9 @@ class Worker:
             done = encode(reply)
             log(f"{request['op']} {request['stage']['call']}: ok")
             return done
-        except KeyboardInterrupt:
-            raise
         except BaseException as error:  # noqa: BLE001 - the target's error, `sys.exit()` included, is the answer
+            if isinstance(error, KeyboardInterrupt) or os.getpid() != self.process:
+                raise  # in a child the target forked, it ends the child, whose parent wants to know how
             told = self.error(error)
             log(f"request {reply['id']}: {told['type']} during {told['phase']}")
             return encode({"id": reply["id"], "ok": False, "error": told})
@@ -211,8 +212,7 @@ def main() -> None:
     lines: "queue.SimpleQueue[bytes]" = queue.SimpleQueue()
     threading.Thread(target=read, args=(requests, lines), daemon=True).start()
     line = encode({"ready": True, "python": sys.version.split()[0]})
-    process = os.getpid()
-    while os.getpid() == process:  # a child the target forked may come back here, and must not go on as a worker
+    while os.getpid() == worker.process:  # a child the target forked may come back here, and must not go on
         replies.write(line)
         replies.flush()
         line = worker.answer(lines.get())
