@@ -1,6 +1,6 @@
 # Lyra
 
-Lyra lets Claude, or any other MCP client, run the single stages of a RAG that you already have: retrieve, rerank, generate and evaluate. You describe the RAG in one short config file, and Lyra calls its functions in the RAG's own Python, without a change to its repo and without code of your own. When a function's parameters or its result change later, Lyra tells you which ones.
+Lyra lets Claude, or any other MCP client, run the single stages of a RAG that you already have: retrieve, rerank, generate and evaluate. You describe the RAG in one short config file, and Lyra calls its functions in the RAG's own Python, without a change to its repo. A function that can't be called as it is takes a few lines of Python beside that file. When a function's parameters or its result change later, Lyra tells you which ones.
 
 It is for people who build or debug a RAG together with an AI assistant, and who want it to run one stage, change one parameter and compare, where it would otherwise read the code and guess.
 
