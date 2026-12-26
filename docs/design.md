@@ -8,6 +8,7 @@ Lyra runs the stages of a RAG that somebody else wrote, in that RAG's own Python
 |---|---|
 | `manifest.py` | Reads and checks one TOML file per project. Reports every mistake at once. |
 | `scan.py` | Drafts a manifest from a repo's source. Parses it with `ast` and never imports it. |
+| `git.py` | Finds the user's own git, never one that lies in the target or the current folder. |
 | `lock.py` | What `lyra check` last saw of each stage: parameters, and where in the result each field sits. |
 | `engine.py` | Runs stages and pipelines, checks input before anything starts, compares a target with its lock, and keeps the last 20 results for `documents_from`. The command line and the server call only this. |
 | `runtime/process.py`, `jobs.py` | One worker process per project: starting it, its time limits, and ending its whole process tree. |

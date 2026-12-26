@@ -16,6 +16,7 @@ from typing import Annotated, Any, Literal
 from pydantic import BaseModel, Field, ValidationError
 
 from lyra.errors import LyraError
+from lyra.git import find_git
 from lyra.manifest import Stage
 from lyra.models import Mapping, Param, StageDescription
 
@@ -128,12 +129,13 @@ def differences(entry: StageLock, live: StageDescription) -> list[str]:
 
 def target_commit(root: Path | None) -> str | None:
     """The short commit a target is at, or None when git can't tell."""
-    if root is None:
+    git = find_git(root) if root else None
+    if git is None:
         return None
     environment = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
     try:
         done = subprocess.run(
-            ["git", "-C", str(root), "rev-parse", "--short", "--verify", "HEAD"],
+            [git, "-C", str(root), "rev-parse", "--short", "--verify", "HEAD"],
             env=environment,  # inside a git hook, GIT_DIR would point at another repo
             stdin=subprocess.DEVNULL,
             capture_output=True,
