@@ -1,0 +1,44 @@
+schema = 1
+name = "wiqas"
+root = "C:/path/to/WiQAS"
+hooks = "wiqas_hooks.py"
+
+# The generator builds a retriever and a reranker of its own, about 9 GB with their models. `retrieve` and `rerank` use
+# those same two: WiQASRetriever() and RerankerManager() here would load everything a second time.
+# Loading an Ollama model can push those 9 GB out to the page file. The next call then took 81 s instead of 3, so the
+# stages that use them get more than the usual 60 s.
+[stages.retrieve]
+kind = "retrieve"
+call = "hooks:generator().retriever.query"
+input = { query = "query_text" }
+args = { k = 10, enable_reranking = false, formatted = false }  # formatted = true returns one text
+timeout_s = 300
+
+[stages.rerank]
+kind = "rerank"
+call = "hooks:reranker().rerank_search_results"
+input = { query = "query", documents = "search_results" }
+args = { top_k = 5 }
+timeout_s = 300
+
+# It retrieves by itself, so it takes no documents and is no step of `query`.
+[stages.generate]
+kind = "generate"
+call = "hooks:generate"
+input = { query = "query" }
+timeout_s = 300
+
+[stages.evaluate]
+kind = "evaluate"
+call = "hooks:evaluate"
+input = { answer = "answer", reference = "reference", query = "query", documents = "documents" }
+
+[pipelines.query]
+steps = ["retrieve", "rerank"]
+
+[pipelines.answer_and_score]
+steps = ["generate", "evaluate"]
+
+[check]
+query = "ano ang bayanihan?"
+reference = "Ang bayanihan ay ang tradisyon ng pagtutulungan ng mga Pilipino bilang isang komunidad."
