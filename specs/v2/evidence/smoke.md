@@ -45,5 +45,8 @@ The server process was ended 12 s into a cold `retrieve` on Orion. None of its p
 ## A question
 "What is Drylab 3.0, and when will it launch?", with Lyra's tools and no others: September 2017, at a trade fair in Amsterdam, from `drylab.pdf`, page 3. The answer also said what the passages don't tell.
 
+## The user's own question
+In a session of their own, the user asked "Using lyra, what is drylab 3.0?". Seven calls: `list_projects`, three pipeline runs, `describe_stage`, and two `retrieve` runs with other arguments, one of them refused by Orion for a value it doesn't know. The answer had the launch, the delay and its source, and said what the passages leave out. It also pointed at a weakness of Orion's (a reranker that dropped every passage), which Claude suspected and could not prove. That is what v3 starts from.
+
 ## Found and fixed
 - `list_projects` showed `running` for a project that is only a service, although the service was down, and a session called it. It now shows `none`, and such stages say `over HTTP`. Lyra still can't know whether a service is up, so a client may try it.
