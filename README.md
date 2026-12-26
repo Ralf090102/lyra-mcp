@@ -315,7 +315,7 @@ headers = { Authorization = "Bearer ${SEARCH_TOKEN}" }
 | `has no parameter …` | `input` or `args` names a parameter that the function doesn't have. The message lists those it has. |
 | `no longer has …` | The RAG changed. Correct the manifest and run `lyra check`. |
 | `has changed since its check of …` | A warning: the parameters differ, but the call worked. `lyra check` records the new ones. |
-| `has never been checked, so there is nothing to compare with` | Run `lyra check`, or delete the stage if you don't need it. |
+| `it has never been checked, so there is nothing to compare with` | Run `lyra check`, or delete the stage if you don't need it. |
 | `no … found in the result, a …` | The result has a form that Lyra doesn't know. Give the path under `output`, or return a list of dicts from a hook. If the text shown is an apology, the RAG hid an error: raise it in a hook. |
 | `stopped after running … s. The worker was ended` | Raise `timeout_s`, or `cold_timeout_s` if it was the first call. |
 | `the worker was busy with another call for … s` | Each project runs one call at a time. Try again, or call `stop_project`. |

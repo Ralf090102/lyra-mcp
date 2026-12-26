@@ -9,7 +9,7 @@ Engine(home: Path | None = None, connectors: ConnectorFactory | None = None)   #
 .describe(project, stage, live=False) -> StageView   # from the lock when checked, unless live
 .run_stage(project, stage, input, args=None, documents_from=None, use_lock=True) -> StageRun
 .record_check(project, stage, description, run) -> None   # writes the lock entry; only `lyra check` calls it
-.compare(project, stage, description) -> list[str]        # differences from the lock, in words
+.compare(project, stage, description) -> list[str] | None # differences from the lock, in words; None if never checked
 .run_pipeline(project, pipeline, input, args=None) -> PipelineRun    # args: {step: {name: value}}
 .stop(project) -> bool
 .close() -> None                                      # stops every connector in parallel, within 10 s, twice is fine

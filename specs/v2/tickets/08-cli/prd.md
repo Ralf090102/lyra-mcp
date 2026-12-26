@@ -12,7 +12,7 @@
   - A stage that passes is written to the lock. A failed stage leaves its old lock entry alone.
   - A retrieve that returns no documents fails: "the check query found nothing; choose one your data answers".
   - The placeholder query from `init` (`lyra.scan.PLACEHOLDER_QUERY`) is refused.
-  - `--signatures` compares signatures with the lock and calls nothing: a changed or missing parameter fails. This is the quick check to run after a target changes; it still imports the target and builds the object.
+  - `--signatures` compares signatures with the lock and calls nothing: a changed or missing parameter fails. A stage that was never checked is skipped, unless it can't be loaded; a lock that can't be read fails. This is the quick check to run after a target changes; it still imports the target and builds the object.
   - Workers are stopped at the end.
   - Exit codes: 0 all passed or skipped, 1 a stage failed, 2 a usage or manifest error.
 - **`lyra serve`** calls `lyra.server.main(home)`. `lyra-mcp` stays as a second name for it, so existing registrations keep working.

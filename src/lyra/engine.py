@@ -307,12 +307,12 @@ class Engine:
             if project in self._known:  # a second write can leave the file's time and size as they were
                 self._known[project] = replace(self._known[project], lock_stamp=_UNREAD)
 
-    def compare(self, project: str, stage: str, description: StageDescription) -> list[str]:
-        """How the signature differs from the locked one, in words. A stage without a lock entry differs."""
+    def compare(self, project: str, stage: str, description: StageDescription) -> list[str] | None:
+        """How the signature differs from the locked one, in words. None if the stage has never been checked."""
         with self._using(project) as target:
             entry = target.entries.get(target.stage(stage).name)
             if entry is None:
-                return [target.lock_problem or "it has never been checked, so there is nothing to compare with"]
+                return [target.lock_problem] if target.lock_problem else None
             return differences(entry, description)
 
     def stop(self, project: str) -> bool:
