@@ -93,3 +93,5 @@ A fresh critic returned 36 points; the surprising ones were checked against the 
 - 2026-12-25 (11): it also untracks `.mcp.json`, whose machine paths its own check forbids, and drops the v1 list from `ci.yml`; neither was on its list.
 - 2026-12-26 (10): all of WiQAS's stages use the retriever and reranker that its generator builds, and three of them get 300 s. With objects of their own, the models loaded twice and `lyra check` ran out of memory.
 - 2026-12-26 (11): the README's first paragraph no longer promises "without code of your own", since both real generators needed a hook.
+- 2026-12-26 (09): `list_projects` shows `worker: none` for a project whose stages all have a `url`, and marks such stages `over HTTP`. Found in 12.
+- 2026-12-26 (12): the entry of v1 isn't removed by hand; the merge into `main` removes the file that holds it.

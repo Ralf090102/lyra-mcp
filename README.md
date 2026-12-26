@@ -244,6 +244,8 @@ A path is `.` for the value itself, or names and list positions joined by dots, 
 | `answer` | For an evaluate stage, when no generate stage gives one. |
 | `reference` | The right answer, for an evaluate stage that compares with one. |
 
+`lyra check` hands results on, so each stage is tried on real input: the documents of the retrieve stage go to every stage that takes documents, and the answer of the generate stage goes to evaluate.
+
 ## Hooks
 
 Some functions can't be called from a manifest: the constructor needs a config, the module is in a folder that can't be imported by name, or the function returns an error text where it should raise. For those, write a function in a Python file beside the manifest. It runs in the RAG's own Python and can import what the RAG can.
@@ -260,6 +262,8 @@ def generate(query, documents=None, style="plain"):
     passages = [document["content"] for document in documents or []]
     return generator.generate(query, passages, style=style)
 ```
+
+`documents` arrive as a list of dicts with `id`, `content`, `score` (it can be `None`) and `metadata`, whatever the RAG's own document class looks like.
 
 In the manifest, name the file above the first `[...]` line, and call the function as `hooks:<name>`:
 
@@ -292,6 +296,7 @@ headers = { Authorization = "Bearer ${SEARCH_TOKEN}" }
 - Lyra sends a `POST` with a JSON object, here `{"q": "...", "limit": 5}`, and reads JSON back.
 - `${NAME}` in a header is read from the environment when the call is made. Header values are kept out of results and errors.
 - Redirects aren't followed, so a token can't end up at another host. A failed request isn't sent again.
+- `list_projects` shows `worker: none` for a project with such stages only. Lyra doesn't know whether the service is up until it is called.
 - A service doesn't say which parameters it takes, so `describe_stage` lists none, and `lyra check --signatures` skips it.
 
 ## Troubleshooting

@@ -15,6 +15,7 @@ The reason to use Lyra: answer "is this config better?" with numbers.
 - Streaming answers. Why: a tool result arrives whole anyway.
 - Keeping a target's own document objects between stages (for rerankers that refuse plain dicts). Why: a three-line hook covers it.
 - Connectors for command-line tools and for other MCP servers.
+- Results that name the arguments they ran with. Why: found in the smoke run; Claude got two documents where it expected five and suspected a leftover argument, while the target had dropped the low scores.
 - Publishing to PyPI. Why: the user decides after v2 has been used for a while.
 
 - `lyra init` recognising `src` layouts. Why: no current target needs it.
@@ -29,6 +30,9 @@ Found in ticket 10 on Orion and WiQAS. `retrieve` and `rerank` were right as dra
 - **Errors returned as an answer, on both.** Orion apologises and sets `metadata.error`, WiQAS returns `[Error: ...`. Nothing in the source's signatures shows it, so it belongs in the guide for wrapping a RAG, not in the draft.
 - **`evaluate` for WiQAS.** Its scorer lies in a folder that no import can name. The draft lists those files, and more can't be had without running them.
 - The arguments, the check's question and its reference: only the user knows them.
+
+Found in ticket 12 by an agent that wrapped a public RAG with only the README:
+- **No stage found.** That RAG builds its retriever and generator from parts, so `lyra init` only said "no stage was found". It could name the classes it saw and why each was left out, and draft the hooks file.
 
 ## Dropped from the old project note (2026-12-25)
 - Re-measuring the worker speedup: it was for client claims that are no longer planned.
