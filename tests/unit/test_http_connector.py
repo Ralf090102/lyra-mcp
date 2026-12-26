@@ -172,6 +172,12 @@ def test_a_stage_is_cold_until_a_call_of_it_succeeds(service: Service) -> None:
     assert [run(search, connector).cold, run(search, connector).cold, run(other, connector).cold] == [True, False, True]
 
 
+def test_a_stage_with_a_new_address_is_cold_again(service: Service, start: Callable[[], Service]) -> None:
+    """The connector outlives an edit of the manifest, and the other service still has its models to load."""
+    connector, other = connect(), start()
+    assert [run(stage(url), connector).cold for url in (service.url, other.url, service.url)] == [True, True, False]
+
+
 # --- failures -------------------------------------------------------------------------------------------------
 
 
