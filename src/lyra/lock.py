@@ -1,0 +1,147 @@
+"""What `lyra check` last saw of each stage: `<home>/locks/<project>.json`. It holds no document text and no query."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import subprocess
+import tempfile
+import time
+from collections.abc import Callable
+from datetime import datetime
+from pathlib import Path
+from typing import Annotated, Any, Literal
+
+from pydantic import BaseModel, Field, ValidationError
+
+from lyra.errors import LyraError
+from lyra.git import find_git
+from lyra.manifest import Stage
+from lyra.models import Mapping, Param, StageDescription
+
+LockStatus = Literal["unchecked", "stale", "checked"]
+
+
+class Sample(BaseModel):
+    seconds: float
+    documents: int | None = None
+
+
+class StageLock(BaseModel):
+    checked_at: datetime
+    target_commit: str | None = None
+    definition: str
+    args: dict[str, Any]  # what the check passed; not part of the definition
+    params: list[Param]
+    accepts_extra: bool
+    mapping: Mapping
+    sample: Sample
+
+
+class _File(BaseModel):
+    schema_: Annotated[Literal[1], Field(alias="schema")]
+    stages: dict[str, StageLock]
+
+
+def _patiently[T](action: Callable[[], T], seconds: float) -> T:
+    """Windows refuses to open or replace a file while another process has it open or is replacing it."""
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            return action()
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.02)
+
+
+def read_lock(path: Path) -> dict[str, StageLock]:
+    """The entries by stage; none without a file. OSError: it can't be read. ValueError: it makes no sense."""
+    try:
+        text = _patiently(path.read_bytes, 0.3)
+    except FileNotFoundError:
+        return {}
+    try:
+        return _File.model_validate_json(text).stages
+    except ValidationError as error:
+        first = error.errors()[0]
+        where = ".".join(map(str, first["loc"]))
+        raise ValueError(f"{where}: {first['msg']}" if where else first["msg"]) from error
+
+
+def write_entry(path: Path, stage: str, entry: StageLock) -> None:
+    """Put one stage's entry into the file, which other processes always see whole.
+
+    When two processes write entries of one project at the same moment, the last one wins and the other's is lost.
+    """
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            entries = read_lock(path)
+        except ValueError:
+            entries = {}  # nothing in it can be kept
+        stages = {name: seen.model_dump(mode="json") for name, seen in {**entries, stage: entry}.items()}
+        text = json.dumps({"schema": 1, "stages": stages}, indent=2, ensure_ascii=False)
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=path.stem, suffix=".tmp", delete=False) as file:
+            file.write(text.encode("utf-8"))
+        try:
+            _patiently(lambda: os.replace(file.name, path), 2.0)
+        except OSError:
+            os.unlink(file.name)
+            raise
+    except OSError as error:
+        raise LyraError(f"the lock {path} can't be written: {error}") from error
+
+
+def definition(stage: Stage, hooks: bytes) -> str:
+    """Changes when what the check proved may no longer hold: the target, or how its input and output are read."""
+    what = stage.model_dump(include={"kind", "call", "url", "input", "output"})
+    digest = hashlib.sha256(json.dumps(what, sort_keys=True).encode("utf-8"))
+    if stage.uses_hooks:
+        digest.update(hooks)
+    return digest.hexdigest()[:16]
+
+
+def differences(entry: StageLock, live: StageDescription) -> list[str]:
+    """How the target's signature differs from the locked one, one line per parameter."""
+    before = {param.name: param for param in entry.params}
+    now = {param.name: param for param in live.params}
+    lines = [f"`{name}` is gone" for name in before if name not in now]
+    for name, param in now.items():
+        old = before.get(name)
+        if old is None:
+            lines.append(f"`{name}` is new{' and required' if param.required else ''}")
+            continue
+        changes = []
+        if old.required != param.required:
+            changes.append("is now required" if param.required else "is no longer required")
+        elif old.default != param.default:
+            changes.append(f"has default {param.default!r}, was {old.default!r}")
+        if old.type != param.type:
+            changes.append(f"has type {param.type}, was {old.type}")
+        if changes:
+            lines.append(f"`{name}` {' and '.join(changes)}")
+    if entry.accepts_extra != live.accepts_extra:
+        lines.append(f"it {'now takes' if live.accepts_extra else 'no longer takes'} arguments under any name")
+    return lines
+
+
+def target_commit(root: Path | None) -> str | None:
+    """The short commit a target is at, or None when git can't tell."""
+    git = find_git(root) if root else None
+    if git is None:
+        return None
+    environment = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+    try:
+        done = subprocess.run(
+            [git, "-C", str(root), "rev-parse", "--short", "--verify", "HEAD"],
+            env=environment,  # inside a git hook, GIT_DIR would point at another repo
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return done.stdout.strip() if done.returncode == 0 else None

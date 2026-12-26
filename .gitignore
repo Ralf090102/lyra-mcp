@@ -13,3 +13,6 @@ build/
 # portable as-is (absolute paths to this machine's uv.exe and repo
 # checkouts). See .mcp.json.example for the shape.
 .mcp.json
+
+# Build worktrees
+.claude/

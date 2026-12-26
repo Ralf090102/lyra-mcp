@@ -1,0 +1,12 @@
+# Orion as a service: start it with `python -m backend.app` in its own folder. `lyra check orion` doesn't need it.
+schema = 1
+name = "orion-api"
+
+[stages.search]
+kind = "retrieve"
+url = "http://localhost:8000/api/query"
+input = { query = "query" }
+args = { k = 5, enable_reranking = false }
+
+[check]
+query = "What is Drylab 3.0 and when will it launch?"

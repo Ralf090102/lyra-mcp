@@ -1,0 +1,28 @@
+schema = 1
+name = "orion"
+root = "C:/path/to/Orion"
+hooks = "orion_hooks.py"
+
+[stages.retrieve]
+kind = "retrieve"
+call = "src.retrieval.retriever:OrionRetriever().query"
+input = { query = "query_text" }
+args = { k = 5, enable_reranking = false }  # the next stage reranks
+
+[stages.rerank]
+kind = "rerank"
+call = "src.retrieval.reranker:RerankerManager().rerank_search_results"
+input = { query = "query", documents = "search_results" }
+args = { top_k = 3 }
+
+# It retrieves by itself, so it takes no documents and is no step of `query`.
+[stages.generate]
+kind = "generate"
+call = "hooks:generate"
+input = { query = "query" }
+
+[pipelines.query]
+steps = ["retrieve", "rerank"]
+
+[check]
+query = "What is Drylab 3.0 and when will it launch?"
