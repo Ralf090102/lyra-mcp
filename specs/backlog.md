@@ -1,11 +1,13 @@
 # Backlog
 
-## v3 candidate: measure
-The reason to use Lyra: answer "is this config better?" with numbers.
-- Golden question sets per project (`~/.lyra/golden/<project>.jsonl`: query, relevant document ids or a text the right document contains).
-- `compare`: several argument sets over one golden set, in one call, one table back.
-- Retrieval metrics without an LLM: hit@k, MRR, nDCG, with confidence intervals.
-- A regression gate: fail when a target's scores drop against a saved run.
+## Deferred from v3
+- Questions that need several passages, and nDCG. Why: one question per passage says the same with less to explain.
+- Document ids or file names as the right answer. Why: they change with every re-chunking.
+- Judging answers with a language model. Why: a target's own `evaluate` covers it, and a judge has to be measured first.
+- Repeated runs for stages that don't give the same result twice (generation). Why: retrieval does, and v3 is about retrieval.
+- Choosing the best of many settings by itself. Why: it needs far more questions than anybody has written yet.
+- A held-out part of a question set that Lyra keeps apart. Why: `docs/measuring.md` says how to do it by hand; build it if people don't.
+- A history of saved results.
 
 ## Deferred from v2
 - Branching pipelines (two retrievers fused, conditional steps). Why: both real pipelines are straight lines; a hook can fuse two retrievers today.
@@ -15,7 +17,6 @@ The reason to use Lyra: answer "is this config better?" with numbers.
 - Streaming answers. Why: a tool result arrives whole anyway.
 - Keeping a target's own document objects between stages (for rerankers that refuse plain dicts). Why: a three-line hook covers it.
 - Connectors for command-line tools and for other MCP servers.
-- Results that name the arguments they ran with. Why: found in the smoke run; Claude got two documents where it expected five and suspected a leftover argument, while the target had dropped the low scores.
 - Publishing to PyPI. Why: the user decides after v2 has been used for a while.
 
 - `lyra init` recognising `src` layouts. Why: no current target needs it.

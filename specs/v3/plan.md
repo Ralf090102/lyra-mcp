@@ -1,0 +1,67 @@
+---
+version: 3
+status: planning
+build: sequential
+---
+
+# Lyra v3: say whether a change made a RAG better
+
+## Goal
+Run a project's own questions under several settings, and be told which setting finds the right passages more often, which step loses them, and when there are too few questions to say.
+
+## Why now
+- In the user's first real question through Lyra, Claude got a poor result, tried seven calls by hand, and ended with "the cutoff looks too strict, but I haven't checked". Lyra could run every stage and had no way to answer that.
+- A spike on 2026-12-26 (`evidence/spike.md`) answered it in under two minutes with 24 questions. It also refuted the first guess, which came from reading the target's code.
+- The same spike shows what a measuring tool gets wrong when it is naive. The best setting won three questions and lost none, which is no proof at 24 questions (p = 0.25). And removing the cutoff looked like a clear gain until questions without an answer were added: then it returned passages for all 12 of them.
+
+## In scope
+1. **Question sets:** one TOML file per project. A question names a quote that the right passage contains, or says that nothing in the data answers it.
+2. **Variants:** named settings in the manifest: other arguments, other steps, other environment variables.
+3. **Comparison:** found, silent, rank and scores per variant; where each lost passage was lost; a verdict per variant and measure, which may be "can't tell".
+4. **Saved results:** compare the RAG as it is now with how it was before a change to its code or its index.
+5. **`lyra compare`**, with an exit code for scripts and CI.
+6. **Two MCP tools:** `compare` and `add_questions`.
+7. **Results that explain themselves:** the arguments used, how many documents a step was given, the function's own docstring, shorter errors.
+8. **A real run on Orion** with at least 80 questions, checked against a script that doesn't use Lyra.
+
+## Non-goals
+- Finding the best setting by itself. The caller names the variants.
+- Judging answers with a language model. A target's own `evaluate` stage gives scores, and Lyra compares those.
+- Writing questions inside Lyra. Claude or the user writes them; `docs/measuring.md` says how.
+- Ingestion. Another chunk size is measured by saving a result, ingesting again by hand, and comparing.
+- Charts, web pages, PyPI.
+
+## Decisions
+- **A passage is right by what it says, not by its id.** Ids change with every re-chunking, which is one of the changes worth measuring. Beat: lists of document ids.
+- **Only letters and digits count when a quote is looked up.** Orion's index holds "in formation" for "information", and PDF text breaks words at line ends. Beat: ignoring white space only.
+- **Questions without an answer are part of the set.** Without them, every setting that returns more looks better.
+- **Found and silent are reported side by side, never as one number.** How much a wrong passage costs is the user's call.
+- **A verdict needs p ≤ 0.05 in an exact paired test**, for each measure on its own, corrected for the number of variants in the call (Holm). Otherwise it is `can't tell`. So a setting that changes nothing is called better or worse in at most 5% of calls per measure, and more often for somebody who looks at many measures or calls again and again. The docs say so. Beat: a bare table, from which a reader picks the highest number.
+- **Environment variables come from the manifest only.** A tool call names a variant and never sets a variable (v2's rule on what a call may choose).
+- **A comparison has the project to itself,** and a project has one Python process at a time within one Lyra. A variant with its own environment needs a new process; the old one ends first. WiQAS fills 9 GB, so two at once would end in a crash. Beat: variants in parallel, and other calls in between.
+- **An error counts for neither side.** Beat: counting it as not found, which would make a baseline that timed out prove a variant better.
+- **A tool call can't replace a saved result.** Only the command line can.
+- **No text of a document and no question in saved results.** They hold hashes, ranks, counts and times, as v2's lock does.
+
+## Outside checks
+- **Metrics (10):** a script that imports nothing from Lyra calls Orion directly and gets the same found, silent and ranks.
+- **Statistics (03):** the p-values equal SciPy's, and 2,000 comparisons of a setting that changes nothing, on one measure, give "better" or "worse" in at most 5%.
+- **Use (10):** a new Claude session, asked whether a setting is better, runs a comparison and claims no more than the verdict says.
+
+## Terms
+Those of v2, and:
+- **Question set:** a project's questions, each with its quotes.
+- **Quote:** words from the passage that answers a question. A document that contains one of the question's quotes is a **right** document.
+- **Document step:** a step of kind `retrieve` or `rerank`.
+- **Found:** the last document step returned a right document.
+- **Silent:** for a question without an answer, that step returned nothing.
+- **Won, lost:** right under one row and not under the other.
+- **Baseline:** the pipeline with the manifest's own arguments and environment.
+- **Variant:** a named change to the baseline.
+- **Verdict:** `better`, `worse` or `can't tell`, against the baseline.
+
+## Spec review (2026-12-26)
+A fresh critic returned 30 points, 21 of them important, several with a simulation or a line of code. The surprising ones were checked. All were taken. Those that changed the design: a comparison has the project to itself (04); errors leave the pairs (05); a tool call can't replace a saved result, and saving loads the code anew (06, 08); at most one question per passage (09); the real run confirms one setting chosen before it (10).
+
+## Amendments
+None yet.

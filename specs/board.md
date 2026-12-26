@@ -1,6 +1,21 @@
 # Board
 
-## v2: building (orchestrated)
+## v3: planning (sequential)
+
+| Ticket | Status | Depends on | Wave | Account | Evidence |
+|---|---|---|---|---|---|
+| 01-clearer-results | ready | none | 1 | any | |
+| 02-question-sets | ready | 01 | 2 | any | |
+| 03-statistics | ready | none | 1 | any | |
+| 04-variants | ready | 01 | 2 | any | |
+| 05-comparison | ready | 02, 03, 04 | 3 | any | |
+| 06-saved-results | ready | 05 | 4 | any | |
+| 07-command-line | ready | 06 | 5 | any | |
+| 08-mcp-tools | ready | 07 | 6 | any | |
+| 09-docs | ready | 08 | 7 | any | |
+| 10-real-run | ready | 09 | 8 | owner | |
+
+## v2: done (orchestrated)
 
 | Ticket | Status | Depends on | Wave | Account | Evidence |
 |---|---|---|---|---|---|
@@ -15,7 +30,7 @@
 | 09-server | done | 04, 06, 07 | 5 | any | CI run 51779555002 (`0626eca`) green on both systems, all ten jobs. On the merged tree here: 720 tests pass, the wheel serves its five tools, 83 worker tests pass on Python 3.9. D1 on v1's server: only `Error executing tool run_stage`. Of the review's 51 deliberate breaks 41 were noticed; tests added for the ones a client would meet. Known limit: a client that closes stdin and keeps stdout open without reading keeps the server process, not the worker. orchestrated · opus · 1 round · pass · 0 conflicts |
 | 10-real-projects | done | 08, 09 | 6 | owner | On the merged tree (`0a201e3`): CI run 51892302757 green on both systems; 755 tests pass here, 83 worker tests on Python 3.9. `lyra check orion` 3 ok (0.7989, then 8.853), `lyra check wiqas` 4 ok (0.5892, then 0.98; `answer_similarity` 0.87), both as v1 recorded. The oracle: `the same` on both, and exit 1 with `k` changed. `orion-api`: exit 0, and the same three texts and scores as `retrieve`. A model that isn't installed: exit 1 on both, with the target's own text. The live tests: 3 passed (Orion), 4 passed (WiQAS). Manifests and hooks have at most 32 lines, `src/` is untouched, and both repos are as they were. Known limits: WiQAS needs about 10 GB of free memory, more than the 8 in the ticket, and Google Translate can change what it finds. inline · opus · 0 rounds · pass · 0 conflicts |
 | 11-cutover | done | 10 | 7 | any | CI run 51892802463 (`aa409c5`) green on both systems. Here: 686 tests pass, the same v2 tests as before v1's were deleted; `may_touch.py` exit 0; the search for v1's names and machine paths finds nothing. Every README command was run as written in a fresh clone with its own `LYRA_HOME`, and the output matched. An agent that saw only the README's first screen said what the tool does and for whom. Prepared on the second account, finished on the owner's. inline · opus · 0 rounds · pass · 0 conflicts |
-| 12-smoke-run | done | 11 | 8 | owner | All of Claude's checks pass, each with its calls and results in `specs/v2/evidence/smoke.md`; CI run 51894924941 (`d7518c0`) green. **Open, for the user:** one real question to Claude through Lyra, and whether the answer was useful. inline · opus · 0 rounds · pass · 0 conflicts |
+| 12-smoke-run | done | 11 | 8 | owner | All of Claude's checks pass, each with its calls and results in `specs/v2/evidence/smoke.md`; CI run 51894924941 (`d7518c0`) green. The user asked a question of their own in a new session (`smoke.md`, "The user's own question"). inline · opus · 0 rounds · pass · 0 conflicts |
 
 **Review of the whole version** (`dbc65b7..d7518c0`, high): ten findings, seven of them important. All ten are fixed, each with a test that failed before, and so are two more that generated results found in `shape.py`. On `57909e4`: CI run 51896683797 green, all ten jobs; 707 tests pass here, 83 worker tests on Python 3.9, 4 with real frameworks. All of ten deliberate breaks in `shape.py` were noticed; 147,000 generated results gave no counterexample. `lyra check orion` with the installed wheel: 3 ok, with the same scores and mappings as before. `lyra check wiqas` wasn't run again after the review.
 
