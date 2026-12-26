@@ -31,6 +31,9 @@ Found in ticket 10 on Orion and WiQAS. `retrieve` and `rerank` were right as dra
 - **`evaluate` for WiQAS.** Its scorer lies in a folder that no import can name. The draft lists those files, and more can't be had without running them.
 - The arguments, the check's question and its reference: only the user knows them.
 
+Found in ticket 12 by an agent that wrapped a public RAG with only the README:
+- **No stage found.** That RAG builds its retriever and generator from parts, so `lyra init` only said "no stage was found". It could name the classes it saw and why each was left out, and draft the hooks file.
+
 ## Dropped from the old project note (2026-12-25)
 - Re-measuring the worker speedup: it was for client claims that are no longer planned.
 - Moving `eval_runner.py`'s Ollama setup: the runner goes away, and a hook decides for itself.
