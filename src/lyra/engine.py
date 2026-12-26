@@ -365,8 +365,10 @@ class Engine:
                     f"{'; '.join(changes)}. `lyra check {target.name}` records it as it is now"
                 )
             mapping = entry.mapping.model_copy(update=stage.output.model_dump(exclude_none=True))
+        # From an empty list the check couldn't tell where a document keeps its fields.
+        detect = entry is None or entry.sample.documents == 0
         try:
-            output = self._connector(target, stage).call(stage, input, args, mapping, detect=entry is None)
+            output = self._connector(target, stage).call(stage, input, args, mapping, detect)
         except ShapeError as error:
             if entry is None:
                 raise
