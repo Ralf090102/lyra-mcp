@@ -94,7 +94,7 @@ claude mcp add --scope user lyra -- lyra serve
 
 Start a new session and ask: "Which RAG projects can Lyra run?" If the server doesn't start, give the full path of `lyra` in that command. `uv tool dir --bin` prints the folder it is in.
 
-After you pull changes into the RAG, `lyra check --signatures` compares each function's parameters with those of the last check and calls nothing. More on choosing functions and questions is in [docs/wrapping-a-rag.md](docs/wrapping-a-rag.md).
+After you pull changes into the RAG, `lyra check --signatures` compares each function's parameters with those of the last check and calls nothing. More on choosing functions and questions is in [docs/wrapping-a-rag.md](docs/wrapping-a-rag.md). The folder [examples](examples) has the manifests and hooks of two real projects.
 
 ## The tools
 
