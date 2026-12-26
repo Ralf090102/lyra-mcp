@@ -1,6 +1,6 @@
 ---
 version: 2
-status: building
+status: done
 build: orchestrated
 ---
 
