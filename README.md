@@ -327,7 +327,7 @@ headers = { Authorization = "Bearer ${SEARCH_TOKEN}" }
 
 - **A manifest and its hooks run code as you**, like any script that you start. Read those that somebody else wrote before you use them.
 - **A tool call can't choose what is run.** The interpreter, folder, function, address and headers come from the manifest only. A call gives input, and values for parameters that the function has.
-- **`lyra init` runs none of the RAG's code.** `lyra check`, `run_stage` and `run_pipeline` do.
+- **`lyra init` runs none of the RAG's code.** `lyra check`, `run_stage` and `run_pipeline` do. `describe_stage` imports it for a stage that isn't `checked`.
 - **Lyra can't know what a function does.** If one writes or deletes something, so does a stage that calls it. Wrap functions that only read.
 - **Lyra stores no documents and no questions**, apart from what you write under `[check]`. Results stay in memory until the server ends.
 

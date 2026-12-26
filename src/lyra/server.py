@@ -29,6 +29,7 @@ in its project's own Python. Start with `list_projects`: the other tools take th
 
 READS = ToolAnnotations(read_only_hint=True, idempotent_hint=True)
 RUNS = ToolAnnotations(read_only_hint=False)  # Lyra can't know what a target does
+LOADS = ToolAnnotations(read_only_hint=False, idempotent_hint=True)  # nor what importing it does
 STOPS = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=False)
 
 MaxChars = Annotated[
@@ -84,7 +85,7 @@ def build(engine: Engine) -> MCPServer:
 
         return await _ask(look)
 
-    @server.tool(annotations=READS)
+    @server.tool(annotations=LOADS)
     async def describe_stage(project: str, stage: str) -> StageInfo:
         """What a stage runs and which parameters `args` can set. Look here before tuning a stage.
 
