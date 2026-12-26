@@ -45,6 +45,25 @@ def generate(query):
 
 Hooks run inside the target's own Python, so they can import what the target can. They can't import Lyra.
 
+**Load the models once.** All Python stages of a project run in one process, and stages whose `call` starts with the same `pkg.mod:Class()` share that object. Lyra can't see what an object builds inside itself, though. If the generator has a retriever of its own, a `retrieve` stage that calls `Retriever()` loads the embedding model a second time. With large models that alone can use up the memory. Build the generator once in the hooks file, and let the other stages use its parts:
+
+```python
+from functools import lru_cache
+
+from app.answer import Generator
+
+
+@lru_cache(maxsize=None)
+def generator():
+    return Generator(model="mistral:latest")
+```
+
+```toml
+[stages.retrieve]
+kind = "retrieve"
+call = "hooks:generator().retriever.query"
+```
+
 ## 4. Choose a question that the data answers
 
 Put it in `[check]`. A question that you make up may find nothing, and an empty result proves nothing: `lyra check` fails on it. Look at the documents that were ingested, and ask about one of them.
@@ -62,6 +81,8 @@ lyra check my-rag
 Read the first document it prints for each stage. A check can pass while the wrong field is read: an `id` that is really a file name, or a `score` that is really a distance. If a field is wrong, set its path under `[stages.<name>.output]`.
 
 The first call loads the target's models and may take minutes. If it needs more than five, raise `cold_timeout_s`. Use the seconds that `lyra check` prints and leave room.
+
+A later call can be slow too. When memory is short, loading another model, for example in Ollama, pushes the target's models out to the page file, and the next call reads them back. In one project that call took 81 seconds instead of 3. Raise `timeout_s` for the stages that use large models, since a call that runs out of time ends the worker and the models have to load again.
 
 ## 7. Check again when the target changes
 
