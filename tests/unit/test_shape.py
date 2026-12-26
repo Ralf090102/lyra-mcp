@@ -5,11 +5,14 @@ from __future__ import annotations
 import json
 import math
 import os
+import random
 import subprocess
 import sys
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from decimal import Decimal
+from itertools import product
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -216,6 +219,12 @@ def test_odd_values_in_optional_fields_do_not_fail() -> None:
     assert any("score" in warning and "2 of 2" in warning for warning in warnings)
 
 
+def test_a_field_that_the_first_document_lacks_is_found_in_a_later_one() -> None:
+    first, second = read("retrieve", [{"content": "cats purr", "metadata": None}, B])["documents"]
+    assert second == B
+    assert (first["score"], first["metadata"]) == (None, {}) and len(first["id"]) == 16
+
+
 def test_an_unset_score_means_the_target_has_none() -> None:
     data, warnings = apply("retrieve", [A], {"documents": ".", "content": "content", "id": "id"})
     assert data["documents"][0]["score"] is None and warnings == []
@@ -361,6 +370,75 @@ def test_a_set_of_strings_comes_out_in_one_order() -> None:
 def test_json_safe_text_of_an_object_is_the_same_twice() -> None:
     """A default like `object()` is stored in the lock; its memory address must not look like a change."""
     assert to_json_safe(object()) == to_json_safe(object())
+
+
+WRAPPINGS: list[Callable[[list[Any]], Any]] = [
+    lambda found: found,
+    lambda found: (found, {"total": 1.2}),
+    lambda found: {"tags": ["x"], "errors": [], "facets": [{"name": "a"}], "anything": found},
+    lambda found: SimpleNamespace(took=3, warnings=[], anything=found),
+    lambda found: {"status": "ok", "outer": {"next": None, "anything": found}},
+]
+FORMS: list[Callable[[dict[str, Any], float], Any]] = [
+    lambda fields, score: {**fields, "score": score},
+    lambda fields, score: SimpleNamespace(**fields, score=score),
+    lambda fields, score: (fields, score),
+    lambda fields, score: SimpleNamespace(node=SimpleNamespace(**fields), score=score),
+]
+
+
+@pytest.mark.parametrize("kind", ["retrieve", "rerank", "generate"])
+def test_no_field_is_lost_under_any_known_name_in_any_form(kind: str) -> None:
+    """And what was found once is found again in the same places."""
+    for wrap, form in product(WRAPPINGS, FORMS):
+        for content, id, metadata in product(shape.CONTENT, shape.ID, shape.METADATA):
+            rows = [form({content: d["content"], id: d["id"], metadata: d["metadata"]}, d["score"]) for d in (A, B)]
+            result = {"answer": "yes", "anything": rows} if kind == "generate" else wrap(rows)
+            mapping, _ = detect(kind, result)
+            assert apply(kind, result, mapping)[0]["documents"] == [A, B], (result, mapping)
+            assert detect(kind, result, mapping)[0] == mapping
+
+
+class Unwilling:
+    """Raises whatever it is asked for, as a proxy does whose connection is gone."""
+
+    def __getattr__(self, name: str) -> Any:
+        raise RuntimeError(name)
+
+
+class Endless:
+    """Has every attribute, as a mock does."""
+
+    def __getattr__(self, name: str) -> Any:
+        return Endless()
+
+
+def junk(rng: random.Random, depth: int = 0) -> Any:
+    if depth > 3 or rng.random() < 0.35:
+        values = [None, True, 10**400, math.nan, "", "text", "\ud83d", b"x", Decimal("sNaN"), UUID(int=3), int, len]
+        return rng.choice([*values, Unwilling(), Endless(), Int64(7), {1, "a"}, object()])
+    names = [*shape.CONTENT, *shape.ID, *shape.SCORE, *shape.METADATA, *shape.ANSWER, "results", "node", "scores", 1]
+    items = [junk(rng, depth + 1) for _ in range(rng.randint(0, 4))]
+    form = rng.choice(["dict", "object", "list", "tuple"])
+    if form in ("dict", "object"):
+        fields = {rng.choice(names): item for item in items}
+        return fields if form == "dict" else SimpleNamespace(**{str(name): item for name, item in fields.items()})
+    return items if form == "list" else tuple(items)
+
+
+@pytest.mark.parametrize("kind", list(shape.RETURNS))
+def test_whatever_comes_back_is_read_or_refused_and_always_sendable(kind: str) -> None:
+    for seed in range(2000):
+        result = junk(random.Random(seed))
+        told: Any
+        try:
+            mapping, warnings = detect(kind, result)
+            told = [apply(kind, result, mapping), mapping, warnings]
+        except ShapeMismatch as problem:
+            told = [str(problem), problem.field, problem.path, problem.found]
+        except Exception as error:
+            raise AssertionError(f"seed {seed}: {result!r}") from error
+        json.dumps(told, allow_nan=False, ensure_ascii=False).encode()
 
 
 class Int64:

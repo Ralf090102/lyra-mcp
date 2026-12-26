@@ -129,7 +129,7 @@ def _item_mapping(
     base, score = ".", None
     if isinstance(item, (tuple, list)):
         if len(item) != 2 or not _is_number(_plain_number(item[1])):
-            return None if content is None else {"content": content}
+            return None if content is None else {"content": content, "id": None, "score": None, "metadata": None}
         base, score, item = "0", "1", item[0]
     elif _one(item, "node") is not _MISSING and _one(item, "score") is not _MISSING:
         base, score, item = "node", "score", _one(item, "node")
@@ -154,17 +154,33 @@ def _item_mapping(
     return {**mapping, "content": content, "score": score}
 
 
+def _items_mapping(
+    items: Any, warnings: list[str], kind: str, content: Optional[str]
+) -> Optional[dict[str, Optional[str]]]:
+    """That of the first item, with what it lacks taken from the first one that has it."""
+    mapping = _item_mapping(items[0], warnings, kind, content)
+    if mapping is None:
+        return None
+    for item in items[1:]:
+        unset = [field for field, path in mapping.items() if path is None]
+        if not unset:
+            break
+        other = _item_mapping(item, [], kind, content) or {}
+        mapping.update({field: other.get(field) for field in unset})
+    return mapping
+
+
 def _plain_number(value: Any) -> Any:
     """A numpy or torch scalar, or a database's decimal, as a number."""
     if isinstance(value, decimal.Decimal):
         return math.nan if value.is_nan() else float(value)
-    item = getattr(value, "item", None)
-    if callable(item) and not isinstance(value, dict):
-        try:
-            return item()
-        except Exception:  # noqa: BLE001 - an array of several values, or target code
-            return value
-    return value
+    if isinstance(value, dict):
+        return value
+    try:
+        item = getattr(value, "item", None)
+        return item() if callable(item) else value
+    except Exception:  # noqa: BLE001 - an array of several values, or target code
+        return value
 
 
 def _lists(result: Any) -> Iterator[tuple[str, list[Any]]]:
@@ -193,7 +209,7 @@ def _find_documents(
             strings = strings or (path if telling else None)
         else:
             seen: list[str] = []
-            mapping = _item_mapping(items[0], seen, kind, content)
+            mapping = _items_mapping(items, seen, kind, content)
             if mapping:
                 warnings += seen
                 return {"documents": path, **mapping}
@@ -240,7 +256,7 @@ def detect(
         else:
             items = _get(result, mapping["documents"])
             if isinstance(items, (list, tuple)) and items:
-                found = _item_mapping(items[0], warnings, kind, mapping["content"])
+                found = _items_mapping(items, warnings, kind, mapping["content"])
             elif isinstance(items, (list, tuple)):
                 warnings.append("the document list is empty, so its shape is unproven")
         for field, path in (found or {}).items():
