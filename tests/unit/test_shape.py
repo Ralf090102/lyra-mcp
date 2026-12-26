@@ -119,11 +119,58 @@ def test_an_empty_list_with_a_telling_name_wins() -> None:
     assert detect("retrieve", {"errors": [], "results": []})[0]["documents"] == "results"
 
 
+def test_an_empty_list_under_any_other_name_is_not_the_documents() -> None:
+    """Locked, `errors` would be read as the sources of every later answer."""
+    assert read("generate", {"answer": "Cats purr.", "errors": []}) == {"answer": "Cats purr."}
+    assert read("generate", {"answer": "a", "errors": [], "sources": []}) == {"answer": "a", "documents": []}
+    with pytest.raises(ShapeMismatch, match="no documents found"):
+        read("retrieve", {"status": "failed", "warnings": []})
+
+
 def test_what_is_given_wins_and_the_rest_is_detected() -> None:
     result = {"best": [A], "all": [A, B]}
     mapping, _ = detect("retrieve", result, {"documents": "all"})
     assert mapping["documents"] == "all" and mapping["content"] == "content"
     assert len(read("retrieve", result, {"documents": "all"})["documents"]) == 2
+
+
+@pytest.mark.parametrize("given", [{"content": "body_text"}, {"content": "body_text", "documents": "found"}])
+def test_a_given_content_path_is_enough_for_an_unusual_name(given: dict[str, str]) -> None:
+    result = {
+        "related": [{"text": "not this one"}],
+        "found": [{"body_text": "cats purr", "id": "a", "score": 0.9, "metadata": {"page": 1}}],
+    }
+    assert read("retrieve", result, given) == {"documents": [A]}
+
+
+def test_a_given_content_path_reaches_into_a_pair() -> None:
+    pairs = [({"body_text": "cats purr", "id": "a", "metadata": {"page": 1}}, 0.9)]
+    assert read("retrieve", pairs, {"content": "0.body_text"}) == {"documents": [A]}
+
+
+def test_given_positions_read_a_plain_row() -> None:
+    given = {"id": "0", "content": "1", "score": "2"}
+    (document,) = read("retrieve", [("a", "cats purr", 0.9)], given)["documents"]
+    assert (document["id"], document["content"], document["score"]) == ("a", "cats purr", 0.9)
+
+
+def test_a_wrong_content_path_is_answered_with_the_names_there_are() -> None:
+    with pytest.raises(ShapeMismatch, match=r"content at 'txet' of item 0 is missing") as caught:
+        read("retrieve", [{"text": "cats purr"}], {"content": "txet"})
+    assert caught.value.found == ["text"]
+
+
+def test_a_rerankers_own_score_wins_over_the_retrievers() -> None:
+    both = [{"content": "cats purr", "score": 0.4, "rerank_score": 0.98}]
+    assert read("rerank", both)["documents"][0]["score"] == 0.98
+    assert read("retrieve", both)["documents"][0]["score"] == 0.4
+
+
+def test_a_score_that_holds_no_number_gives_way_to_one_that_does() -> None:
+    mapping, warnings = detect("retrieve", [{"content": "cats purr", "score": None, "similarity": 0.9}])
+    assert mapping["score"] == "similarity" and warnings == []
+    unscored, _ = detect("retrieve", [{"content": "cats purr", "score": None}])
+    assert unscored["score"] == "score"  # a later document may have one
 
 
 def test_two_different_contents_are_reported() -> None:
@@ -316,10 +363,28 @@ def test_json_safe_text_of_an_object_is_the_same_twice() -> None:
     assert to_json_safe(object()) == to_json_safe(object())
 
 
+class Int64:
+    """A number as numpy has it: no `int`, and its value behind `item()`. The real one is tested below."""
+
+    def __init__(self, value: int) -> None:
+        self.value = value
+
+    def item(self) -> int:
+        return self.value
+
+
+def test_an_id_of_an_array_library_is_kept() -> None:
+    (document,) = read("retrieve", [{"content": "cats purr", "id": Int64(7)}])["documents"]
+    assert document["id"] == "7"
+
+
 @pytest.mark.frameworks
 def test_numpy_values() -> None:
     numpy = pytest.importorskip("numpy")
     assert to_json_safe({"a": numpy.float32(0.5), "b": numpy.arange(3)}) == {"a": 0.5, "b": [0, 1, 2]}
+    row = {"content": "cats purr", "id": numpy.int64(7), "score": numpy.float32(0.5)}
+    (document,) = read("retrieve", [row])["documents"]
+    assert (document["id"], document["score"]) == ("7", 0.5)
 
 
 def run_alone(python: str) -> subprocess.CompletedProcess[str]:
