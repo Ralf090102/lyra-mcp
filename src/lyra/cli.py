@@ -312,6 +312,8 @@ class _Check:
             changes = self.engine.compare(self.manifest.name, stage.name, view.description)
         except LyraError as error:
             return self.end("failed", _why(error, self.console.debug))
+        if changes is None:
+            return self.end("skipped", "it has never been checked, so there is nothing to compare with")
         if changes:
             return self.end("failed", "\n".join(changes))
         since = ", though the manifest or its hooks have changed since" if view.status == "stale" else ""

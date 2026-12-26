@@ -86,4 +86,4 @@ A later call can be slow too. When memory is short, loading another model, for e
 
 ## 7. Check again when the target changes
 
-`lyra check --signatures my-rag` compares each function's parameters with what the last check saw, and doesn't call them. Run it after you pull changes. A renamed or removed parameter is reported by name.
+`lyra check --signatures my-rag` compares each function's parameters with what the last check saw, and doesn't call them. Run it after you pull changes. A renamed or removed parameter is reported by name. A stage that was never checked is skipped.

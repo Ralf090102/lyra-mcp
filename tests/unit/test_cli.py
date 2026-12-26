@@ -308,8 +308,6 @@ def test_a_new_result_shape_is_recorded_by_the_next_check(tmp_path: Path, toy: P
 def test_a_changed_signature_is_named_without_a_call(tmp_path: Path, toy: Path) -> None:
     """What happened to Orion: its `query` lost a parameter, and only a failing call told. (D9)"""
     home = make_home(tmp_path, toy)
-    unchecked = lyra(home, "check", "--signatures")
-    assert unchecked.returncode == 1 and unchecked.stdout.count("never been checked") == 4
     assert lyra(home, "check").returncode == 0
     edit(home / "projects" / "toy_hooks.py", ("_generators = {}", "_generators = {}  # by model"))
     same = lyra(home, "check", "--signatures")
@@ -330,6 +328,25 @@ def test_a_changed_signature_is_named_without_a_call(tmp_path: Path, toy: Path) 
     assert lyra(home, "check").returncode == 0
     recorded = lyra(home, "check", "--signatures")
     assert recorded.returncode == 0 and "4 ok" in recorded.stdout
+
+
+def test_signatures_skips_a_stage_without_a_check_and_hides_no_trouble(tmp_path: Path, toy: Path) -> None:
+    home = make_home(tmp_path, toy)
+    assert lyra(home, "check", "--stage", "retrieve").returncode == 0
+    partly = lyra(home, "check", "--signatures")
+    assert partly.returncode == 0 and "1 ok, 3 skipped" in partly.stdout
+    assert partly.stdout.count("SKIPPED: it has never been checked") == 3
+
+    lock = home / "locks" / "toy.json"
+    known = lock.read_bytes()
+    lock.write_text("{", encoding="utf-8")
+    unreadable = lyra(home, "check", "--signatures")
+    assert unreadable.returncode == 1 and "4 failed" in unreadable.stdout and "can't be read" in unreadable.stdout
+
+    lock.write_bytes(known)
+    edit(toy / "toy" / "answer.py", ("def evaluate(", "def evaluated("))
+    gone = lyra(home, "check", "--signatures")  # never checked, and it can't be called any more
+    assert gone.returncode == 1 and "1 ok, 2 skipped, 1 failed" in gone.stdout
 
 
 def test_a_failed_stage_keeps_its_old_entry_and_supplies_nothing(tmp_path: Path, toy: Path) -> None:

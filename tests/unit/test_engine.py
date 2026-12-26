@@ -501,8 +501,7 @@ def test_a_wrong_shape_names_the_args_that_differ_from_the_check(home: Path) -> 
 def test_compare_tells_the_differences_from_the_lock_in_words(home: Path, live: Callable[..., Any]) -> None:
     engine = Engine(home, Fakes(retrieve=live))
     description = engine.describe("toy", "retrieve", live=True).description
-    (never,) = engine.compare("toy", "retrieve", description)
-    assert "never been checked" in never
+    assert engine.compare("toy", "retrieve", description) is None  # it has never been checked
     check(home, "retrieve")
     expected = [] if live is retrieve else ["`formatted` is gone"]
     assert engine.compare("toy", "retrieve", description) == expected
