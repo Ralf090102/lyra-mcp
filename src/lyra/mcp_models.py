@@ -30,7 +30,10 @@ class _Model(BaseModel):
 
 class ProjectInfo(_Model):
     name: str
-    worker: State = Field(description="the project's process: `busy` while a call runs")
+    worker: State | Literal["none"] = Field(
+        description="the project's process: `busy` while a call runs, `none` if every stage asks a service, which Lyra "
+        "doesn't start and hasn't looked at"
+    )
     stages: list[str] = Field(default=[], exclude_if=_empty, description="`name: kind (lock status)`")
     pipelines: list[str] = Field(default=[], exclude_if=_empty, description="`name: steps (input it takes)`")
     problems: list[str] = Field(
@@ -43,7 +46,10 @@ class ProjectInfo(_Model):
         info = cls(name=project.name, worker=project.state, problems=project.problems, warnings=project.warnings)
         if project.manifest:
             stages, pipelines = project.manifest.stages, project.manifest.pipelines
-            info.stages = [f"{name}: {stage.kind} ({project.locks[name]})" for name, stage in stages.items()]
+            if all(stage.url for stage in stages.values()):
+                info.worker = "none"
+            for name, stage in stages.items():
+                info.stages.append(f"{name}: {stage.kind}{' over HTTP' if stage.url else ''} ({project.locks[name]})")
             for name, pipeline in pipelines.items():
                 takes = [given if must else f"optional {given}" for given, must in project.inputs[name].items()]
                 info.pipelines.append(f"{name}: {' > '.join(pipeline.steps)} (input: {', '.join(takes)})")

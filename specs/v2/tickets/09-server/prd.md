@@ -5,7 +5,7 @@
 ## Tools
 | Tool | Arguments | Returns |
 |---|---|---|
-| `list_projects` | none | per project: name, worker state, stages as `name: kind (lock status)`, pipelines with the inputs they need, or the manifest's problems |
+| `list_projects` | none | per project: name, worker state (`none` if every stage has a `url`), stages as `name: kind (lock status)`, with `over HTTP` for a `url`, pipelines with the inputs they need, or the manifest's problems |
 | `describe_stage` | `project`, `stage` | call or URL, input mapping, current args, tunable parameters with type and default, lock status and date |
 | `run_stage` | `project`, `stage`, `input`, `args?`, `documents_from?`, `max_chars?` | run id, result, seconds, cold, warnings |
 | `run_pipeline` | `project`, `pipeline`, `input`, `args?`, `max_chars?` | status; the last step in full; earlier steps as run id, seconds, and document ids with scores; on failure the failed step and its error |

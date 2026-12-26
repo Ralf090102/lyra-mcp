@@ -292,6 +292,7 @@ headers = { Authorization = "Bearer ${SEARCH_TOKEN}" }
 - Lyra sends a `POST` with a JSON object, here `{"q": "...", "limit": 5}`, and reads JSON back.
 - `${NAME}` in a header is read from the environment when the call is made. Header values are kept out of results and errors.
 - Redirects aren't followed, so a token can't end up at another host. A failed request isn't sent again.
+- `list_projects` shows `worker: none` for a project with such stages only. Lyra doesn't know whether the service is up until it is called.
 - A service doesn't say which parameters it takes, so `describe_stage` lists none, and `lyra check --signatures` skips it.
 
 ## Troubleshooting

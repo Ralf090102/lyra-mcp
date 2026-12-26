@@ -302,6 +302,9 @@ input = {{ query = "q" }}
         run = lyra.data("run_stage", project="web", stage="find", input=QUESTION, args={"url": "http://127.0.0.1:9/"})
         assert run["documents"] == [{"id": "1", "content": "found"}]
         assert asked == [{"path": "/search", "body": {"q": QUESTION["query"], "url": "http://127.0.0.1:9/"}}]
+    [project] = lyra.data("list_projects")["projects"]
+    assert project["worker"] == "none"  # `running` made a client call a service that was down
+    assert project["stages"] == ["find: retrieve over HTTP (unchecked)"]
     results = [lyra.call("list_projects"), lyra.call("describe_stage", project="web", stage="find")]
     results.append(lyra.call("run_stage", project="web", stage="find", input=QUESTION))  # nobody answers now
     assert results[-1].is_error
