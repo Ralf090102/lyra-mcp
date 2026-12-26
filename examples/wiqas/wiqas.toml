@@ -3,15 +3,17 @@ name = "wiqas"
 root = "C:/path/to/WiQAS"
 hooks = "wiqas_hooks.py"
 
+# The generator builds a retriever and a reranker of its own, about 9 GB with their models. `retrieve` and `rerank` use
+# those same two: WiQASRetriever() and RerankerManager() here would load everything a second time.
 [stages.retrieve]
 kind = "retrieve"
-call = "src.retrieval.retriever:WiQASRetriever().query"
+call = "hooks:generator().retriever.query"
 input = { query = "query_text" }
 args = { k = 10, enable_reranking = false, formatted = false }  # formatted = true returns one text
 
 [stages.rerank]
 kind = "rerank"
-call = "src.retrieval.reranker:RerankerManager().rerank_search_results"
+call = "hooks:reranker().rerank_search_results"
 input = { query = "query", documents = "search_results" }
 args = { top_k = 5 }
 

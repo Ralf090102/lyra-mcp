@@ -13,7 +13,13 @@ MODEL = "mistral:latest"
 
 @lru_cache(maxsize=None)
 def generator():
-    return WiQASGenerator(WiQASConfig())
+    built = WiQASGenerator(WiQASConfig())
+    built.retriever._initialize_components()  # else its reranker comes with the first query
+    return built
+
+
+def reranker():
+    return generator().retriever._reranker
 
 
 def generate(query, k=5, model=MODEL):
