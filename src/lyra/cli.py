@@ -260,13 +260,13 @@ class _Check:
 
     def run(self, stage: Stage, record: bool) -> str:
         self.title(stage, "" if record else ", only for its result")
-        given, documents_from, missing = self.input(stage)
+        given, missing = self.input(stage)
         if missing:
             return self.end("skipped", f"there is nothing to give it as {' or '.join(missing)}")
         project = self.manifest.name
         try:
             seen = self.engine.describe(project, stage.name, live=True)
-            run = self.engine.run_stage(project, stage.name, given, documents_from=documents_from, use_lock=False)
+            run = self.engine.run_stage(project, stage.name, given, use_lock=False)
             if stage.kind in NOTHING and not run.output.documents:
                 return self.end("failed", NOTHING[stage.kind])
             if record:
@@ -281,16 +281,16 @@ class _Check:
             self.console.say(f"  {line}")
         return "ok"
 
-    def input(self, stage: Stage) -> tuple[dict[str, Any], str | None, list[str]]:
-        """The input, the run that its documents come from, and what is missing."""
+    def input(self, stage: Stage) -> tuple[dict[str, Any], list[str]]:
+        """The input and what is missing."""
         given: dict[str, Any] = {}
-        documents_from, missing = None, []
+        missing = []
         for canonical in stage.input:
             supplier = _supplier(self.manifest, stage, canonical)
             run = self.runs.get(supplier) if supplier else None
             own = getattr(self.manifest.check, canonical)
             if run and canonical == "documents":
-                documents_from = run.run_id
+                given[canonical] = [document.model_dump() for document in run.output.documents or []]
             elif run:
                 given[canonical] = run.output.answer
             elif own and canonical == "documents":
@@ -300,7 +300,7 @@ class _Check:
             else:
                 reason = "[check] has none"
                 missing.append(f"`{canonical}` ({f'{supplier} gave none, and {reason}' if supplier else reason})")
-        return given, documents_from, missing
+        return given, missing
 
     def signature(self, stage: Stage) -> str:
         """Compares it with the lock. The target is imported and built, but not called."""

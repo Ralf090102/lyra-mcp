@@ -16,7 +16,7 @@ from typing import Any
 
 import pytest
 
-from lyra.engine import Engine
+from lyra.engine import KEPT_RUNS, Engine
 from lyra.manifest import load_manifest
 from lyra.scan import PLACEHOLDER_QUERY
 from tests.toy import TOY_ROOT, events, make_home
@@ -269,6 +269,22 @@ def test_each_stage_gets_what_the_ones_before_it_returned(tmp_path: Path) -> Non
     assert "answer: Cats purr when they are happy" in generate
     assert "overlap = 1" in evaluate and "context_chars = 970" in evaluate
     assert all(re.search(r"ok in \d+\.\d\d s\n", stage) for stage in (retrieve, rerank, generate, evaluate))
+
+
+def test_a_check_of_many_stages_still_has_the_first_ones_documents(tmp_path: Path, toy: Path) -> None:
+    """More stages than the engine keeps results of."""
+    home = make_home(tmp_path, toy)
+    manifest = home / "projects" / "toy.toml"
+    text = manifest.read_text(encoding="utf-8")
+    block = re.search(r"\[stages\.rerank\]\n.*?(?=\n\[)", text, re.DOTALL)
+    assert block
+    copies = [block[0].replace("[stages.rerank]", f"[stages.rerank{n}]") for n in range(KEPT_RUNS + 1)]
+    manifest.write_text("\n\n".join([text, *copies]), encoding="utf-8")
+
+    done = lyra(home, "check", "toy")
+
+    assert done.returncode == 0, done.stdout
+    assert f"{4 + KEPT_RUNS + 1} ok" in done.stdout
 
 
 def test_a_new_result_shape_is_recorded_by_the_next_check(tmp_path: Path, toy: Path) -> None:
