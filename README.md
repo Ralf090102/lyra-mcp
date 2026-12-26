@@ -1,124 +1,344 @@
-# lyra-mcp
+# Lyra
 
-Typed pipeline-stage abstraction + MCP tool surface for RAG/agent pipelines — lets Claude read/run/modify individual pipeline stages (retrieve, rerank, generate, eval) as structured, typed calls instead of tracing and re-reading raw code each time.
+Lyra lets Claude, or any other MCP client, run the single stages of a RAG that you already have: retrieve, rerank, generate and evaluate. You describe the RAG in one short config file, and Lyra calls its functions in the RAG's own Python, without a change to its repo. A function that can't be called as it is takes a few lines of Python beside that file. When a function's parameters or its result change later, Lyra tells you which ones.
 
-**Status: Phase 3 done, plus a `wiqas.eval` stage.** The abstraction is validated against a second, differently-built project (Orion, a FastAPI service vs. WiQAS's script/CLI shape) with **zero changes to any shared code** — only new adapter files. A third stage type (`wiqas.eval`, wrapping RAGAS's `answer_similarity` metric) proves the same abstraction also extends to a stage with a real live-LLM dependency, not just local-inference stages like retrieval/reranking.
+It is for people who build or debug a RAG together with an AI assistant, and who want it to run one stage, change one parameter and compare, where it would otherwise read the code and guess.
 
-## Running the MCP server
+- **Any Python RAG**, whatever framework it uses, and any RAG that answers over HTTP.
+- **Several projects at once.** Each runs in a process of its own and keeps its models loaded between calls.
+- **Windows and Linux.** Lyra needs Python 3.12 or newer. The RAG's own Python can be as old as 3.9.
 
-```powershell
-uv run lyra-mcp
-```
+## Install
 
-Registered with this session's Claude Code project (`.mcp.json`, generated via `claude mcp add`):
-```powershell
-claude mcp add lyra -s project -e WIQAS_REPO_ROOT="D:\GitHub\WiQAS" -e WIQAS_VENV_PYTHON="D:\GitHub\WiQAS\.venv\Scripts\python.exe" -- uv run --project D:\GitHub\lyra-mcp lyra-mcp
-```
-New MCP servers load at Claude Code session start — restart/reconnect the session for `lyra`'s tools to appear.
-
-### Tools
-
-- **`list_stages()`** — every stage in the loaded graph (`graphs/wiqas_query_pipeline.json` by default, override with `LYRA_GRAPH_PATH`): id, type, current config, and full config/input/output JSON schema. Enough to call the other tools without opening any adapter source file.
-- **`get_stage_config(stage_id)`** / **`set_stage_config(stage_id, config_overrides)`** — read/persistently mutate a stage's baseline config (validated before committing).
-- **`run_stage(stage_id, input, config_override=None)`** — run one stage. `config_override` merges over the baseline for that call only, without persisting — the way to compare configs on the same input (call repeatedly with a different override each time, nothing to reset).
-- **`run_pipeline(external_inputs)`** — run the whole loaded graph end to end via `pipelines/executor.py`'s topological-order executor.
-
-### Real bugs found building this (Phase 2)
-
-Two contract mismatches only surfaced through live protocol testing, not unit tests — both are why the project's test-first-workflow rule treats "touching a real external system" as its own verification step:
-
-- **Client-visible errors were silently generic.** The installed MCP SDK (`mcp==2.1.1`) only forwards a raised exception's own message to the client when it's the SDK's own `ToolError` — anything else (including Lyra's own `LyraError` hierarchy) becomes a bare `"Error executing tool <name>"`, discarding every hand-written error message. Fixed with a `_translate_lyra_errors` decorator in `server.py` that re-raises any `LyraError` as a `ToolError` with the same text, at the MCP boundary only (`core/errors.py` stays independent of the SDK).
-- **Schema and actual data disagreed on field names.** `model_json_schema()` defaults to `by_alias=True`; `model_dump()` defaults to `by_alias=False`. `list_stages` advertised `SearchResultModel`'s aliased field as `"id"`, but `run_stage`/`run_pipeline` were returning it as `"document_id"` — a real schema/data mismatch an agent trusting the advertised schema would hit immediately. Fixed by adding `by_alias=True` everywhere a `StageOutput` gets dumped for an external caller (`pipelines/executor.py`, `server.py`).
-
-Also confirmed empirically (not assumed): a bare `dict` return-type annotation does **not** produce structured content from this SDK version — only a parameterized `dict[str, Any]` (or a real pydantic model) does; sync `def` tool functions are automatically offloaded to a worker thread (`anyio.to_thread.run_sync`), so no manual `async`/`await` was needed anywhere in `server.py`.
-
-## Architecture: the subprocess boundary
-
-WiQAS's internal code (`from src.retrieval.retriever import WiQASRetriever`, etc.) only imports cleanly inside **WiQAS's own venv**, because of its heavy ML dependencies (torch, chromadb, sentence-transformers). Rather than running Lyra itself inside WiQAS's venv — which would break down the moment a second, differently-built project (Orion, Phase 3) needs wrapping too — each Lyra stage invokes the target project's **own interpreter as a subprocess**, running a small bundled shim script that talks JSON over stdin/stdout.
+You need [uv](https://docs.astral.sh/uv/).
 
 ```
-Claude ──calls──> Lyra typed Stage ──subprocess──> target project's own venv
-                   (stable interface,     runs a small runner shim script,
-                    same every time)      talks JSON over stdin/stdout
+git clone https://github.com/Ralf090102/lyra-mcp
+cd lyra-mcp
+uv tool install .
+lyra --version
 ```
 
-Lyra itself stays a small, dependency-light project (pydantic only) — the framework (`src/lyra/core/`) has zero knowledge of WiQAS or Orion specifically, so the same `run_subprocess_stage` helper is what every adapter reuses unchanged.
+If `lyra` isn't found after that, run `uv tool update-shell` and open a new terminal.
 
-A real gap this surfaced during implementation, worth knowing if you're wrapping a new project: **don't trust a code investigation's reported function signatures for the exact wire shape** — always confirm against the actual runtime output. Two mismatches turned up in WiQAS that weren't visible from reading signatures alone: `SearchResult.to_dict()` serializes its `document_id` attribute under the JSON key `"id"`, and `RerankerManager.rerank_search_results()`'s output dicts omit `search_type` entirely. Both are handled in `SearchResultModel` (see its docstring in `src/lyra/adapters/wiqas/common.py`). **Orion (Phase 3) turned out to have the identical mismatch**, independently confirmed by reading its own source — not a coincidence worth assuming holds for a third project, but a real, recurring pattern worth checking for every time.
+## Wrap a RAG in five minutes
 
-Also found live: WiQAS's own logging (a module-level `rich.Console()`) prints straight to stdout, which would have polluted the runner scripts' JSON-only stdout contract. Fixed on the Lyra side only (no WiQAS changes) with an OS-file-descriptor-level redirect — see `src/lyra/adapters/_shared/shim_io.py`. That helper was deliberately kept project-agnostic and outside any single adapter's folder specifically because this pattern was expected to recur — and it did: Orion has the exact same `rich.Console()`-to-stdout issue, fixed by reusing `shim_io.py` completely unchanged, zero new code needed.
+The repo has a tiny RAG to try this on. For your own, give the path of its folder instead, the one that its imports start from.
 
-### Phase 3: validated against Orion, zero shared-code changes
-
-Orion (`D:\GitHub\Orion`) is a FastAPI service with a Tauri desktop shell — a genuinely different shape from WiQAS's script/CLI style — wrapped the same way: `adapters/orion/` mirrors `adapters/wiqas/` file-for-file (`common.py`, `retrieval.py`, `reranking.py`, `runners/`), registered as two more `STAGE_REGISTRY` entries. **No changes were needed to `core/`, `adapters/_shared/shim_io.py`, `registry.py`'s shape, `pipelines/executor.py`, or `pipelines/state.py`** — the entire cost of wrapping a second project was the new adapter files, exactly as the architecture was designed to allow. Live integration test (`tests/integration/test_orion_live_pipeline.py`) passed in ~21s against Orion's real ~232-chunk collection — dramatically faster than WiQAS's several minutes, since Orion's corpus is smaller and it does no query-decomposition/cross-lingual translation.
-
-### Eval stage: a stage type with a real live-LLM dependency
-
-`adapters/wiqas/eval.py` wraps WiQAS's RAGAS `answer_similarity` metric (`src/evaluation/[3] ragas/ragas_fixed.py`) as `wiqas.eval`. Two things found by reading that code directly, not guessed:
-
-- **The file WiQAS's own docs point to as the RAGAS entrypoint (`ragas_eval.py`) is broken** — it references `json`, `argparse`, `evaluate`, and the `ragas` metric objects without ever importing them, so it imports cleanly but raises `NameError` at call time. `ragas_fixed.py` is the working one.
-- **A real, hard live dependency, unlike retrieval/reranking.** WiQAS's own `setup_ollama_for_ragas()` makes an unconditional chat-completion call to Ollama to test connectivity — even in `answer_similarity`-only mode, where that chat model is never actually used for scoring (`answer_similarity` is embeddings-only). Can't be skipped without modifying WiQAS's own code, which this adapter never does. A running Ollama server with the configured chat model (default `mistral:latest`) and `nomic-embed-text` both pulled is a hard precondition.
-
-Scoped narrowly and deliberately: `answer_similarity` only (`use_all_metrics=False`, WiQAS's own default) — its own code comment calls this "the only one that works reliably," and warns the full 6-metric mode "may timeout." `use_all_metrics=True` is exposed as a config option but untested here. Live integration test (`tests/integration/test_wiqas_eval_live.py`) confirmed a real, discriminating score (0.697 similarity between a Filipino ground-truth answer and a differently-phrased English paraphrase) in ~12s wall time — far faster than WiQAS's own "this may take several minutes" comment, which describes the full-metric path this stage doesn't use. Not wired into `wiqas_query_pipeline.json`: eval needs a *generated* answer as input, which no existing stage produces (no `generate` stage exists yet) — registered in `STAGE_REGISTRY` alone, same precedent as retrieval/reranking being proven directly before Phase 2's MCP layer existed.
-
-## Setup
-
-Requires [uv](https://docs.astral.sh/uv/) and Python 3.12.
-
-```powershell
-uv venv --python 3.12
-uv sync
-```
-
-`.env.example` documents the environment variables Lyra reads if your WiQAS/Orion checkouts live somewhere other than their defaults. It's a template, not auto-loaded — nothing in this codebase reads `.env` — so set these as real environment variables in your shell/session:
+**1. Draft a manifest.** Lyra reads the source and runs none of it.
 
 ```
-WIQAS_REPO_ROOT=D:\GitHub\WiQAS
-WIQAS_VENV_PYTHON=D:\GitHub\WiQAS\.venv\Scripts\python.exe
-ORION_REPO_ROOT=D:\GitHub\Orion
-ORION_VENV_PYTHON=D:\GitHub\Orion\.venv\Scripts\python.exe
+lyra init tests/fixtures/toy_rag --name toy --python "$(uv python find)"
 ```
 
-## Running on a different machine
+```
+Wrote /home/you/.lyra/projects/toy.toml
 
-Everything machine-specific is env vars plus one generated config file — nothing is hand-edited:
+Stages, chosen by their names and parameters:
+  retrieve: toy.search:Retriever().query (toy/search.py:43)
+  rerank: toy.search:Reranker().rerank (toy/search.py:58)
+  evaluate: toy.answer:evaluate (toy/answer.py:37)
 
-1. `uv venv --python 3.12 && uv sync` (see Setup above).
-2. Set `WIQAS_REPO_ROOT`/`WIQAS_VENV_PYTHON` and/or `ORION_REPO_ROOT`/`ORION_VENV_PYTHON` as real environment variables for whichever projects you're wrapping on this machine (see `.env.example`).
-3. Regenerate `.mcp.json` — it's gitignored on purpose (bakes in this machine's absolute `uv.exe` path and repo checkout paths, not portable as-is; see `.mcp.json.example` for the shape). Don't hand-copy the example — run:
-   ```powershell
-   claude mcp add lyra -s project -e WIQAS_REPO_ROOT="<path>" -e WIQAS_VENV_PYTHON="<path>" -e ORION_REPO_ROOT="<path>" -e ORION_VENV_PYTHON="<path>" -- uv run --project <path to this checkout> lyra-mcp
-   ```
-   Restart/reconnect the Claude Code session afterward — new MCP servers load at session start.
+To look at:
+  - retrieve: check formatted = False of toy.search:Retriever().query; it can change the shape of the result
+  - generate: toy.answer:Generator().generate (toy/answer.py:28) is commented out: Generator() seems to need config, so this likely takes a hook; `lyra check` is the test
 
-If a path is wrong, the failure is a clear, actionable `SubprocessLaunchError: Interpreter not found: <path>` (see `core/subprocess_adapter.py`) — not a silent hang or a cryptic import error.
-
-## Running tests
-
-```powershell
-# Unit tests (default) — fast, subprocess boundary mocked, no WiQAS/Orion needed
-uv run pytest
-
-# Integration tests (opt-in) — need a real WiQAS/Orion venv + an already-ingested
-# Chroma collection at WIQAS_REPO_ROOT / ORION_REPO_ROOT respectively
-uv run pytest -m integration -s
+Next:
+  - Under [check], set `query` to a question that the data can answer
+  - lyra check toy
 ```
 
-## Layout
+`--python` names the interpreter that has the RAG's libraries. Leave it out if the RAG has a `.venv` in its folder.
+
+**2. Edit it.** Every stage in the draft is a guess, with the other candidates in comments below it. Open the file, look at the guesses, and replace its last section with a question that the data can answer:
+
+```toml
+[check]
+query = "Do cats purr or do dogs bark?"
+answer = "Cats purr."
+reference = "Cats purr when they are happy"
+```
+
+**3. Check it.** This runs every stage once, for real, and records what it saw.
 
 ```
-src/lyra/
-  core/            # StageConfig/StageInput/StageOutput, Stage ABC, the shared subprocess-boundary helper
-  registry.py      # stage_type -> concrete classes lookup, all wrapped projects register here
-  server.py        # the MCP server (list_stages/get_stage_config/set_stage_config/run_stage/run_pipeline)
-  mcp_models.py    # tool-output-only models (StageInfo, RunPipelineResult)
-  adapters/
-    _shared/       # project-agnostic runner-script helpers (e.g. the stdout-redirect fix), reused by every adapter
-    wiqas/         # WiQAS-specific typed stages (retrieval, reranking, eval) + their runner shim scripts
-    orion/         # Orion-specific typed stages, same shape as wiqas/ — proves the pattern generalizes
-  pipelines/       # PipelineGraph (load/validate), executor.py (topological-order execution), state.py (mutable loaded-graph wrapper)
-  graphs/          # Example pipeline-as-data graphs, one per wrapped project
-tests/
-  unit/           # subprocess boundary mocked, run by default
-  integration/    # opt-in (`pytest -m integration`), needs real WiQAS/Orion
+lyra check toy
 ```
+
+```
+toy.retrieve
+  ok in 0.00 s
+  documents: 2
+  the first: id cat, score 0.3333, Cats purr when they are happy, and a purr can also calm a cat that is hurt. Cats
+  mapping: documents = "0", id = "document_id", content = "content", score = "score", metadata = "metadata"
+toy.rerank
+  ok in 0.00 s
+  documents: 2
+  the first: id dog, score 1, Dogs bark at strangers. A dog learns its name within days.
+  mapping: documents = ".", id = "id", content = "content", score = "score", metadata = "metadata"
+toy.evaluate
+  ok in 0.00 s
+  scores: overlap = 0.3333333333333333, context_chars = 970.0
+  mapping: scores = "."
+
+3 ok
+```
+
+Read the first document of each stage. If a wrong field was read, name the right one under `output` (see [the manifest](#the-manifest)).
+
+**4. Register it with Claude Code**, once for all your projects.
+
+```
+claude mcp add --scope user lyra -- lyra serve
+```
+
+Start a new session and ask: "Which RAG projects can Lyra run?" If the server doesn't start, give the full path of `lyra` in that command. `uv tool dir --bin` prints the folder it is in.
+
+After you pull changes into the RAG, `lyra check --signatures` compares each function's parameters with those of the last check and calls nothing. More on choosing functions and questions is in [docs/wrapping-a-rag.md](docs/wrapping-a-rag.md). The folder [examples](examples) has the manifests and hooks of two real projects.
+
+## The tools
+
+The examples are what a client sends and gets with the project from above.
+
+**`list_projects`** takes nothing and shows what there is.
+
+```json
+{"projects": [{"name": "toy", "worker": "stopped",
+  "stages": ["retrieve: retrieve (checked)", "rerank: rerank (checked)", "evaluate: evaluate (checked)"],
+  "pipelines": ["query: retrieve > rerank (input: query)"]}]}
+```
+
+**`describe_stage`** shows what a stage runs and what can be tuned.
+
+```json
+{"project": "toy", "stage": "rerank"}
+```
+
+```json
+{"project": "toy", "stage": "rerank", "kind": "rerank", "call": "toy.search:Reranker().rerank",
+  "input": {"query": "query", "documents": "search_results"}, "args": {},
+  "parameters": [{"name": "top_k", "type": "int", "default": 2}],
+  "lock": "checked", "checked_on": "2026-12-25"}
+```
+
+**`run_stage`** runs one stage. `args` go over the manifest's for this run only.
+
+```json
+{"project": "toy", "stage": "retrieve", "input": {"query": "Do cats purr or do dogs bark?"},
+  "args": {"k": 1}, "max_chars": 30}
+```
+
+```json
+{"run_id": "r1", "stage": "retrieve", "seconds": 0.001, "cold": true,
+  "documents": [{"id": "cat", "score": 0.3333333333333333, "content": "Cats purr when they are happy,",
+    "metadata": {"length": 912, "source": "cat.txt"}, "truncated": true, "length": 912}]}
+```
+
+Texts are cut to `max_chars` (500 unless you say otherwise, 0 for all of it), and a cut one is marked. To hand the documents to another stage in full, pass the run's id:
+
+```json
+{"project": "toy", "stage": "rerank", "input": {"query": "Do cats purr or do dogs bark?"},
+  "documents_from": "r1"}
+```
+
+**`run_pipeline`** runs stages in order. The last one comes back in full, the earlier ones as ids and scores.
+
+```json
+{"project": "toy", "pipeline": "query", "input": {"query": "Do cats purr or do dogs bark?"},
+  "args": {"rerank": {"top_k": 1}}}
+```
+
+```json
+{"status": "ok",
+  "result": {"run_id": "r3", "stage": "rerank", "seconds": 0.0, "cold": true,
+    "documents": [{"id": "dog", "score": 1.0, "content": "Dogs bark at strangers. A dog learns its name within days.",
+      "metadata": {"length": 58, "source": "dog.txt"}}]},
+  "earlier_steps": [{"run_id": "r2", "stage": "retrieve", "seconds": 0.001, "cold": false,
+    "documents": [{"id": "cat", "score": 0.3333333333333333}, {"id": "dog", "score": 0.3333333333333333}]}]}
+```
+
+If a step fails, `status` is `failed`, `error` says why, and the steps before it are still there to go on from.
+
+**`stop_project`** ends a project's process and frees its memory. The next run starts it again.
+
+```json
+{"project": "toy"}
+```
+
+```json
+{"project": "toy", "was_running": true}
+```
+
+## The manifest
+
+One TOML file per project, `~/.lyra/projects/<name>.toml`. The variable `LYRA_HOME`, or `--home` on the command line, names another folder than `~/.lyra`. A running server sees an edit at the next call.
+
+### Top level
+
+| Key | Meaning |
+|---|---|
+| `schema` | Always `1`. |
+| `name` | The same as the file's name: lower-case letters, digits, `-` and `_`. |
+| `root` | The RAG's folder, as an absolute path. Its imports start there, and it is the working directory. |
+| `python` | The interpreter with the RAG's libraries. Default: the one in `.venv` under `root`. |
+| `hooks` | A Python file beside the manifest, see [Hooks](#hooks). |
+| `env` | Environment variables for the RAG: `env = { NAME = "value" }`. |
+| `idle_timeout_s` | The RAG's process ends after so many seconds without a call. Default 900. `0`: never. |
+| `stages` | One table per stage, see below. |
+| `pipelines` | One table per pipeline, see below. |
+| `check` | What `lyra check` sends, see below. |
+
+`root` and `python` aren't needed when every stage has a `url`.
+
+### `[stages.<name>]`
+
+| Key | Meaning |
+|---|---|
+| `kind` | `retrieve`, `rerank`, `generate` or `evaluate`. |
+| `call` | The function: `package.module:function` or `package.module:Class().method`. `()` builds the object without arguments, once. |
+| `url` | In place of `call`: the address of a service, see [HTTP](#http). |
+| `headers` | Only with `url`. |
+| `input` | Which parameter of the function gets each input: `{ query = "query_text" }`. |
+| `args` | Values for its other parameters. |
+| `timeout_s` | How long a call may run. Default 60. |
+| `cold_timeout_s` | The same for the first call, which loads the models. Default 300. |
+| `output` | Where the fields are in the result, for those that Lyra gets wrong. |
+
+What each kind takes and returns; the inputs in brackets are optional:
+
+| Kind | `input` | Returns |
+|---|---|---|
+| `retrieve` | `query` | `documents` |
+| `rerank` | `query`, `documents` | `documents` |
+| `generate` | `query` (`documents`) | `answer` |
+| `evaluate` | `answer` (`query`, `reference`, `documents`) | `scores` |
+
+A document has an `id`, a `content`, a `score` and `metadata`. Lyra finds these fields in lists, tuples, dicts and objects under their usual names, those of LangChain and LlamaIndex included.
+
+### `[stages.<name>.output]`
+
+| Key | Meaning |
+|---|---|
+| `documents` | The path to the list of documents. |
+| `id` | The path in each document. Without one, the id is made from the content. |
+| `content` | The path in each document. |
+| `score` | The path in each document. |
+| `metadata` | The path in each document. |
+| `answer` | The path to the answer. |
+| `scores` | The path to the scores. |
+
+A path is `.` for the value itself, or names and list positions joined by dots, such as `0.page_content`.
+
+### `[pipelines.<name>]`
+
+| Key | Meaning |
+|---|---|
+| `steps` | Names of stages, in order. Each gets the documents or the answer of those before it. |
+
+### `[check]`
+
+| Key | Meaning |
+|---|---|
+| `query` | A question that the data can answer. |
+| `documents` | A list of texts, for a project without a retrieve stage. |
+| `answer` | For an evaluate stage, when no generate stage gives one. |
+| `reference` | The right answer, for an evaluate stage that compares with one. |
+
+## Hooks
+
+Some functions can't be called from a manifest: the constructor needs a config, the module is in a folder that can't be imported by name, or the function returns an error text where it should raise. For those, write a function in a Python file beside the manifest. It runs in the RAG's own Python and can import what the RAG can.
+
+The toy RAG's generator needs a config. This is `~/.lyra/projects/toy_hooks.py`:
+
+```python
+from toy.answer import Config, Generator
+
+generator = Generator(Config(model="toy-1"))
+
+
+def generate(query, documents=None, style="plain"):
+    passages = [document["content"] for document in documents or []]
+    return generator.generate(query, passages, style=style)
+```
+
+In the manifest, name the file above the first `[...]` line, and call the function as `hooks:<name>`:
+
+```toml
+hooks = "toy_hooks.py"
+```
+
+```toml
+[stages.generate]
+kind = "generate"
+call = "hooks:generate"
+input = { query = "query", documents = "documents" }
+```
+
+`lyra check toy` then ends with `4 ok`.
+
+## HTTP
+
+A stage can be a request to a service that is running. Lyra doesn't start or stop it.
+
+```toml
+[stages.search]
+kind = "retrieve"
+url = "http://127.0.0.1:8000/search"
+input = { query = "q" }
+args = { limit = 5 }
+headers = { Authorization = "Bearer ${SEARCH_TOKEN}" }
+```
+
+- Lyra sends a `POST` with a JSON object, here `{"q": "...", "limit": 5}`, and reads JSON back.
+- `${NAME}` in a header is read from the environment when the call is made. Header values are kept out of results and errors.
+- Redirects aren't followed, so a token can't end up at another host. A failed request isn't sent again.
+- A service doesn't say which parameters it takes, so `describe_stage` lists none, and `lyra check --signatures` skips it.
+
+## Troubleshooting
+
+`…` stands for the part that differs.
+
+| Message | What to do |
+|---|---|
+| `not set, and the target has no …` | Set `python` to the interpreter that has the RAG's libraries. |
+| `they have to match` | Give the file the name that is in it, or the other way round. |
+| `is still the placeholder` | Put a real question under `[check]`. |
+| `the check query found nothing; choose one your data answers` | Ask about a document that you know is in there. |
+| `… during import: …` | The RAG can't be loaded. For `ModuleNotFoundError`, `root` isn't the folder that its imports start from, or `python` isn't the one that has its libraries. |
+| `… during construct: …` | The class needs something that a manifest can't give it. Build it in a [hook](#hooks). |
+| `… during call: …` | The RAG's own error, followed by where it happened. |
+| `has no parameter …` | `input` or `args` names a parameter that the function doesn't have. The message lists those it has. |
+| `no longer has …` | The RAG changed. Correct the manifest and run `lyra check`. |
+| `has changed since its check of …` | A warning: the parameters differ, but the call worked. `lyra check` records the new ones. |
+| `has never been checked, so there is nothing to compare with` | Run `lyra check`, or delete the stage if you don't need it. |
+| `no … found in the result, a …` | The result has a form that Lyra doesn't know. Give the path under `output`, or return a list of dicts from a hook. If the text shown is an apology, the RAG hid an error: raise it in a hook. |
+| `stopped after running … s. The worker was ended` | Raise `timeout_s`, or `cold_timeout_s` if it was the first call. |
+| `the worker was busy with another call for … s` | Each project runs one call at a time. Try again, or call `stop_project`. |
+| `the worker ended …` | The process died, often for want of memory. The end of its error output follows. |
+| `the service isn't reachable at …` | Start the service, or correct `url`. |
+| `is truncated, so the stage would see only the start of its text` | Pass `documents_from` with the run's id in place of the documents. |
+
+## Security
+
+- **A manifest and its hooks run code as you**, like any script that you start. Read those that somebody else wrote before you use them.
+- **A tool call can't choose what is run.** The interpreter, folder, function, address and headers come from the manifest only. A call gives input, and values for parameters that the function has.
+- **`lyra init` runs none of the RAG's code.** `lyra check`, `run_stage` and `run_pipeline` do.
+- **Lyra can't know what a function does.** If one writes or deletes something, so does a stage that calls it. Wrap functions that only read.
+- **Lyra stores no documents and no questions**, apart from what you write under `[check]`. Results stay in memory until the server ends.
+
+## Known limits
+
+- One call at a time per project. Results that stream aren't supported; collect them in a hook.
+- After a change to the RAG's code, a running process still has the old one. `stop_project` ends it.
+- `lyra init` finds Python functions only, in files whose path can be imported by name. A class that inherits a method from a place it can't follow may be drafted although it can't be built; `lyra check` then shows Python's own message.
+- A function in a hooks file can't be sent to a process pool on Windows. Put it in a module of the RAG.
+- A file in `root` that is named like a module of Python's standard library, such as `queue.py`, isn't found by the RAG's own imports.
+- Async code: an event loop that a module sets while it is imported is used for its functions. One that a constructor or a function sets isn't, so set it at the top of the module or write a hook. Two modules can't share an async client if one of them sets a loop of its own.
+- Async code on Python 3.13 or older on Linux: a stage that starts subprocesses fails once another module picks uvloop.
+- HTTP: header values under 6 characters aren't hidden in error texts. A value that the service itself cuts off in its status line can show up to there.
+
+## Development
+
+`CLAUDE.md` has the commands and the layout, [docs/design.md](docs/design.md) the modules and the decisions, and [CHANGELOG.md](CHANGELOG.md) what changed since v1.
+
+MIT license.

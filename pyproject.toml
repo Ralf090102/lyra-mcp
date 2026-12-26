@@ -1,6 +1,6 @@
 [project]
 name = "lyra-mcp"
-version = "0.2.0.dev0"
+version = "0.2.0"
 description = "An MCP server that runs the stages of any RAG pipeline: retrieve, rerank, generate, evaluate"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -56,12 +56,11 @@ module-name = "lyra"
 testpaths = ["tests"]
 timeout = 60
 markers = [
-    "integration: v1 tests that need a real WiQAS or Orion (removed by ticket 11)",
     "live: needs Orion or WiQAS on this machine; never runs in CI",
     "frameworks: needs the `frameworks` dependency group",
     "worker_compat: starts workers with the interpreter named in LYRA_COMPAT_PYTHON",
 ]
-addopts = "-m 'not integration and not live'"
+addopts = "-m 'not live'"
 
 [tool.ruff]
 target-version = "py312"
@@ -70,28 +69,6 @@ extend-exclude = [
     "specs",
     # A deliberate syntax error lives here.
     "tests/fixtures/scan_repos",
-    # v1 code: 11 removes these lines.
-    "src/lyra/core",
-    "src/lyra/adapters",
-    "src/lyra/pipelines",
-    "src/lyra/registry.py",
-    "tests/fixtures/fake_runner_echo.py",
-    "tests/integration/test_orion_live_pipeline.py",
-    "tests/integration/test_wiqas_eval_live.py",
-    "tests/integration/test_wiqas_live_pipeline.py",
-    "tests/unit/conftest.py",
-    "tests/unit/test_executor.py",
-    "tests/unit/test_orion_rerank_stage.py",
-    "tests/unit/test_orion_retrieval_stage.py",
-    "tests/unit/test_pipeline_graph.py",
-    "tests/unit/test_pipeline_runtime_state.py",
-    "tests/unit/test_registry.py",
-    "tests/unit/test_stage_base.py",
-    "tests/unit/test_subprocess_adapter.py",
-    "tests/unit/test_wiqas_eval_stage.py",
-    "tests/unit/test_wiqas_rerank_stage.py",
-    "tests/unit/test_wiqas_retrieval_stage.py",
-    "tests/unit/test_worker_pool.py",
 ]
 
 [tool.ruff.per-file-target-version]
@@ -104,7 +81,6 @@ select = ["E4", "E7", "E9", "F", "B", "BLE", "S110", "TRY2", "TRY4"]
 [tool.mypy]
 python_version = "3.12"
 files = ["src/lyra", "scripts"]
-exclude = ["src/lyra/(core|adapters|pipelines)/", "src/lyra/registry\\.py$"]
 disallow_untyped_defs = true
 warn_unused_ignores = true
 warn_redundant_casts = true

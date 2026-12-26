@@ -44,19 +44,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-      - name: Tests
-        shell: bash
-        # The v1 tests assert Windows paths, so they run on Windows only. Ticket 11 deletes them and this list.
-        run: |
-          ignore=()
-          if [ "$RUNNER_OS" != "Windows" ]; then
-            for name in executor orion_rerank_stage orion_retrieval_stage pipeline_graph pipeline_runtime_state \
-                        registry stage_base subprocess_adapter wiqas_eval_stage wiqas_rerank_stage \
-                        wiqas_retrieval_stage worker_pool; do
-              ignore+=("--ignore=tests/unit/test_$name.py")
-            done
-          fi
-          uv run pytest -q "${ignore[@]}" || { code=$?; [ "$code" = 5 ] && echo "::notice::no tests selected yet" || exit "$code"; }
+      - run: uv run pytest -q
 
   worker-compat:
     runs-on: ubuntu-latest
