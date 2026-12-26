@@ -368,7 +368,7 @@ def _read(kind: str, result: Any, mapping: Mapping, detect: bool, scrub: _Scrubb
 class HttpConnector:
     def __init__(self, manifest: Manifest) -> None:
         self.manifest = manifest
-        self._warm: set[str] = set()
+        self._warm: set[tuple[str, str]] = set()  # name and address: an edit can change the latter
 
     def describe(self, stage: Stage) -> StageDescription:
         """A service doesn't say what it takes, so anything may be passed."""
@@ -378,7 +378,8 @@ class HttpConnector:
         self, stage: Stage, input: dict[str, Any], args: dict[str, Any], mapping: Mapping, detect: bool
     ) -> StageOutput:
         assert stage.url is not None
-        cold = stage.name not in self._warm
+        address = (stage.name, stage.url)
+        cold = address not in self._warm
         unmapped = sorted(set(input) - set(stage.input))
         if unmapped:
             raise InputError(f"stage {stage.name!r} maps no {', '.join(map(repr, unmapped))}, so it can't be passed")
@@ -396,7 +397,7 @@ class HttpConnector:
         seconds = time.perf_counter() - started
         _check_status(reply, stage.url, scrub)
         data, used, warnings = _read(stage.kind, _parse(reply, stage.url, scrub), mapping, detect, scrub)
-        self._warm.add(stage.name)
+        self._warm.add(address)
         return StageOutput.model_validate(
             {**data, "mapping": used, "seconds": seconds, "cold": cold, "warnings": warnings}
         )

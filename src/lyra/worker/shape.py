@@ -25,6 +25,8 @@ RETURNS = {"retrieve": "documents", "rerank": "documents", "generate": "answer",
 CONTENT = ("content", "page_content", "text", "chunk", "body")
 ID = ("id", "document_id", "doc_id", "id_", "node_id", "chunk_id")
 SCORE = ("score", "similarity", "relevance_score", "rerank_score")
+# A reranker's documents often keep the retriever's `score` beside its own.
+RERANK_SCORE = ("rerank_score", "relevance_score", "score", "similarity")
 METADATA = ("metadata", "meta", "extra_info")
 ANSWER = ("answer", "response", "output", "result", "text", "content")
 # Names under which an empty list, or a list of plain strings, is taken for documents.
@@ -107,7 +109,7 @@ def _is_number(value: Any) -> bool:
 
 
 def _pick(item: Any, names: tuple[str, ...], wanted: Any, warnings: list[str], field: str) -> Optional[str]:
-    values = [(name, _one(item, name)) for name in names]
+    values = [(name, _plain_number(_one(item, name))) for name in names]
     present = [(name, value) for name, value in values if value is not _MISSING and isinstance(value, wanted)]
     if not present:
         return None
@@ -118,30 +120,53 @@ def _pick(item: Any, names: tuple[str, ...], wanted: Any, warnings: list[str], f
     return first
 
 
-def _item_mapping(item: Any, warnings: list[str]) -> Optional[dict[str, Optional[str]]]:
-    """Where the fields of one document sit, or None if the item isn't a document."""
+def _item_mapping(
+    item: Any, warnings: list[str], kind: str = "retrieve", content: Optional[str] = None
+) -> Optional[dict[str, Optional[str]]]:
+    """Where the fields of one document sit, or None if the item isn't a document. `content` is a path to use."""
+    if content is not None and not isinstance(_get(item, content), str):
+        return None
     base, score = ".", None
     if isinstance(item, (tuple, list)):
         if len(item) != 2 or not _is_number(_plain_number(item[1])):
-            return None
+            return None if content is None else {"content": content, "id": None, "score": None, "metadata": None}
         base, score, item = "0", "1", item[0]
     elif _one(item, "node") is not _MISSING and _one(item, "score") is not _MISSING:
         base, score, item = "node", "score", _one(item, "node")
     if isinstance(item, str):
-        return {"content": base, "id": None, "score": score, "metadata": None}
-    content = _pick(item, CONTENT, str, warnings, "content")
+        return {"content": content or base, "id": None, "score": score, "metadata": None}
     if content is None:
-        return None
+        name = _pick(item, CONTENT, str, warnings, "content")
+        if name is None:
+            return None
+        content = _join(base, name)
     found = {
-        "content": content,
         "id": _pick(item, ID, (str, int, uuid.UUID), warnings, "id"),
         "metadata": _pick(item, METADATA, dict, warnings, "metadata"),
     }
     mapping = {field: name if name is None else _join(base, name) for field, name in found.items()}
     if score is None:
-        name = _pick(item, SCORE, object, warnings, "score")
+        names = RERANK_SCORE if kind == "rerank" else SCORE
+        name = _pick(item, names, (int, float), warnings, "score")
+        if name is None:  # a later item may have a number there
+            name = next((name for name in names if _one(item, name) is not _MISSING), None)
         score = name if name is None else _join(base, name)
-    mapping["score"] = score
+    return {**mapping, "content": content, "score": score}
+
+
+def _items_mapping(
+    items: Any, warnings: list[str], kind: str, content: Optional[str]
+) -> Optional[dict[str, Optional[str]]]:
+    """That of the first item, with what it lacks taken from the first one that has it."""
+    mapping = _item_mapping(items[0], warnings, kind, content)
+    if mapping is None:
+        return None
+    for item in items[1:]:
+        unset = [field for field, path in mapping.items() if path is None]
+        if not unset:
+            break
+        other = _item_mapping(item, [], kind, content) or {}
+        mapping.update({field: other.get(field) for field in unset})
     return mapping
 
 
@@ -149,13 +174,13 @@ def _plain_number(value: Any) -> Any:
     """A numpy or torch scalar, or a database's decimal, as a number."""
     if isinstance(value, decimal.Decimal):
         return math.nan if value.is_nan() else float(value)
-    item = getattr(value, "item", None)
-    if callable(item) and not isinstance(value, dict):
-        try:
-            return item()
-        except Exception:  # noqa: BLE001 - an array of several values, or target code
-            return value
-    return value
+    if isinstance(value, dict):
+        return value
+    try:
+        item = getattr(value, "item", None)
+        return item() if callable(item) else value
+    except Exception:  # noqa: BLE001 - an array of several values, or target code
+        return value
 
 
 def _lists(result: Any) -> Iterator[tuple[str, list[Any]]]:
@@ -171,19 +196,20 @@ def _lists(result: Any) -> Iterator[tuple[str, list[Any]]]:
         level = below
 
 
-def _find_documents(result: Any, warnings: list[str]) -> Optional[dict[str, Optional[str]]]:
+def _find_documents(
+    result: Any, warnings: list[str], kind: str, content: Optional[str]
+) -> Optional[dict[str, Optional[str]]]:
     strings = empty = None
     for path, items in _lists(result):
         name = path.rpartition(".")[2]
         telling = path == "." or _is_position(name) or name in DOCUMENT_LISTS
         if not items:
-            if empty is None or (telling and not empty[1]):
-                empty = (path, telling)
-        elif isinstance(items[0], str):
+            empty = empty or (path if telling else None)
+        elif isinstance(items[0], str) and content in (None, "."):
             strings = strings or (path if telling else None)
         else:
             seen: list[str] = []
-            mapping = _item_mapping(items[0], seen)
+            mapping = _items_mapping(items, seen, kind, content)
             if mapping:
                 warnings += seen
                 return {"documents": path, **mapping}
@@ -191,7 +217,7 @@ def _find_documents(result: Any, warnings: list[str]) -> Optional[dict[str, Opti
         return {"documents": strings, "content": "."}
     if empty:
         warnings.append("the document list is empty, so its shape is unproven")
-        return {"documents": empty[0]}
+        return {"documents": empty}
     return None
 
 
@@ -224,11 +250,13 @@ def detect(
     if kind != "evaluate":
         found: Optional[dict[str, Optional[str]]] = None
         if mapping["documents"] is None:
-            found = _find_documents(result, warnings)
+            found = _find_documents(result, warnings, kind, mapping["content"])
+            if found is None and mapping["content"]:  # for an error that names the fields there are
+                found = _find_documents(result, warnings, kind, None)
         else:
             items = _get(result, mapping["documents"])
             if isinstance(items, (list, tuple)) and items:
-                found = _item_mapping(items[0], warnings)
+                found = _items_mapping(items, warnings, kind, mapping["content"])
             elif isinstance(items, (list, tuple)):
                 warnings.append("the document list is empty, so its shape is unproven")
         for field, path in (found or {}).items():

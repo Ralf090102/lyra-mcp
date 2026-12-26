@@ -32,7 +32,7 @@ Engine(home: Path | None = None, connectors: ConnectorFactory | None = None)   #
 ```
 - `definition` hashes the stage's `kind`, `call` or `url`, `input`, `output`, and the hooks file's bytes when the call is a hook. `args`, time limits and headers aren't in it, so tuning a value doesn't make a stage `stale`. The lock keeps the `args` used by the check; a `ShapeError` under other args names the ones that differ.
 - **Status:** `unchecked` (no entry), `stale` (the definition changed), `checked`.
-- **With `checked`,** the locked mapping is used as it is (`detect: false`). Whenever `worker_id()` has changed since a stage was last compared, the next run of it first describes it live and compares with the lock (D9): added, removed or changed parameters become a warning on the run, naming them and the check's date. Removed parameters that the call still passes are a `ContractError` anyway.
+- **With `checked`,** the locked mapping is used as it is (`detect: false`). If the check saw an empty document list, the item fields that the lock lacks are detected on each run. Whenever `worker_id()` has changed since a stage was last compared, the next run of it first describes it live and compares with the lock (D9): added, removed or changed parameters become a warning on the run, naming them and the check's date. Removed parameters that the call still passes are a `ContractError` anyway.
 - **With `unchecked` or `stale`, or `use_lock=False`,** the shape is detected on each run, with a warning to run `lyra check <project>`.
 - A manifest's `output` always wins over the lock, field by field.
 - A lock file that can't be read counts as `unchecked`, with a warning.

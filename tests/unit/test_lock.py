@@ -16,6 +16,7 @@ from lyra.errors import LyraError
 from lyra.lock import Sample, StageLock, definition, differences, read_lock, target_commit, write_entry
 from lyra.manifest import Stage
 from lyra.models import Mapping, Param, StageDescription
+from tests.unit.test_scan import git, git_repo, plant_git
 
 
 def entry(**changes: Any) -> StageLock:
@@ -161,3 +162,26 @@ def test_the_commit_of_the_target(tmp_path: Path) -> None:
     head = subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout
     commit = target_commit(tmp_path)
     assert commit and len(commit) >= 7 and head.startswith(commit)
+
+
+def test_a_git_in_the_current_folder_or_in_the_target_is_not_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = git_repo(tmp_path)
+    git(root, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-qm", "x")
+    commit = target_commit(root)
+    elsewhere = tmp_path / "elsewhere"
+    for folder in (root, elsewhere):
+        plant_git(folder)
+    monkeypatch.delenv("NoDefaultCurrentDirectoryInExePath", raising=False)  # when set, it hides the problem
+    path = os.environ["PATH"]
+
+    for folder in (root, elsewhere):
+        monkeypatch.chdir(folder)
+        for entry in ("", str(root)):
+            monkeypatch.setenv("PATH", entry + os.pathsep + path)
+            assert commit and target_commit(root) == commit
+    assert not list(tmp_path.rglob("git.ran"))
+
+    monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+    assert target_commit(root) is None

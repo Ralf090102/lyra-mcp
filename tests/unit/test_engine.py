@@ -335,6 +335,23 @@ def test_a_checked_stage_runs_with_the_locked_mapping_and_says_nothing(home: Pat
     assert run.output.documents == [Document(**found) for found in FOUND]
 
 
+def test_sources_that_were_empty_at_the_check_are_read_in_full_later(home: Path) -> None:
+    """The lock knows where the list is, and not where its documents keep their fields."""
+    sources: list[dict[str, Any]] = []
+
+    def answer(**_: Any) -> dict[str, Any]:
+        return {"answer": "Cats purr.", "sources": sources}
+
+    check(home, "generate", generate=answer)
+    sources.append({"text": "Cats purr when happy.", "doc_id": "cat", "score": 0.5, "metadata": {"page": 1}})
+
+    run = Engine(home, Fakes(generate=answer)).run_stage("toy", "generate", INPUTS["generate"])
+
+    assert run.output.documents
+    (source,) = run.output.documents
+    assert source == Document(id="cat", content="Cats purr when happy.", score=0.5, metadata={"page": 1})
+
+
 def test_describe_answers_from_the_lock_without_a_worker_unless_asked_for_live(home: Path) -> None:
     check(home)
     fakes = Fakes()

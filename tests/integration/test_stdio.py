@@ -319,7 +319,7 @@ def test_every_tool_says_what_it_returns(connect: Connect, tmp_path: Path) -> No
     reads = {name: tool.annotations and tool.annotations.read_only_hint for name, tool in lyra.tools.items()}
     assert reads == {
         "list_projects": True,
-        "describe_stage": True,
+        "describe_stage": False,  # it may import the target, whose code can do anything
         "run_stage": False,
         "run_pipeline": False,
         "stop_project": False,
