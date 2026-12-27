@@ -1,6 +1,6 @@
 # Board
 
-## v3: planning (sequential)
+## v3: building (sequential)
 
 | Ticket | Status | Depends on | Wave | Account | Evidence |
 |---|---|---|---|---|---|
