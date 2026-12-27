@@ -297,7 +297,7 @@ class RowInfo(_Model):
         return cls(
             name=row.name,
             pipeline=row.pipeline if row.pipeline != first.pipeline else None,
-            args=_brief(row.args if row is first else _changed(first.args, row.args)),
+            args=_brief(_changed({} if row is first else first.args, row.args)),
             found=_share(row.found),
             found_after=row.found_after,
             silent=_share(row.silent),

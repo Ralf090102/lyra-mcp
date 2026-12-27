@@ -664,7 +664,7 @@ def test_a_comparison_gives_what_the_command_gives(connect: Connect, tmp_path: P
         "without_an_answer": 4,
     }
     rows = done["rows"]
-    assert [row.pop("args") for row in rows] == [{"retrieve": {"k": 3}, "rerank": {}}, WIDE, strict]
+    assert [row.pop("args") for row in rows] == [{"retrieve": {"k": 3}}, WIDE, strict]
     assert all(row.pop("seconds") >= 0 for row in rows)
     assert rows == [told(row) for row in whole["rows"]]
     assert rows[2]["lost"], "the example has to lose a question, or it shows less than it could"
