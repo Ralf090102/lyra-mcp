@@ -535,9 +535,11 @@ def _too_few(against: dict[str, Difference], tests: int) -> list[str]:
         if one and one.verdict == "can't tell" and bool(one.won) != bool(one.lost):
             changed, how = one.won or one.lost, "won" if one.won else "lost"
             how = f"all {how}" if changed > 1 else f"and was {how}"
-            notes.append(
-                f"{measured}: {_questions(changed)} changed, {how}; it takes {wins_needed(tests)} for a verdict"
+            needed = wins_needed(tests)
+            only = (
+                f", and only {one.pairs} {'was' if one.pairs == 1 else 'were'} compared" if one.pairs < needed else ""
             )
+            notes.append(f"{measured}: {_questions(changed)} changed, {how}; it takes {needed} for a verdict{only}")
     return notes
 
 

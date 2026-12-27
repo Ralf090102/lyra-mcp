@@ -656,7 +656,7 @@ def _parser() -> argparse.ArgumentParser:
     says = "ask the project's own questions, and say what a variant or a change makes better or worse"
     compare = commands.add_parser("compare", parents=[common], help=says)
     compare.add_argument("project", help="whose questions are asked")
-    compare.add_argument("pipeline", nargs="?", help="can be left out if only one finds documents")
+    compare.add_argument("pipeline", nargs="?", help="can be left out if only one has a retrieve or rerank step")
     variant = "a variant of the manifest to compare with the project as it is; can be given more than once"
     compare.add_argument("--with", dest="variants", action="append", default=[], metavar="VARIANT", help=variant)
     compare.add_argument("--save", metavar="NAME", help="keep the result of the project as it is, without the variants")

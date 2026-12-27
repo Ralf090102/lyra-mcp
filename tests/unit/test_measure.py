@@ -347,6 +347,19 @@ def test_an_error_is_no_evidence_for_a_setting(home: Path) -> None:
     assert row.notes == ["10 questions are left out of the comparison, since they ended in an error on one side"]
 
 
+@pytest.mark.parametrize(
+    ("asked", "note"),
+    [
+        (6, "found: 1 question changed, and was won; it takes 6 for a verdict"),
+        (5, "found: 1 question changed, and was won; it takes 6 for a verdict, and only 5 were compared"),
+        (1, "found: 1 question changed, and was won; it takes 6 for a verdict, and only 1 was compared"),
+    ],
+)
+def test_too_few_questions_for_any_verdict_are_told(home: Path, asked: int, note: str) -> None:
+    done = compare(home, {"v": at(3)}, questions(asked), functions=numbered(lambda n, k: n > 0 or k == 3))
+    assert done.rows[1].notes == [note]
+
+
 def test_one_question_with_an_error_is_told_as_one(home: Path) -> None:
     done = compare(home, {"v": at(3)}, questions(20), functions=failing(lambda n, k: k == 2 and n == 10))
     assert done.rows[1].notes == ["1 question is left out of the comparison, since it ended in an error on one side"]
