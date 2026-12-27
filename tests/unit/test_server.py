@@ -3,13 +3,21 @@
 from __future__ import annotations
 
 import copy
+from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
+import pydantic_core
 import pytest
 
 from lyra.engine import StageRun
-from lyra.mcp_models import DocumentText, StageResult
+from lyra.errors import StageFailed
+from lyra.manifest import Variant
+from lyra.mcp_models import Compared, DocumentText, StageResult
+from lyra.measure import Comparison, Mean
 from lyra.models import Document, StageOutput
+from lyra.questions import Question
+from tests.unit import test_measure
 
 
 def shown(max_chars: int, content: str = "abc", **metadata: Any) -> dict[str, Any]:
@@ -80,3 +88,72 @@ def test_an_answer_is_cut_like_a_document(max_chars: int, answer: str, expected:
     run = StageRun("r1", "p", "generate", output, {}, [], "d")
     told = {"run_id": "r1", "stage": "generate", "seconds": 1.235, "cold": False}
     assert StageResult.of(run, max_chars).model_dump() == told | expected
+
+
+def hundred(home: Path, changes: dict[str, range], fails: range = range(0)) -> Comparison:
+    """100 questions of 300 characters, 20 of them without an answer. A variant changes those in its range: there it
+    finds what the baseline misses, and misses what the baseline finds."""
+    names = [f"question {number} ".ljust(300, "x") for number in range(100)]
+    questions = [Question(name, ("the passage",) if number < 80 else ()) for number, name in enumerate(names)]
+
+    def retrieve(query_text: str, k: int = 2, mode: str = "") -> Any:
+        number = int(query_text.split()[1])
+        if number in fails and mode:
+            raise StageFailed("call", "RuntimeError", "no such model\n" + "a long line of a traceback\n" * 200)
+        found = (number % 2 == 0) != (number in changes.get(mode, ()))
+        return [{"id": "1", "content": "the passage" if found else "another one", "score": 0.9}] if found or k else []
+
+    variants = {name: Variant(args={"retrieve": {"mode": name}}) for name in changes}
+    return test_measure.compare(home, variants, questions, functions={"retrieve": retrieve})
+
+
+def as_sent(result: Compared) -> str:
+    return pydantic_core.to_json(result.model_dump(), indent=2).decode()
+
+
+def test_a_large_comparison_fits_into_8000_characters(tmp_path: Path) -> None:
+    home = test_measure.make_home(tmp_path)
+    names = ["wide", "strict", "cosine", "no-reranker"]
+    done = hundred(home, {name: range(5 * place, 5 * place + 40) for place, name in enumerate(names)})
+    result = Compared.of(done)
+    assert 6000 < len(as_sent(result)) <= 8000
+    for row, whole in zip(result.rows[1:], done.rows[1:], strict=True):
+        lost = [query for queries in row.lost.values() for query in queries]
+        assert (len(whole.won), len(whole.lost)) == (20, 20)
+        assert (row.more["won"], row.more["lost"]) == (20 - len(row.won), 20 - len(lost))
+        assert len(row.won) == len(lost) == len(result.rows[1].won) >= 1  # each list is as long as the others
+        assert all(query.startswith("question ") and len(query) == 101 and query[-1] == "\u2026" for query in lost)
+        assert row.verdicts["found"].startswith("can't tell: 20 won, 20 lost")
+
+
+def test_lists_hold_ten_questions_where_there_is_room(tmp_path: Path) -> None:
+    [_, wide] = Compared.of(hundred(test_measure.make_home(tmp_path), {"wide": range(24)})).rows
+    assert len(wide.won) == sum(map(len, wide.lost.values())) == 10 and wide.more == {"won": 2, "lost": 2}
+    [alone] = Compared.of(hundred(test_measure.make_home(tmp_path / "b"), {})).rows
+    missed = [f"question {number} ".ljust(100, "x") + "\u2026" for number in range(1, 20, 2)]
+    assert alone.missed == {"retrieve never found it": missed}
+    assert alone.more == {"missed": 50}  # 40 with an answer, and 20 for which it finds something anyway
+
+
+def test_a_long_error_does_not_push_out_the_rest(tmp_path: Path) -> None:
+    names = ["wide", "strict", "cosine", "no-reranker"]
+    done = hundred(test_measure.make_home(tmp_path), {name: range(40) for name in names}, fails=range(90, 100))
+    result = Compared.of(done)
+    assert len(as_sent(result)) <= 8000
+    chatty = Compared.of(replace(done, notes=[f"warning {number}: " + "y" * 1000 for number in range(20)]))
+    assert len(as_sent(chatty)) <= 8000 and all(note.startswith("warning ") for note in chatty.notes)
+    for row in result.rows[1:] + chatty.rows[1:]:
+        assert row.failed == 10 and row.error and "RuntimeError during call: no such model" in row.error
+        assert row.won and row.lost
+
+
+def test_a_row_with_another_pipeline_scores_of_some_and_one_unfinished(tmp_path: Path) -> None:
+    done = hundred(test_measure.make_home(tmp_path), {"wide": range(4), "slow": range(4)})
+    baseline, wide, _ = done.rows
+    wide = replace(wide, pipeline="full", scores={"overlap": Mean(0.4381234, 7), "length": Mean(1234.56, 100)})
+    result = Compared.of(replace(done, rows=[baseline, wide], unfinished=["slow"]))
+    assert result.unfinished == ["slow"]
+    first, second = (row.model_dump() for row in result.rows)
+    assert "pipeline" not in first and "scores" not in first and "missed" not in first
+    assert second["pipeline"] == "full" and second["scores"] == {"overlap": 0.4381, "length": 1235}
+    assert second["scored"] == {"overlap": 7}
