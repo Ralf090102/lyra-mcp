@@ -2,7 +2,22 @@
 
 **First, a spike:** how long Claude Code waits for a tool, and whether progress messages change that. Measured with a tool that sleeps, on the installed version. The default of `limit_s` follows from it and is written down here.
 
-## `compare(project, pipeline=None, variants=[], args={}, save=None, against=None, limit_s=<from the spike>)`
+**The spike, 2026-12-27**, Claude Code 2.1.356 on macOS, `claude -p` with a stdio server whose tool sleeps:
+
+| Call | Settings | What happened |
+|---|---|---|
+| 1,900 s without a message | defaults | ended by Claude Code: "sent no response or progress for 1800s; aborting" |
+| 1,900 s with progress each minute | defaults | the result arrived |
+| 35 s without a message | no more than 10 s of silence allowed | ended after 30 s, since it looks every 30 s |
+| 35 s with progress every 3 s | the same | the result arrived |
+| 35 s with progress every 3 s | `MCP_TOOL_TIMEOUT` of 10 s | ended after 10 s: progress doesn't extend this one |
+| 25 s | moved to the background after 5 s | Claude got a note at once and could go on |
+
+- It asks for progress in every call, and it sends the server a cancellation when it gives up.
+- Its documentation adds: the limit for a whole call is about 28 hours unless somebody sets one, and in an interactive session a call moves to the background after two minutes.
+- **`limit_s` is 1500** (25 minutes). With a progress message after each question Claude Code never gives up. A client that doesn't show progress, or one very slow question, still leaves five minutes for the question that is running.
+
+## `compare(project, pipeline=None, variants=[], args={}, save=None, against=None, limit_s=1500)`
 1. `variants` are names from the manifest. `args` are variants made up for this call, arguments only: `{"wide": {"retrieve": {"k": 20}}}`. A name in both, or `baseline`, `before` or `now`, is an `InputError`.
 2. **Nothing in the call can set an environment variable, a pipeline outside the manifest or a path.** `save` and `against` are names, checked as in 06. `save` never replaces a result: the error for a taken name says that the user can, with `lyra compare --save … --replace`.
 3. The result has the rows, and per variant the verdicts, won, lost and notes. Queries are cut to 100 characters, and lists hold at most 10, with the number of the rest. The whole stays under 8,000 characters for 100 questions and four variants: when it doesn't, all lists are shortened evenly. Fields that have nothing to say are left out.
