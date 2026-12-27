@@ -8,8 +8,8 @@
 | 02-question-sets | done | 01 | 2 | any | CI run 52068814777 (`d277eb8`) green on both systems, all ten jobs. All 13 deliberate breaks noticed. inline · opus · 0 rounds · pass · 0 conflicts |
 | 03-statistics | done | none | 1 | any | CI run 52068814777 (`d277eb8`) green on both systems, with SciPy's p-values in the frameworks job. The run before it was red: rounding on x86 left 2e-17 where an interval starts at 0; fixed, with a test over 499 sizes. Of 2,000 comparisons of a setting that changes nothing, 2.9% gave a verdict with one variant and 2.1% with three. The simulated power agrees with the plan's table (`evidence/power.md`). All 11 deliberate breaks noticed. inline · opus · 0 rounds · pass · 0 conflicts |
 | 04-variants | done | 01 | 2 | any | CI run 52069765877 (`d398d3f`) green on both systems, all ten jobs. Real processes: at every start of a worker the toy looked for its earlier ones and found none alive, through baseline, two environments and an edit of the manifest in the middle; none with a variant's environment was left after the end, an error, a stop or a close (`test_trials.py`). All 36 deliberate breaks noticed, 3 of them after a test was added. inline · opus · 0 rounds · pass · 0 conflicts |
-| 05-comparison | ready | 02, 03, 04 | 3 | any | |
-| 06-saved-results | ready | 05 | 4 | any | |
+| 05-comparison | done | 02, 03, 04 | 3 | any | CI run 52070953920 (`7c9c47e`) green on both systems, all ten jobs. Over real processes, all five rows (another pipeline, arguments, an environment) give the numbers of a script that calls the toy's functions without Lyra (`test_measure_toy.py`). Of 33 deliberate breaks 30 were noticed; tests were added for two, and the third was a check that nothing needed, now removed. inline · opus · 0 rounds · pass · 0 conflicts |
+| 06-saved-results | done | 05 | 4 | any | CI run 52071423945 (`f104416`) green on both systems, all ten jobs. All 24 deliberate breaks noticed, 3 of them after a test was added. inline · opus · 0 rounds · pass · 0 conflicts |
 | 07-command-line | ready | 06 | 5 | any | |
 | 08-mcp-tools | ready | 07 | 6 | any | |
 | 09-docs | ready | 08 | 7 | any | |
