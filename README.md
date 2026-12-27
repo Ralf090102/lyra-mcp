@@ -5,6 +5,7 @@ Lyra lets Claude, or any other MCP client, run the single stages of a RAG that y
 It is for people who build or debug a RAG together with an AI assistant, and who want it to run one stage, change one parameter and compare, where it would otherwise read the code and guess.
 
 - **Any Python RAG**, whatever framework it uses, and any RAG that answers over HTTP.
+- **Better or not?** Lyra asks your own questions before and after a change, and answers `better`, `worse` or `can't tell`.
 - **Several projects at once.** Each runs in a process of its own and keeps its models loaded between calls.
 - **Windows and Linux.** Lyra needs Python 3.12 or newer. The RAG's own Python can be as old as 3.9.
 
@@ -160,6 +161,40 @@ Texts are cut to `max_chars` (500 unless you say otherwise, 0 for all of it), an
 
 If a step fails, `status` is `failed`, `error` says why, and the steps before it are still there to go on from.
 
+**`add_questions`** adds to the project's own questions, each with a quote from the passage that answers it. All are added, or none if one is wrong. With an empty `expect`, nothing in the data answers the question.
+
+```json
+{"project": "toy", "questions": [
+  {"query": "How do fish sleep?", "expect": ["Fish sleep with their eyes open"]},
+  {"query": "How long do dogs live?", "expect": []}]}
+```
+
+```json
+{"project": "toy", "questions": 2, "without_an_answer": 1}
+```
+
+**`compare`** asks all of them, under the RAG as it is and under each change. The changes are `variants` of the manifest, or `args` for this call only.
+
+```json
+{"project": "toy", "args": {"strict": {"retrieve": {"min_score": 0.3}}}}
+```
+
+```json
+{"project": "toy", "pipeline": "query", "questions": 2, "without_an_answer": 1,
+  "rows": [
+    {"name": "baseline", "found": "1 of 1 (21-100%)", "found_after": {"retrieve": 1, "rerank": 1},
+      "silent": "0 of 1 (0-79%)", "rank": 1.0, "documents": 1.0, "characters": 45, "seconds": 0.0009},
+    {"name": "strict", "args": {"retrieve": {"min_score": 0.3}},
+      "found": "1 of 1 (21-100%)", "found_after": {"retrieve": 1, "rerank": 1},
+      "silent": "1 of 1 (21-100%)", "rank": 1.0, "documents": 0.5, "characters": 16, "seconds": 0.0007,
+      "verdicts": {"found": "can't tell: 0 won, 0 lost, p = 1", "silent": "can't tell: 1 won, 0 lost, p = 1",
+        "rank": "can't tell: +0, p = 1"},
+      "won": ["How long do dogs live?"],
+      "notes": ["silent: 1 question changed, and was won; it takes 6 for a verdict"]}]}
+```
+
+`save` keeps the result under a name, and `against` compares with such a result later, after a change to the code or the index. The next section says how to read the rest.
+
 **`stop_project`** ends a project's process and frees its memory. The next run starts it again.
 
 ```json
@@ -170,9 +205,75 @@ If a step fails, `status` is `failed`, `error` says why, and the steps before it
 {"project": "toy", "was_running": true}
 ```
 
+## Is it better?
+
+A setting that helps one question can hurt three others. So Lyra asks every question whose answer you know, and counts. An assistant does this with `compare`; in a terminal it is `lyra compare`.
+
+**1. Write questions** into `~/.lyra/questions/toy.toml`. The repo has eight for the toy project in [docs/toy-questions.toml](docs/toy-questions.toml), to copy there. Two of them:
+
+```toml
+[[questions]]
+query = "When does a puppy know what it is called?"
+expect = ["learns its name within days"]
+
+[[questions]]
+query = "How long do dogs live?"
+expect = []
+```
+
+**2. Name the change** in the manifest. This one drops the passages with a low score:
+
+```toml
+[variants.strict]
+args = { retrieve = { min_score = 0.3 } }
+```
+
+**3. Compare.**
+
+```
+lyra compare toy --with strict
+```
+
+```
+toy, pipeline query: 5 questions with an answer, 3 without
+
+          found            after retrieve  silent  rank  characters  seconds
+baseline  5 of 5  57-100%               5  0 of 3  0.80         400   0.0011
+strict    4 of 5  38-96%                4  3 of 3  0.80         244  0.00089
+
+strict against baseline
+  found   can't tell  0 won, 1 lost  p = 1
+  silent  can't tell  3 won, 0 lost  p = 0.25
+  rank    can't tell                 p = 1
+
+  won   What does a cat cost per month?
+  won   Do owls sleep during the day?
+  won   How long do dogs live?
+  lost  When does a puppy know what it is called?   retrieve never found it
+
+Notes
+  found: 1 question changed, and was lost; it takes 6 for a verdict
+  silent: 3 questions changed, all won; it takes 6 for a verdict
+```
+
+`found` counts the questions for which a passage with the quote came out of the last step. `silent` counts those without an answer for which nothing came out. Here the cutoff keeps the RAG silent on three questions that it can't answer, and costs it one that it could. The verdict on both is `can't tell`: eight questions are too few to rule out chance.
+
+[docs/measuring.md](docs/measuring.md) says how to write questions that prove something, how many it takes, and how to compare the RAG with an earlier version of itself, also in CI.
+
+## The files
+
+Everything is in `~/.lyra`. The variable `LYRA_HOME`, or `--home` on the command line, names another folder.
+
+| Folder | What is in it |
+|---|---|
+| `projects/` | A manifest per project, and its hooks. |
+| `locks/` | What `lyra check` saw of each stage: parameters, and where the fields are in the result. |
+| `questions/` | A file per project with your questions and quotes. |
+| `results/` | What `--save` keeps: for each question a hash, the places of the right documents, counts, scores and times. |
+
 ## The manifest
 
-One TOML file per project, `~/.lyra/projects/<name>.toml`. The variable `LYRA_HOME`, or `--home` on the command line, names another folder than `~/.lyra`. A running server sees an edit at the next call.
+One TOML file per project, `~/.lyra/projects/<name>.toml`. A running server sees an edit at the next call.
 
 ### Top level
 
@@ -335,20 +436,25 @@ headers = { Authorization = "Bearer ${SEARCH_TOKEN}" }
 | `the worker was busy with another call for … s` | Each project runs one call at a time. Try again, or call `stop_project`. |
 | `the worker ended …` | The process died, often for want of memory. The end of its error output follows. |
 | `the service isn't reachable at …` | Start the service, or correct `url`. |
+| `has no questions yet` | Write some, see [docs/measuring.md](docs/measuring.md). |
+| `a comparison is running on …` | It has the project to itself. Wait for it, or end it with `stop_project`. |
+| `there is a saved result … already` | Choose another name, or replace it with `lyra compare … --save … --replace`. |
 | `is truncated, so the stage would see only the start of its text` | Pass `documents_from` with the run's id in place of the documents. |
 
 ## Security
 
 - **A manifest and its hooks run code as you**, like any script that you start. Read those that somebody else wrote before you use them.
 - **A tool call can't choose what is run.** The interpreter, folder, function, address and headers come from the manifest only. A call gives input, and values for parameters that the function has.
-- **`lyra init` runs none of the RAG's code.** `lyra check`, `run_stage` and `run_pipeline` do. `describe_stage` imports it for a stage that isn't `checked`.
+- **`lyra init` runs none of the RAG's code.** `lyra check`, `lyra compare`, `run_stage`, `run_pipeline` and `compare` do. `describe_stage` imports it for a stage that isn't `checked`.
 - **Lyra can't know what a function does.** If one writes or deletes something, so does a stage that calls it. Wrap functions that only read.
-- **Lyra stores no documents and no questions**, apart from what you write under `[check]`. Results stay in memory until the server ends.
+- **What Lyra stores.** Your questions and their quotes are in `questions/` as you or a client wrote them. A saved comparison has a hash in place of each question, no text of a document, and no value of an environment variable. The values in `args` are in there. All other results stay in memory until the server ends.
+- **What a client can write.** It can add questions and save the result of a comparison under a new name. It can't change or replace either.
 
 ## Known limits
 
 - One call at a time per project. Results that stream aren't supported; collect them in a hook.
-- After a change to the RAG's code, a running process still has the old one. `stop_project` ends it.
+- After a change to the RAG's code, a running process still has the old one. `stop_project` ends it. A comparison that is saved, or made against a saved one, starts a new process by itself.
+- Each server and each `lyra compare` has processes of its own, so a big RAG can be loaded twice. Call `stop_project` before you compare in a terminal.
 - `lyra init` finds Python functions only, in files whose path can be imported by name. A class that inherits a method from a place it can't follow may be drafted although it can't be built; `lyra check` then shows Python's own message.
 - A function in a hooks file can't be sent to a process pool on Windows. Put it in a module of the RAG.
 - A file in `root` that is named like a module of Python's standard library, such as `queue.py`, isn't found by the RAG's own imports.
@@ -358,6 +464,6 @@ headers = { Authorization = "Bearer ${SEARCH_TOKEN}" }
 
 ## Development
 
-`CLAUDE.md` has the commands and the layout, [docs/design.md](docs/design.md) the modules and the decisions, and [CHANGELOG.md](CHANGELOG.md) what changed since v1.
+`CLAUDE.md` has the commands and the layout, [docs/design.md](docs/design.md) the modules and the decisions, and [CHANGELOG.md](CHANGELOG.md) what changed in each version.
 
 MIT license.

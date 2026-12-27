@@ -64,4 +64,5 @@ Those of v2, and:
 A fresh critic returned 30 points, 21 of them important, several with a simulation or a line of code. The surprising ones were checked. All were taken. Those that changed the design: a comparison has the project to itself (04); errors leave the pairs (05); a tool call can't replace a saved result, and saving loads the code anew (06, 08); at most one question per passage (09); the real run confirms one setting chosen before it (10).
 
 ## Amendments
-None yet.
+- **2026-12-27, 09:** it also touches `CHANGELOG.md`, which the ticket forgot, and `tests/integration/test_stdio.py`, whose test runs the README's tool examples; the two new tools have theirs there. The toy's question set is a file of its own, `docs/toy-questions.toml`, so that a reader can copy it.
+- **2026-12-27, 09:** the advice on quotes follows the finished code. Only letters and digits are compared, so a hyphen at a line's end does no harm. A page number inside the quote does, and so does a number at either end of it.

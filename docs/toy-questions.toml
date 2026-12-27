@@ -1,0 +1,35 @@
+# Eight questions for the toy project of the README. Copy this file to ~/.lyra/questions/toy.toml.
+schema = 1
+
+[[questions]]
+query = "Can purring help a cat that is hurt?"
+expect = ["a purr can also calm a cat"]
+
+[[questions]]
+query = "When does a puppy know what it is called?"
+expect = ["learns its name within days"]
+
+[[questions]]
+query = "How do fish sleep?"
+expect = ["Fish sleep with their eyes open"]
+
+[[questions]]
+query = "Why do owls turn their heads?"
+expect = ["Owls turn their heads, not their eyes"]
+
+[[questions]]
+query = "Ano ang ibig sabihin ng bayanihan?"
+expect = ["pagtutulungan ng magkakapitbahay"]
+
+# Nothing in the data answers these three, though each is about something that is in there.
+[[questions]]
+query = "What does a cat cost per month?"
+expect = []
+
+[[questions]]
+query = "Do owls sleep during the day?"
+expect = []
+
+[[questions]]
+query = "How long do dogs live?"
+expect = []

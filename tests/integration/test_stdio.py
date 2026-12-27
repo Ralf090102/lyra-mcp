@@ -432,7 +432,8 @@ def test_the_readmes_examples_are_what_a_client_gets(connect: Connect, tmp_path:
     for tool, request, answer in readme_examples():
         assert steady(lyra.data(tool, **request)) == steady(answer), tool
         seen.append(tool)
-    assert seen == ["list_projects", "describe_stage", "run_stage", "run_pipeline", "stop_project"]
+    runs = ["list_projects", "describe_stage", "run_stage", "run_pipeline"]
+    assert seen == [*runs, "add_questions", "compare", "stop_project"]
 
 
 def test_lists_and_descriptions_are_short(connect: Connect, tmp_path: Path) -> None:
