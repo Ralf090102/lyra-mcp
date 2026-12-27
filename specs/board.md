@@ -7,7 +7,7 @@
 | 01-clearer-results | done | none | 1 | any | CI run 52066590331 (`34f4c28`) green on both systems, all ten jobs. 105 worker tests pass on each of Python 3.9, 3.11, 3.12, 3.14 and 3.15. All 3 deliberate breaks noticed. inline · opus · 0 rounds · pass · 0 conflicts |
 | 02-question-sets | done | 01 | 2 | any | CI run 52068814777 (`d277eb8`) green on both systems, all ten jobs. All 13 deliberate breaks noticed. inline · opus · 0 rounds · pass · 0 conflicts |
 | 03-statistics | done | none | 1 | any | CI run 52068814777 (`d277eb8`) green on both systems, with SciPy's p-values in the frameworks job. The run before it was red: rounding on x86 left 2e-17 where an interval starts at 0; fixed, with a test over 499 sizes. Of 2,000 comparisons of a setting that changes nothing, 2.9% gave a verdict with one variant and 2.1% with three. The simulated power agrees with the plan's table (`evidence/power.md`). All 11 deliberate breaks noticed. inline · opus · 0 rounds · pass · 0 conflicts |
-| 04-variants | ready | 01 | 2 | any | |
+| 04-variants | done | 01 | 2 | any | CI run 52069765877 (`d398d3f`) green on both systems, all ten jobs. Real processes: at every start of a worker the toy looked for its earlier ones and found none alive, through baseline, two environments and an edit of the manifest in the middle; none with a variant's environment was left after the end, an error, a stop or a close (`test_trials.py`). All 36 deliberate breaks noticed, 3 of them after a test was added. inline · opus · 0 rounds · pass · 0 conflicts |
 | 05-comparison | ready | 02, 03, 04 | 3 | any | |
 | 06-saved-results | ready | 05 | 4 | any | |
 | 07-command-line | ready | 06 | 5 | any | |
