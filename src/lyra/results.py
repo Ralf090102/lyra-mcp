@@ -61,7 +61,8 @@ def may_save(home: Path, project: str, name: str, replace: bool = False, against
     if name == against:
         raise InputError(f"{name!r} is what this run is compared with. Save it under another name")
     if path.exists() and not replace:
-        raise InputError(f"there is a saved result {name!r} already. Another name keeps both")
+        replaces = f"`lyra compare {project} --save {name} --replace` replaces it"
+        raise InputError(f"there is a saved result {name!r} already. Another name keeps both, and {replaces}")
 
 
 def save(home: Path, project: str, name: str, comparison: Comparison, replace: bool = False) -> None:

@@ -347,6 +347,11 @@ def test_an_error_is_no_evidence_for_a_setting(home: Path) -> None:
     assert row.notes == ["10 questions are left out of the comparison, since they ended in an error on one side"]
 
 
+def test_one_question_with_an_error_is_told_as_one(home: Path) -> None:
+    done = compare(home, {"v": at(3)}, questions(20), functions=failing(lambda n, k: k == 2 and n == 10))
+    assert done.rows[1].notes == ["1 question is left out of the comparison, since it ended in an error on one side"]
+
+
 def test_a_baseline_that_fails_at_the_first_question_raises_the_targets_own_error(home: Path) -> None:
     with pytest.raises(StageFailed, match="no luck with q0") as caught:
         compare(home, {"v": at(3)}, questions(4), functions=failing(lambda n, k: k == 2))

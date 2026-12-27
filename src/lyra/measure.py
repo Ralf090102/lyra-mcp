@@ -547,8 +547,9 @@ def _left_out(first: Row, row: Row, against: dict[str, Difference], questions: l
     both = first.results.keys() & row.results.keys()
     notes = []
     if errors := len(questions) - len(both):
+        who = "it" if errors == 1 else "they"
         notes.append(
-            f"{_questions(errors)} {_are(errors)} left out of the comparison, since they ended in an error on one side"
+            f"{_questions(errors)} {_are(errors)} left out of the comparison, since {who} ended in an error on one side"
         )
     for measured, one in against.items():
         if measured.startswith(SCORES) and (missing := len(both) - one.pairs):
