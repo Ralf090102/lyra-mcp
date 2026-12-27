@@ -559,7 +559,8 @@ class Engine:
         if connector is None:
             return
         connector.stop()
-        del workers.connectors["call"]  # it can't start again
+        with self._lock:
+            del workers.connectors["call"]  # it can't start again
 
     @contextmanager
     def _bookkeeping(self) -> Iterator[list[_Workers]]:
@@ -657,7 +658,7 @@ class Trial:
         self._engine, self._target, self._fresh = engine, target, fresh
         self._own = own  # for processes that nobody else can use: they have another environment, or hooks of old
         self._now = target  # what the process that may be there was started from
-        self._folder: tempfile.TemporaryDirectory[str] | None = None
+        self._copy: Path | None = None  # of the hooks as they were
         self._over = False
 
     def plan(self, pipeline: str, variant: Variant = UNCHANGED) -> Plan:
@@ -701,8 +702,9 @@ class Trial:
         """End what nobody else can use. The process with the project's own environment stays."""
         self._over = True
         self._engine._end([self._own])
-        if self._folder:
-            self._folder.cleanup()
+        if self._copy:
+            with contextlib.suppress(OSError):  # a scanner may be reading it, on Windows
+                self._copy.unlink()
 
     def _check(self) -> None:
         with self._engine._lock:
@@ -728,18 +730,21 @@ class Trial:
         return self._now
 
     def _hooks(self) -> Path | None:
-        """The hooks file for a new process: a copy, if the file has been changed since the trial opened."""
+        """The hooks file for a new process: a copy, if the file has been changed since the trial opened. It lies beside
+        the original, since hooks can look for other files there."""
         path = self._target.manifest.hooks
         if path is None:
             return None
         with contextlib.suppress(OSError):
             if path.read_bytes() == self._target.hooks:
                 return path
-        if self._folder is None:
-            folder = tempfile.TemporaryDirectory(prefix="lyra-", ignore_cleanup_errors=True)
-            (Path(folder.name) / path.name).write_bytes(self._target.hooks)
-            self._folder = folder
-        return Path(self._folder.name) / path.name
+        if self._copy is None:
+            with tempfile.NamedTemporaryFile(
+                dir=path.parent, prefix=f".{path.stem}-", suffix=".py", delete=False
+            ) as file:
+                self._copy = Path(file.name)
+                file.write(self._target.hooks)
+        return self._copy
 
 
 def _taken(project: str) -> str:

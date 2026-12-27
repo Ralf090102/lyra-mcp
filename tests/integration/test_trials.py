@@ -47,7 +47,10 @@ env = { TOY_MODE = "loose" }
 TAG = """
 
 def tag(query, documents):
-    return [{**document, "content": "first"} for document in documents]
+    from pathlib import Path
+
+    beside = Path(__file__).with_name("words.txt").read_text()
+    return [{**document, "content": "first" + beside} for document in documents]
 """
 
 
@@ -60,6 +63,7 @@ def home(tmp_path: Path) -> Path:
     text = manifest.read_text(encoding="utf-8").replace("env = {", 'env = { TOY_MODE = "manifest",')
     manifest.write_text(text + PROCESS, encoding="utf-8")
     hooks.write_text(hooks.read_text(encoding="utf-8") + TAG, encoding="utf-8")
+    hooks.with_name("words.txt").write_text(" words", encoding="utf-8")
     return home
 
 
@@ -202,11 +206,13 @@ def test_a_process_of_a_trial_never_loads_hooks_that_were_edited_during_it(
         assert [run.error for run in runs] == [None, None]
         return [(run.steps[-1].output.documents or [])[0].content for run in runs]
 
+    files = sorted((home / "projects").iterdir())
     with engine.trial("toy") as trial:
         edit(home / "projects" / "toy_hooks.py", '"first"', '"second"')
-        assert answers(trial) == ["first", "first"]
+        assert answers(trial) == ["first words", "first words"]
+    assert sorted((home / "projects").iterdir()) == files
     with engine.trial("toy") as trial:
-        assert answers(trial) == ["second", "second"]
+        assert answers(trial) == ["second words", "second words"]
 
 
 def test_a_call_and_a_trial_refuse_each_other_at_once(engine: Engine, home: Path) -> None:

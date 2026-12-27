@@ -1316,6 +1316,39 @@ def test_a_trial_has_the_project_to_itself(home: Path) -> None:
     assert [project.state for project in engine.projects()] == ["running", "running", "stopped"]
 
 
+def test_projects_can_be_listed_while_a_trial_ends_its_process(home: Path) -> None:
+    """The listing looks whether there is a process and then takes it. The trial must not take it away in between."""
+    looked, gone = threading.Event(), threading.Event()
+
+    class Watched(dict[str, Any]):
+        def __contains__(self, name: object) -> bool:
+            there = super().__contains__(name)
+            looked.set()
+            gone.wait(0.5)
+            return there
+
+        def __delitem__(self, name: str) -> None:
+            super().__delitem__(name)
+            gone.set()
+
+    fakes, listings = Fakes(), []
+    engine = Engine(home, fakes)
+
+    def listed() -> None:
+        listings.append(in_thread(engine.projects))
+        assert looked.wait(10)
+
+    with engine.trial("toy") as trial:
+        trial.run(trial.plan("query"), {"query": "x"})
+        [workers] = [workers for workers in engine._alive if workers.connectors]
+        workers.connectors = Watched(workers.connectors)
+        fakes.made[0].stopping = listed
+        trial.run(trial.plan("query", OTHER_ENV), {"query": "x"})
+        assert gone.is_set()
+        [listing] = listings
+        assert [project.name for project in listing()] == ["toy"]
+
+
 def test_a_trial_doesnt_open_while_a_call_is_running(home: Path) -> None:
     gate = Gate()
     fakes = Fakes(retrieve=gate)
@@ -1576,9 +1609,9 @@ def test_a_process_started_after_an_edit_of_the_hooks_gets_them_as_they_were(hom
         for variant in (Variant(), OTHER_ENV, Variant()):
             trial.run(trial.plan("full", variant), QUESTION)
         used = [fake.manifest.hooks for fake in fakes.made]
-        assert len(used) == 3 and used[0] == hooks and used[1] == used[2] and used[1] and used[1].name == hooks.name
-        assert used[1].read_bytes() == before
-    assert not used[1].parent.exists()
+        assert len(used) == 3 and used[0] == hooks and used[1] == used[2] != hooks and used[1]
+        assert used[1].parent == hooks.parent and used[1].read_bytes() == before
+    assert not used[1].exists()
     assert [fake.running for fake in fakes.made] == [False] * 3
 
 
