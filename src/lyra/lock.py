@@ -35,6 +35,7 @@ class StageLock(BaseModel):
     args: dict[str, Any]  # what the check passed; not part of the definition
     params: list[Param]
     accepts_extra: bool
+    doc: str | None = None  # Lyra 0.2 wrote none
     mapping: Mapping
     sample: Sample
 
@@ -104,7 +105,7 @@ def definition(stage: Stage, hooks: bytes) -> str:
 
 
 def differences(entry: StageLock, live: StageDescription) -> list[str]:
-    """How the target's signature differs from the locked one, one line per parameter."""
+    """How the target's signature differs from the locked one, one line per parameter. A docstring isn't part of it."""
     before = {param.name: param for param in entry.params}
     now = {param.name: param for param in live.params}
     lines = [f"`{name}` is gone" for name in before if name not in now]

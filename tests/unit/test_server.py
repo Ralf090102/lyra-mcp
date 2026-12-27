@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 from typing import Any
 
 import pytest
@@ -42,6 +43,15 @@ def test_a_long_metadata_value_marks_the_document() -> None:
         "length": 3,
         "metadata_lengths": {"page": 5},
     }
+
+
+def test_the_arguments_of_a_run_are_shown_and_long_text_in_them_is_cut() -> None:
+    args = {"k": 5, "prompt": "é" * 10_000, "filter": {"lang": ["x" * 201, "y" * 200]}}
+    before = copy.deepcopy(args)
+    run = StageRun("r1", "p", "generate", StageOutput(answer="a", seconds=1, cold=False), args, [], "d")
+    shown = StageResult.of(run, 500).model_dump()
+    assert shown["args"] == {"k": 5, "prompt": "é" * 200 + "…", "filter": {"lang": ["x" * 200 + "…", "y" * 200]}}
+    assert args == before
 
 
 def test_metadata_that_is_not_text() -> None:

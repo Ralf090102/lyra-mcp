@@ -58,6 +58,7 @@ class StageRun:
     args: dict[str, Any]  # as used: the manifest's, with this run's over them
     warnings: list[str]  # the engine's, then the connector's own from `output.warnings`
     definition: str  # which version of the stage ran; `record_check` puts it in the lock
+    documents_in: int | None = None  # how many documents it was given; None if it was given no list
 
 
 @dataclass(frozen=True)
@@ -222,7 +223,7 @@ class Engine:
             entry = target.entries.get(stage)
             locked = None if live else target.checked(config)
             if locked:
-                description = StageDescription(params=locked.params, accepts_extra=locked.accepts_extra)
+                description = StageDescription(params=locked.params, accepts_extra=locked.accepts_extra, doc=locked.doc)
             else:
                 description = self._signature(target, config, again=live)
             view = StageView(
@@ -296,6 +297,7 @@ class Engine:
                 args=run.args,
                 params=description.params,
                 accepts_extra=description.accepts_extra,
+                doc=description.doc,
                 mapping=run.output.mapping,
                 sample=Sample(
                     seconds=run.output.seconds,
@@ -385,6 +387,7 @@ class Engine:
                 args=args,
                 warnings=warnings + output.warnings,
                 definition=target.definition(stage),
+                documents_in=len(input["documents"]) if "documents" in input else None,
             )
             self._runs[run.run_id] = replace(run, output=kept)
             if len(self._runs) > KEPT_RUNS:

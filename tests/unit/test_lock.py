@@ -27,6 +27,7 @@ def entry(**changes: Any) -> StageLock:
         "args": {"k": 5},
         "params": [Param(name="k", type="int", required=False, default=5)],
         "accepts_extra": False,
+        "doc": "Searches the index.",
         "mapping": Mapping(documents="0"),
         "sample": Sample(seconds=21.0, documents=3),
     }
@@ -47,11 +48,21 @@ def test_the_file_has_the_documented_form(tmp_path: Path) -> None:
                 "args": {"k": 5},
                 "params": [{"name": "k", "type": "int", "required": False, "default": 5, "bound_to": None}],
                 "accepts_extra": False,
+                "doc": "Searches the index.",
                 "mapping": {"documents": "0", **unset},
                 "sample": {"seconds": 21.0, "documents": 3},
             }
         },
     }
+
+
+def test_a_lock_of_lyra_0_2_has_no_docstrings(tmp_path: Path) -> None:
+    path = tmp_path / "toy.json"
+    write_entry(path, "retrieve", entry())
+    old = json.loads(path.read_text(encoding="utf-8"))
+    del old["stages"]["retrieve"]["doc"]
+    path.write_text(json.dumps(old), encoding="utf-8")
+    assert read_lock(path) == {"retrieve": entry(doc=None)}
 
 
 def test_an_entry_is_replaced_and_its_neighbours_stay(tmp_path: Path) -> None:
@@ -149,7 +160,7 @@ def test_differences_are_named_one_by_one() -> None:
         strict=True,
     ):
         assert all(word in line for word in words), line
-    assert differences(locked, StageDescription(params=locked.params)) == []
+    assert differences(locked, StageDescription(params=locked.params, doc="Other words.")) == []
 
 
 def test_the_commit_of_the_target(tmp_path: Path) -> None:

@@ -108,7 +108,7 @@ The examples are what a client sends and gets with the project from above.
   "pipelines": ["query: retrieve > rerank (input: query)"]}]}
 ```
 
-**`describe_stage`** shows what a stage runs and what can be tuned.
+**`describe_stage`** shows what a stage runs, what can be tuned, and the function's own docstring.
 
 ```json
 {"project": "toy", "stage": "rerank"}
@@ -118,10 +118,11 @@ The examples are what a client sends and gets with the project from above.
 {"project": "toy", "stage": "rerank", "kind": "rerank", "call": "toy.search:Reranker().rerank",
   "input": {"query": "query", "documents": "search_results"}, "args": {},
   "parameters": [{"name": "top_k", "type": "int", "default": 2}],
+  "doc": "Shorter documents first. Takes and returns dicts.",
   "lock": "checked", "checked_on": "2026-12-25"}
 ```
 
-**`run_stage`** runs one stage. `args` go over the manifest's for this run only.
+**`run_stage`** runs one stage. `args` go over the manifest's for this run only, and the result shows those that were used.
 
 ```json
 {"project": "toy", "stage": "retrieve", "input": {"query": "Do cats purr or do dogs bark?"},
@@ -129,7 +130,7 @@ The examples are what a client sends and gets with the project from above.
 ```
 
 ```json
-{"run_id": "r1", "stage": "retrieve", "seconds": 0.001, "cold": true,
+{"run_id": "r1", "stage": "retrieve", "args": {"k": 1}, "seconds": 0.001, "cold": true,
   "documents": [{"id": "cat", "score": 0.3333333333333333, "content": "Cats purr when they are happy,",
     "metadata": {"length": 912, "source": "cat.txt"}, "truncated": true, "length": 912}]}
 ```
@@ -141,7 +142,7 @@ Texts are cut to `max_chars` (500 unless you say otherwise, 0 for all of it), an
   "documents_from": "r1"}
 ```
 
-**`run_pipeline`** runs stages in order. The last one comes back in full, the earlier ones as ids and scores.
+**`run_pipeline`** runs stages in order. The last one comes back in full, the earlier ones as ids and scores. `documents_in` is how many documents a step was given, so a step that drops some is easy to find.
 
 ```json
 {"project": "toy", "pipeline": "query", "input": {"query": "Do cats purr or do dogs bark?"},
@@ -150,7 +151,7 @@ Texts are cut to `max_chars` (500 unless you say otherwise, 0 for all of it), an
 
 ```json
 {"status": "ok",
-  "result": {"run_id": "r3", "stage": "rerank", "seconds": 0.0, "cold": true,
+  "result": {"run_id": "r3", "stage": "rerank", "args": {"top_k": 1}, "documents_in": 2, "seconds": 0.0, "cold": true,
     "documents": [{"id": "dog", "score": 1.0, "content": "Dogs bark at strangers. A dog learns its name within days.",
       "metadata": {"length": 58, "source": "dog.txt"}}]},
   "earlier_steps": [{"run_id": "r2", "stage": "retrieve", "seconds": 0.001, "cold": false,

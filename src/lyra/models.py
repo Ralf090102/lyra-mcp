@@ -48,6 +48,7 @@ class Param(_Model):
 class StageDescription(_Model):
     params: list[Param] = Field(default_factory=list)
     accepts_extra: bool = False
+    doc: str | None = None  # the function's docstring, cut when it is long
 
 
 class Mapping(_Model):

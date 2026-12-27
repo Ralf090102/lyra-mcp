@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -30,6 +31,7 @@ from tests.unit.test_process import TARGETS, exists, lines, wait_for
 
 pytestmark = pytest.mark.timeout(180)  # a slow machine starts these processes several times as slowly
 
+REPO = Path(__file__).resolve().parents[2]
 QUESTION = {"query": "Do cats purr or do dogs bark?"}
 CAT = "Cats purr when they are happy, and a purr can also calm a cat that is hurt. " * 12
 DOG = "Dogs bark at strangers. A dog learns its name within days."
@@ -63,6 +65,12 @@ def check(home: Path, stage: str, given: dict[str, Any]) -> None:
         engine.record_check("toy", stage, description, engine.run_stage("toy", stage, given, use_lock=False))
     finally:
         engine.close()
+
+
+def run_lyra(home: Path, *args: str | Path) -> None:
+    command = [Path(sys.executable).with_name("lyra.exe" if os.name == "nt" else "lyra"), *args]
+    done = subprocess.run(command, env=environment(home), capture_output=True, encoding="utf-8", timeout=50)
+    assert done.returncode == 0, done.stdout + done.stderr
 
 
 def text(result: CallToolResult) -> str:
@@ -348,6 +356,76 @@ def test_every_tool_says_what_it_returns(connect: Connect, tmp_path: Path) -> No
     lyra.data("stop_project", project="toy")
     add_project(tmp_path / "lyra home", "broken", "")
     assert "stages: at least one is needed" in str(lyra.data("list_projects"))
+
+
+def test_a_result_explains_itself(connect: Connect, tmp_path: Path) -> None:
+    """In the first trial `k=5` gave two documents, and nothing in the result said that five had been asked for."""
+    lyra = connect(make_home(tmp_path))
+    run = lyra.data("run_pipeline", project="toy", pipeline="query", input=QUESTION, args={"rerank": {"top_k": 1}})
+    [retrieve], rerank = run["earlier_steps"], run["result"]
+    assert (retrieve["args"], rerank["args"]) == ({"k": 3}, {"top_k": 1})
+    assert "documents_in" not in retrieve
+    assert rerank["documents_in"] == len(retrieve["documents"]) == 2 and len(rerank["documents"]) == 1
+    plain = lyra.data("run_stage", project="toy", stage="rerank", input=QUESTION, documents_from=retrieve["run_id"])
+    assert "args" not in plain and plain["documents_in"] == 2
+
+
+def test_a_docstring_tells_a_client_what_the_parameters_do(connect: Connect, tmp_path: Path) -> None:
+    home = make_home(tmp_path)
+    lyra = connect(home)
+    asked = {"project": "toy", "stage": "retrieve"}
+    doc = "Hits and a timing, or one text when `formatted`."
+    live = lyra.data("describe_stage", **asked)
+    assert (live["lock"], live["doc"]) == ("unchecked", doc)
+    assert "doc" not in lyra.data("describe_stage", project="toy", stage="generate")
+
+    lyra.data("stop_project", project="toy")
+    check(home, "retrieve", QUESTION)
+    built = events(home)
+    locked = lyra.data("describe_stage", **asked)
+    assert (locked["lock"], locked["doc"]) == ("checked", doc)
+
+    lock = home / "locks" / "toy.json"
+    old = json.loads(lock.read_text(encoding="utf-8"))
+    del old["stages"]["retrieve"]["doc"]  # as Lyra 0.2.0 wrote it
+    lock.write_text(json.dumps(old), encoding="utf-8")
+    assert lyra.data("describe_stage", **asked) == {name: value for name, value in locked.items() if name != "doc"}
+    assert events(home) == built and lyra.data("list_projects")["projects"][0]["worker"] == "stopped"
+
+
+def readme_examples() -> Iterator[tuple[str, dict[str, Any], dict[str, Any]]]:
+    """Each tool with what the README sends and gets, in the README's order."""
+    section = (REPO / "README.md").read_text(encoding="utf-8").partition("\n## The tools\n")[2].partition("\n## ")[0]
+    for part in section.split("\n**`")[1:]:
+        blocks = [json.loads(block) for block in re.findall(r"```json\n(.*?)```", part, re.DOTALL)]
+        requests = blocks if len(blocks) > 1 else [{}, *blocks]  # `list_projects` takes nothing
+        for request, answer in zip(requests[::2], requests[1::2], strict=False):  # one request has no answer there
+            yield part.partition("`")[0], request, answer
+
+
+def test_the_readmes_examples_are_what_a_client_gets(connect: Connect, tmp_path: Path) -> None:
+    """Made as the README says: `lyra init`, a question, `lyra check`."""
+    home = tmp_path / "home"
+    readme = (REPO / "README.md").read_text(encoding="utf-8")
+    question = re.search(r"```toml\n(\[check\].*?)```", readme, re.DOTALL)
+    assert question
+    run_lyra(home, "init", TOY_ROOT, "--name", "toy", "--python", sys.executable)
+    manifest = home / "projects" / "toy.toml"
+    draft = manifest.read_text(encoding="utf-8")
+    manifest.write_text(draft[: draft.index("[check]")] + question[1], encoding="utf-8")
+    run_lyra(home, "check", "toy")
+
+    def steady(value: Any) -> Any:
+        """Without what differs from run to run."""
+        if isinstance(value, dict):
+            return {key: "" if key in ("seconds", "checked_on") else steady(item) for key, item in value.items()}
+        return [steady(item) for item in value] if isinstance(value, list) else value
+
+    lyra, seen = connect(home), []
+    for tool, request, answer in readme_examples():
+        assert steady(lyra.data(tool, **request)) == steady(answer), tool
+        seen.append(tool)
+    assert seen == ["list_projects", "describe_stage", "run_stage", "run_pipeline", "stop_project"]
 
 
 def test_lists_and_descriptions_are_short(connect: Connect, tmp_path: Path) -> None:

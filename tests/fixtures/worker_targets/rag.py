@@ -39,7 +39,10 @@ def raise_error() -> None:
 
 
 def raise_long() -> None:
-    raise LookupError("the start" + "." * 5000 + "the end")
+    try:
+        raise LookupError("the start" + "." * 5000 + "the end")
+    except LookupError as error:
+        raise RuntimeError("no index") from error
 
 
 def interrupt() -> None:

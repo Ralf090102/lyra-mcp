@@ -305,6 +305,15 @@ def test_a_new_result_shape_is_recorded_by_the_next_check(tmp_path: Path, toy: P
     assert set(statuses(home).values()) == {"checked"}
 
 
+def test_a_changed_docstring_is_no_change(tmp_path: Path, toy: Path) -> None:
+    home = make_home(tmp_path, toy)
+    assert lyra(home, "check").returncode == 0
+    assert entry(home, "rerank")["doc"] == "Shorter documents first. Takes and returns dicts."
+    edit(toy / "toy" / "search.py", ("Shorter documents first.", "Longer documents last."))
+    same = lyra(home, "check", "--signatures")
+    assert same.returncode == 0 and "4 ok" in same.stdout and same.stdout.count("ok, as in the last check\n") == 4
+
+
 def test_a_changed_signature_is_named_without_a_call(tmp_path: Path, toy: Path) -> None:
     """What happened to Orion: its `query` lost a parameter, and only a failing call told. (D9)"""
     home = make_home(tmp_path, toy)
@@ -482,8 +491,8 @@ def test_a_traceback_is_shown_when_it_leads_into_the_target(tmp_path: Path, toy:
     assert plain.returncode == debug.returncode == 1
     for told in ("AttributeError during resolve", "'qury'", "ModuleNotFoundError during import", "'toy.anwser'"):
         assert told in plain.stdout
-    assert plain.stdout.count("Traceback") == 1 and 'search.py", line' in plain.stdout
-    assert debug.stdout.count("Traceback") == 3
+    assert plain.stdout.count('  File "') == 1 and 'search.py", line' in plain.stdout
+    assert debug.stdout == plain.stdout
 
 
 def test_names_that_do_not_exist(tmp_path: Path) -> None:

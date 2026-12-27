@@ -13,6 +13,9 @@ from lyra.models import Document, StageKind
 from lyra.runtime.connector import State
 
 
+ARG_CHARS = 200  # of a text in `args`; the rest is cut
+
+
 def _unset(value: Any) -> bool:
     return value is None
 
@@ -82,6 +85,7 @@ class StageInfo(_Model):
     input: dict[str, str] = Field(description="what `input` takes -> the target's own parameter")
     args: dict[str, Any] = Field(description="set by the manifest; a run's `args` go over them")
     parameters: list[Parameter] = Field(description="what `args` can set")
+    doc: str | None = Field(default=None, exclude_if=_unset, description="the function's own docstring")
     any_parameter: bool = Field(default=False, exclude_if=_empty, description="`args` may hold other names too")
     lock: LockStatus = Field(description="whether `lyra check` has proved the stage as it is now")
     checked_on: str | None = Field(default=None, exclude_if=_unset)
@@ -100,6 +104,7 @@ class StageInfo(_Model):
             input=stage.input,
             args=stage.args,
             parameters=[Parameter(**param.model_dump(exclude={"bound_to"})) for param in view.tunable],
+            doc=view.description.doc,
             any_parameter=view.description.accepts_extra,
             lock=view.status,
             checked_on=f"{view.checked_at:%Y-%m-%d}" if view.checked_at else None,
@@ -142,6 +147,10 @@ class DocumentText(DocumentScore):
 class _Step(_Model):
     run_id: str = Field(description="for `documents_from`")
     stage: str
+    args: dict[str, Any] = Field(
+        default={}, exclude_if=_empty, description="as used: the manifest's, with the run's over them; long text is cut"
+    )
+    documents_in: int | None = Field(default=None, exclude_if=_unset, description="how many documents it was given")
     seconds: float
     cold: bool = Field(description="the stage's first success in this worker, so the time includes loading")
     answer: str | None = Field(default=None, exclude_if=_unset)
@@ -151,12 +160,23 @@ class _Step(_Model):
     warnings: list[str] = Field(default=[], exclude_if=_empty)
 
 
+def _brief(value: Any) -> Any:
+    """With long texts cut, and marked by the last character."""
+    if isinstance(value, dict):
+        return {name: _brief(item) for name, item in value.items()}
+    if isinstance(value, list):
+        return [_brief(item) for item in value]
+    return value[:ARG_CHARS] + "…" if isinstance(value, str) and len(value) > ARG_CHARS else value
+
+
 def _step(run: StageRun, max_chars: int) -> dict[str, Any]:
     output, answer = run.output, run.output.answer
     cut = answer is not None and 0 < max_chars < len(answer)
     return {
         "run_id": run.run_id,
         "stage": run.stage,
+        "args": _brief(run.args),
+        "documents_in": run.documents_in,
         "seconds": round(output.seconds, 3),
         "cold": output.cold,
         "answer": answer[:max_chars] if answer and cut else answer,

@@ -11,7 +11,6 @@ import errno
 import io
 import json
 import os
-import re
 import signal
 import sys
 import textwrap
@@ -21,7 +20,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from lyra.errors import InputError, LyraError, ManifestError, NotFoundError, StageFailed
+from lyra.errors import InputError, LyraError, ManifestError, NotFoundError
 
 if TYPE_CHECKING:
     from lyra.engine import Engine, StageRun
@@ -204,16 +203,6 @@ def _needs(manifest: Manifest, name: str) -> set[str]:
     return direct.union(*(_needs(manifest, supplier) for supplier in direct))
 
 
-def _why(error: LyraError, debug: bool) -> str:
-    """The error's text, without a traceback in which no line is the target's, as after a typo in `call`."""
-    if isinstance(error, StageFailed) and not debug:
-        files = re.findall(r'File "(.+?)", line \d', error.detail)
-        others = ("<frozen importlib", str(Path(__file__).parent))  # Python's import and Lyra itself
-        if files and all(file.startswith(others) or Path(file).parent.name == "importlib" for file in files):
-            return str(StageFailed(error.phase, error.type, error.message))
-    return str(error)
-
-
 def _short(text: str) -> str:
     return " ".join(text.split())[:SHOWN]
 
@@ -275,7 +264,7 @@ class _Check:
                     return self.end("failed", "it was edited during the check, so nothing was recorded")
                 self.engine.record_check(project, stage.name, seen.description, run)
         except LyraError as error:
-            return self.end("failed", _why(error, self.console.debug))
+            return self.end("failed", str(error))
         self.runs[stage.name] = run
         for line in _seen(run):
             self.console.say(f"  {line}")
@@ -311,7 +300,7 @@ class _Check:
             view = self.engine.describe(self.manifest.name, stage.name, live=True)
             changes = self.engine.compare(self.manifest.name, stage.name, view.description)
         except LyraError as error:
-            return self.end("failed", _why(error, self.console.debug))
+            return self.end("failed", str(error))
         if changes is None:
             return self.end("skipped", "it has never been checked, so there is nothing to compare with")
         if changes:

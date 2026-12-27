@@ -44,6 +44,7 @@ FOUND = [
 
 
 def retrieve(query_text: str, k: int = 3, formatted: bool = False) -> Any:
+    """Finds what fits."""
     return (FOUND[:k], {"total": 0.01})
 
 
@@ -116,7 +117,7 @@ class Fake:
             if isinstance(function, LyraError):  # a target that can't even be loaded
                 raise function
             bound = {target: canonical for canonical, target in stage.input.items()}
-            description = StageDescription()
+            description = StageDescription(doc=function.__doc__)
             for param in inspect.signature(function).parameters.values():
                 if param.kind is param.VAR_KEYWORD:
                     description.accepts_extra = True
@@ -221,6 +222,18 @@ def test_a_stage_runs_with_its_mapped_input_and_the_manifests_args(home: Path) -
     assert (run.run_id, run.project, run.stage, run.args) == ("r1", "toy", "retrieve", {"k": 3})
     assert run.output.documents == [Document(**found) for found in FOUND]
     assert run.output.mapping.documents == "0"
+
+
+def test_a_run_says_how_many_documents_it_was_given(home: Path) -> None:
+    engine = Engine(home, Fakes(rerank=lambda query, search_results: []))
+    run = engine.run_pipeline("toy", "full", {"query": "x", "reference": "y"})
+    assert [(step.stage, step.documents_in) for step in run.steps] == [
+        ("retrieve", None),
+        ("rerank", 2),  # and none out: this is the step that dropped them
+        ("generate", 0),
+        ("evaluate", 0),
+    ]
+    assert engine.run_stage("toy", "generate", {"query": "x"}).documents_in is None  # it takes some, and got none
 
 
 CAT = {"id": "cat", "content": "Cats purr."}
@@ -361,9 +374,11 @@ def test_describe_answers_from_the_lock_without_a_worker_unless_asked_for_live(h
     assert (view.status, view.live, view.config.args) == ("checked", False, {"k": 3})
     assert view.checked_at is not None
     assert [param.name for param in view.tunable] == ["k", "formatted"]
+    assert view.description.doc == "Finds what fits."
     fakes.functions["retrieve"] = lambda query_text, limit=3: FOUND
     live = engine.describe("toy", "retrieve", live=True)
     assert live.live and [param.name for param in live.tunable] == ["limit"]
+    assert live.description.doc is None
 
 
 def test_the_lock_records_the_check_and_nothing_the_target_said(home: Path) -> None:

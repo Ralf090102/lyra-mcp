@@ -18,9 +18,10 @@ import threading
 import traceback
 import warnings
 from types import ModuleType
-from typing import Any, BinaryIO, Callable, Dict, List, Optional, Tuple
+from typing import Any, BinaryIO, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+NOT_THE_TARGETS = (HERE, os.path.dirname(os.path.abspath(importlib.__file__)))  # frames that would only distract
 
 
 def load(name: str, path: str) -> ModuleType:
@@ -78,6 +79,41 @@ async def settle(awaitable: Any) -> Tuple[Any, Optional[BaseException]]:
         return None, error
 
 
+def frames(stack: Iterable[traceback.FrameSummary]) -> str:
+    """The frames that aren't the worker's or those of Python's import, without the marks under each line."""
+    kept = [
+        (frame.filename, frame.lineno or 0, frame.name, frame.line)
+        for frame in stack
+        if not frame.filename.startswith("<frozen importlib")
+        and os.path.dirname(os.path.normpath(frame.filename)) not in NOT_THE_TARGETS
+    ]
+    return "".join(traceback.StackSummary.from_list(kept).format())
+
+
+def story(error: traceback.TracebackException, last: bool = True) -> Iterator[str]:
+    """How an error came about: what led to it as Python shows it, then its own frames.
+
+    The type and message of the last one are left out, since the reply has them.
+    """
+    before, link = error.__cause__, "The above exception was the direct cause of the following exception"
+    if before is None and not error.__suppress_context__:
+        before, link = error.__context__, "During handling of the above exception, another exception occurred"
+    if before is not None:
+        yield from story(before, last=False)
+        yield f"\n{link}:\n\n"
+    own = frames(error.stack)
+    if own and not last:
+        yield "Traceback (most recent call last):\n"
+    yield own
+    said = list(error.format_exception_only())
+    if last:  # indented lines before the type show where a syntax error is, and notes may follow it
+        del said[next(index for index, line in enumerate(said) if not line.startswith(" "))]
+    yield from said
+    for member in getattr(error, "exceptions", None) or ():  # of an exception group
+        yield "\n"
+        yield from story(member, last=False)
+
+
 class Worker:
     """Turns request lines into reply lines."""
 
@@ -118,10 +154,14 @@ class Worker:
         except BaseException:  # noqa: BLE001 - target code
             message = "(its text can't be read)"
         try:
-            trace = "".join(traceback.format_exception(type(error), error, error.__traceback__))
-        except BaseException:  # noqa: BLE001 - "did you mean" looks through the target's objects
-            trace = "".join(traceback.format_tb(error.__traceback__)) + name + "\n"
-        told: Dict[str, Any] = {"phase": self.phase, "type": name, "message": message, "traceback": trace[-2000:]}
+            whole = traceback.TracebackException(type(error), error, error.__traceback__)
+            trace = "".join(story(whole))
+            if str(whole).startswith(message):
+                message = str(whole)  # with Python's "Did you mean"
+        except BaseException:  # noqa: BLE001 - "Did you mean" looks through the target's objects
+            trace = frames(traceback.extract_tb(error.__traceback__))
+        trace = trace.rstrip()[-2000:]
+        told: Dict[str, Any] = {"phase": self.phase, "type": name, "message": message, "traceback": trace}
         if self.phase == "bind":
             told["params"] = self.params
         if self.phase == "shape":
@@ -169,8 +209,9 @@ class Worker:
         return function, self.resolve.signature(function, stage)
 
     def describe(self, request: Dict[str, Any]) -> Any:
-        _, signature = self.function(request["stage"])
-        return self.shape.to_json_safe(self.resolve.describe(signature, request["stage"]["input"]))
+        function, signature = self.function(request["stage"])
+        described = self.shape.to_json_safe(self.resolve.describe(signature, request["stage"]["input"]))
+        return {**described, "doc": self.resolve.docstring(function)}
 
     def call(self, request: Dict[str, Any]) -> Dict[str, Any]:
         stage = request["stage"]
