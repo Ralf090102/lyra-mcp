@@ -19,8 +19,9 @@ from lyra.manifest import Manifest, Stage, Variant
 from lyra.measure import Case, Comparison, Difference, Mean, Row, Share, measure
 from lyra.models import StageOutput
 from lyra.questions import Question
+from lyra.results import load, may_save, save
 from tests.toy import make_home
-from tests.unit.test_engine import Fake, Fakes, check
+from tests.unit.test_engine import Fake, Fakes, check, edit
 
 A, B, C, X, Y = "alpha 1234", "beta 2" + "." * 14, "gamma 3" + "." * 23, "none", "nothin"
 # What the index holds for each question, best first.
@@ -296,7 +297,15 @@ def test_questions_that_nothing_finds_are_pointed_out(home: Path) -> None:
     target = numbered(lambda n, k: n > 1 and k > 2)
     done = compare(home, {"v": at(9)}, questions(5, 1), functions=target)
     assert done.never_found == ["q0", "q1"]
-    assert any(note.startswith("2 questions") and "quote" in note for note in done.notes)
+    assert any(note.startswith("2 questions") and note.endswith('. "q0", "q1"') for note in done.notes)
+
+
+def test_a_note_names_a_few_questions_and_not_all_of_a_long_one(home: Path) -> None:
+    many = [Question("q" * 200, ("alpha",)), *questions(7)]
+    done = compare(home, {}, many, functions={"retrieve": lambda query_text, k: []})
+    (note,) = [note for note in done.notes if note.startswith("8 questions")]
+    assert note.endswith(f'"{"q" * 100}\u2026", "q0", "q1", "q2", "q3" and 3 more')
+    assert done.never_found[0] == "q" * 200 and len(done.never_found) == 8
 
 
 # --- what goes wrong ----------------------------------------------------------------------------------------
@@ -582,3 +591,137 @@ def test_many_different_warnings_are_cut(home: Path) -> None:
     notes = compare(home, {"open": OPEN}, fakes=fakes).notes
     assert [note for note in notes if "odd" in note] == [f"odd: {n}" for n in range(1, 11)]
     assert "10 more warnings like these" in notes
+
+
+# --- against a saved result ---------------------------------------------------------------------------------
+
+
+def saved(home: Path, questions: list[Question], target: Any, **more: Any) -> Any:
+    save(home, "toy", "old", compare(home, {}, questions, functions=target, fresh=True, **more), replace=True)
+    return load(home, "toy", "old")
+
+
+def test_nothing_changed_since(home: Path) -> None:
+    before = saved(home, FIVE, {})
+    done = compare(home, {}, before=before)
+    first, now = done.rows
+    assert (first.name, now.name, done.against) == ("before", "now", "old")
+    assert (now.won, now.lost, now.notes) == ([], [], []) and now.results.keys() == first.results.keys()
+    assert [result.ranks for result in now.results.values()] == [result.ranks for result in first.results.values()]
+    assert (first.found, first.silent, first.rank, first.characters) == (
+        now.found,
+        now.silent,
+        now.rank,
+        now.characters,
+    )
+    assert (first.pipeline, first.steps, first.args, first.env) == (now.pipeline, now.steps, now.args, now.env)
+    assert first.against == {} and set(now.against) == {"found", "silent", "rank"}
+    assert not any("then" in note for note in done.notes)
+
+
+def test_now_and_every_variant_are_judged_against_before(home: Path) -> None:
+    """Six questions won would be a verdict for one test. Here it's one of three."""
+    before = saved(home, questions(20), numbered(lambda n, k: n >= 6))
+    target = numbered(lambda n, k: n >= 6 or k < 5)
+    done = compare(home, {"same": at(2), "worse": at(5)}, questions(20), functions=target, before=before)
+    assert [row.name for row in done.rows] == ["before", "now", "same", "worse"]
+    row = rows(done)
+    for name in ("now", "same"):
+        found = row[name].against["found"]
+        assert (found.won, found.p, found.verdict) == (6, pytest.approx(0.09375), "can't tell")
+        assert row[name].notes == ["found: 6 questions changed, all won; it takes 7 for a verdict"]
+    assert (row["worse"].against["found"].won, row["worse"].against["found"].lost) == (0, 0)
+
+
+def test_before_and_fresh_start_the_process_anew(home: Path) -> None:
+    before = saved(home, FIVE, {})
+    for more, processes in (({"before": before}, 2), ({"fresh": True}, 2), ({}, 1)):
+        fakes = Fakes(retrieve=retrieve, rerank=rerank)
+        engine = Engine(home, fakes)
+        engine.run_stage("toy", "retrieve", {"query": "q1"})
+        measure(engine, "toy", "query", {}, FIVE, **more)
+        assert len(fakes.made) == processes
+
+
+def test_only_questions_that_both_sides_have_count(home: Path) -> None:
+    before = saved(home, FIVE, {})
+    edited = Question("q2", ("Alpha 1",))
+    now = [FIVE[0], edited, *FIVE[2:4], Question("q3", ("another",)), Question("n2", (), "with a reference")]
+    fakes = Fakes(retrieve=retrieve, rerank=rerank)
+    done = compare(home, {"open": OPEN}, now, fakes=fakes, before=before)
+    assert (done.answerable, done.unanswerable) == (2, 1)
+    assert [len(row.results) for row in done.rows] == [3, 3, 3]
+    first = done.rows[0]
+    assert first.found and (first.found.count, first.found.of) == (1, 2) and first.rank == 0.5
+    assert first.documents == pytest.approx(4 / 3)
+    assert (
+        "3 questions of the set aren't in `old`, and 2 questions of `old` aren't in the set any more; "
+        "only the others were compared"
+    ) in done.notes
+    assert {sent["query_text"] for name, sent in fakes.calls if name == "retrieve"} == {"q1", "q3", "n1"}
+
+
+def test_without_a_common_question_nothing_runs(home: Path) -> None:
+    before = saved(home, FIVE[:2], {})
+    fakes = Fakes(retrieve=retrieve, rerank=rerank)
+    with pytest.raises(InputError, match="'old' has none of the questions.*Known: old"):
+        compare(home, {}, FIVE[2:], fakes=fakes, before=before)
+    assert fakes.made == []
+
+
+def test_what_differs_from_before_is_said(home: Path) -> None:
+    before = saved(home, FIVE, {}).model_copy(update={"commit": "abc1234"})
+    manifest = home / "projects" / "toy.toml"
+    edit(manifest, "args = { k = 2 }", "args = { k = 3, deep = true }")
+    edit(manifest, 'steps = ["retrieve", "rerank"]\n', 'steps = ["retrieve"]\n')
+    edit(manifest, "env = {", 'env = { MODE = "x",')
+    target = {"retrieve": lambda query_text, k, deep: retrieve(query_text, k)}
+    done = compare(home, {}, before=before, functions=target)
+    changes = [note for note in done.notes if " then, " in note]
+    assert changes == [
+        f"commit: abc1234 then, {done.commit} now",
+        "steps: retrieve, rerank then, retrieve now",
+        "retrieve.k: 2 then, 3 now",
+        "retrieve.deep: not set then, True now",
+        "environment: TOY_COUNTER then, MODE, TOY_COUNTER now",
+    ]
+
+
+def test_quotes_that_vanished_may_have_been_cut_in_two(home: Path) -> None:
+    before = saved(home, FIVE, {})
+
+    def cut(query_text: str, k: int = 2) -> Any:
+        found = retrieve(query_text, k)
+        return (
+            found
+            if query_text != "q1"
+            else [{"id": "a", "content": "alph", "score": 1}, {"id": "b", "content": "a 1234", "score": 1}]
+        )
+
+    done = compare(home, {}, before=before, functions={"retrieve": cut})
+    assert done.rows[1].lost == [Case("q1", "found", "retrieve never found it")]
+    (note,) = [note for note in done.notes if "shorter" in note]
+    assert note.startswith("1 question") and '"q1"' in note and "`before`" in note
+    # One that a later step drops is still there.
+    dropped = compare(home, {}, before=before, functions={"rerank": lambda query, search_results: []})
+    assert len(dropped.rows[1].lost) == 2 and not any("shorter" in note for note in dropped.notes)
+
+
+def test_the_result_compared_against_isnt_replaced_by_the_run_it_judged(home: Path) -> None:
+    before = saved(home, FIVE, {})
+    file = home / "results" / "toy" / "old.json"
+    bytes_before = file.read_bytes()
+    done = compare(home, {}, before=before)
+    with pytest.raises(InputError, match="'old' is what this run is compared with"):
+        save(home, "toy", "old", done, replace=True)
+    with pytest.raises(InputError, match="'old' is what this run is compared with"):
+        may_save(home, "toy", "old", replace=True, against="old")
+    assert file.read_bytes() == bytes_before
+    save(home, "toy", "new", done)
+    assert load(home, "toy", "new").results.keys() == done.rows[1].results.keys()
+
+
+def test_a_baseline_that_fails_now_raises_its_own_error(home: Path) -> None:
+    before = saved(home, questions(4), numbered(lambda n, k: True))
+    with pytest.raises(StageFailed, match="no luck with q0"):
+        compare(home, {}, questions(4), functions=failing(lambda n, k: True), before=before)
