@@ -81,7 +81,9 @@ class Row:
     args: dict[str, dict[str, Any]]  # by step, the manifest's included
     env: list[str]  # the names of the environment variables that the manifest and the variant set
     failed: int  # questions that ended in an error; they are in none of the numbers
-    error: str | None  # the first one's text. Without results, that was at the first question, which ended the row
+    error: (
+        str | None
+    )  # the first one's question, step and text. Without results, that was at the first question, which ended the row
     results: dict[str, Result] = field(repr=False)  # by the question's key
     found: Share | None = None  # of the questions with an answer: a right document came out of the last document step
     silent: Share | None = None  # of those without one: no document came out of it
@@ -297,7 +299,7 @@ class _Running:
                 if self.name in (BASELINE, NOW) and len(self.took) == 1:
                     raise run.error.raised or LyraError(run.error.text)
                 self.failed += 1
-                self.error = self.error or f"{run.failed_step}: {run.error.text}"
+                self.error = self.error or f"{_named([question.query])}: {run.failed_step}: {run.error.text}"
             else:
                 self.results[question.key] = _result(self.plan, question, run)
             if progress:

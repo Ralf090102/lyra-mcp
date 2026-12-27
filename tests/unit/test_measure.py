@@ -328,7 +328,7 @@ def test_a_variant_that_fails_at_once_doesnt_stop_the_others(home: Path) -> None
     fakes = Fakes(**failing(lambda n, k: k == 7))
     done = compare(home, {"bad": at(7), "good": at(3)}, questions(4), fakes=fakes)
     bad, good = rows(done)["bad"], rows(done)["good"]
-    assert bad.failed == 1 and bad.error == "retrieve: RuntimeError during call: no luck with q0"
+    assert bad.failed == 1 and bad.error == '"q0": retrieve: RuntimeError during call: no luck with q0'
     assert (bad.found, bad.rank, bad.seconds, bad.results, bad.against, bad.missed) == (None, None, None, {}, {}, [])
     assert good.found and good.found.count == 4
     assert [sent["query_text"] for _, sent in fakes.calls if sent.get("k") == 7] == ["q0"]
@@ -339,7 +339,7 @@ def test_an_error_is_no_evidence_for_a_setting(home: Path) -> None:
     """The baseline fails at ten questions of which the variant finds each."""
     done = compare(home, {"v": at(3)}, questions(20), functions=failing(lambda n, k: k == 2 and n >= 10))
     baseline, row = done.rows
-    assert (baseline.failed, baseline.error) == (10, "retrieve: RuntimeError during call: no luck with q10")
+    assert (baseline.failed, baseline.error) == (10, '"q10": retrieve: RuntimeError during call: no luck with q10')
     assert baseline.found == Share(10, 10, pytest.approx(0.7225, abs=1e-4), 1)
     assert row.found and row.found.count == 20
     found = row.against["found"]
