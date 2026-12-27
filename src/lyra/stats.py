@@ -77,7 +77,9 @@ def interval(successes: int, of: int) -> tuple[float, float]:
     share, weight = successes / of, Z**2 / of
     middle = share + weight / 2
     spread = Z * math.sqrt(share * (1 - share) / of + weight / of / 4)
-    return max(0.0, (middle - spread) / (1 + weight)), min(1.0, (middle + spread) / (1 + weight))
+    # At either end the two terms are equal, and rounding must not leave a difference.
+    low = (middle - spread) / (1 + weight) if successes else 0.0
+    return low, (middle + spread) / (1 + weight) if successes < of else 1.0
 
 
 def wins_needed(comparisons: int) -> int:

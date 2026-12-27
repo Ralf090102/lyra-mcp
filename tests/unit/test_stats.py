@@ -97,7 +97,8 @@ def test_fewer_tests_than_results_is_a_mistake() -> None:
 def test_intervals() -> None:
     assert interval(0, 0) == (0, 1)
     assert interval(62, 80) == pytest.approx((0.6721, 0.8527), abs=1e-4)  # 67 to 85% in the ticket for the table
-    assert interval(0, 10)[0] == 0 and interval(10, 10)[1] == 1
+    for of in range(1, 500):  # exactly, whatever a machine makes of the last digit
+        assert interval(0, of)[0] == 0 and interval(of, of)[1] == 1
     for successes, of in ((-1, 5), (6, 5)):
         with pytest.raises(ValueError):
             interval(successes, of)
