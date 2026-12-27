@@ -8,6 +8,7 @@
 - Choosing the best of many settings by itself. Why: it needs far more questions than anybody has written yet.
 - A held-out part of a question set that Lyra keeps apart. Why: `docs/measuring.md` says how to do it by hand; build it if people don't.
 - A history of saved results.
+- The table of `lyra compare` could name what each variant changes, such as `retrieve.k = 1`. Why: found by the fresh reader of ticket 09; `--json` and the tool have it, and whoever named the variant knows it.
 
 ## Deferred from v2
 - Branching pipelines (two retrievers fused, conditional steps). Why: both real pipelines are straight lines; a hook can fuse two retrievers today.

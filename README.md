@@ -190,7 +190,7 @@ If a step fails, `status` is `failed`, `error` says why, and the steps before it
       "verdicts": {"found": "can't tell: 0 won, 0 lost, p = 1", "silent": "can't tell: 1 won, 0 lost, p = 1",
         "rank": "can't tell: +0, p = 1"},
       "won": ["How long do dogs live?"],
-      "notes": ["silent: 1 question changed, and was won; it takes 6 for a verdict"]}]}
+      "notes": ["silent: 1 question changed, and was won; it takes 6 for a verdict, and only 1 was compared"]}]}
 ```
 
 `save` keeps the result under a name, and `against` compares with such a result later, after a change to the code or the index. The next section says how to read the rest.
@@ -209,7 +209,7 @@ If a step fails, `status` is `failed`, `error` says why, and the steps before it
 
 A setting that helps one question can hurt three others. So Lyra asks every question whose answer you know, and counts. An assistant does this with `compare`; in a terminal it is `lyra compare`.
 
-**1. Write questions** into `~/.lyra/questions/toy.toml`. The repo has eight for the toy project in [docs/toy-questions.toml](docs/toy-questions.toml), to copy there. Two of them:
+**1. Write questions** into `~/.lyra/questions/toy.toml`, in a folder that you make. The repo has eight for the toy project in [docs/toy-questions.toml](docs/toy-questions.toml), to copy there. Two of them:
 
 ```toml
 [[questions]]
@@ -221,7 +221,7 @@ query = "How long do dogs live?"
 expect = []
 ```
 
-**2. Name the change** in the manifest. This one drops the passages with a low score:
+**2. Name the change** at the end of the manifest. This one drops the passages with a low score:
 
 ```toml
 [variants.strict]
@@ -252,8 +252,8 @@ strict against baseline
   lost  When does a puppy know what it is called?   retrieve never found it
 
 Notes
-  found: 1 question changed, and was lost; it takes 6 for a verdict
-  silent: 3 questions changed, all won; it takes 6 for a verdict
+  found: 1 question changed, and was lost; it takes 6 for a verdict, and only 5 were compared
+  silent: 3 questions changed, all won; it takes 6 for a verdict, and only 3 were compared
 ```
 
 `found` counts the questions for which a passage with the quote came out of the last step. `silent` counts those without an answer for which nothing came out. Here the cutoff keeps the RAG silent on three questions that it can't answer, and costs it one that it could. The verdict on both is `can't tell`: eight questions are too few to rule out chance.
