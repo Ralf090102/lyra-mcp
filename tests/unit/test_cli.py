@@ -16,6 +16,7 @@ from typing import Any
 
 import pytest
 
+from lyra.cli import _p
 from lyra.engine import KEPT_RUNS, Engine
 from lyra.manifest import load_manifest
 from lyra.scan import PLACEHOLDER_QUERY
@@ -702,3 +703,18 @@ def test_an_interrupted_server_cleans_up_and_ends(tmp_path: Path, hangs: bool) -
     assert process.stdout and process.stdout.readline() == "None\n"
     process.send_signal(INTERRUPT)
     assert process.communicate(timeout=50) == ("stopped\n", "") and process.returncode == 130
+
+
+@pytest.mark.parametrize(
+    ("p", "text"),
+    [
+        (1.0, "p = 1"),
+        (0.25, "p = 0.25"),
+        (0.0078125, "p = 0.008"),
+        (0.05, "p = 0.05"),
+        (103 / 2048, "p = 0.0503"),  # 0.05 would look like a verdict that is missing
+        (0.0004, "p < 0.001"),
+    ],
+)
+def test_p_is_printed_on_its_side_of_the_limit(p: float, text: str) -> None:
+    assert _p(p) == text

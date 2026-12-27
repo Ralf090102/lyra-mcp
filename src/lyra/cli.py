@@ -1,4 +1,5 @@
-"""The `lyra` command: `init` drafts a manifest, `check` proves it on the real target, `serve` runs the MCP server.
+"""The `lyra` command: `init` drafts a manifest, `check` proves it on the real target, `compare` measures it with the
+project's own questions, and `serve` runs the MCP server.
 
 What takes long to import is imported where it is used: by then Ctrl+C is taken care of.
 """
@@ -20,20 +21,42 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from lyra.errors import InputError, LyraError, ManifestError, NotFoundError
+from lyra.errors import (
+    ContractError,
+    InputError,
+    LyraError,
+    ManifestError,
+    NotFoundError,
+    ShapeError,
+    StageFailed,
+    StageTimeout,
+    WorkerError,
+)
 
 if TYPE_CHECKING:
     from lyra.engine import Engine, StageRun
     from lyra.manifest import Manifest, Stage
+    from lyra.measure import Case, Comparison, Row
 
 OK, FAILED, UNUSABLE = 0, 1, 2  # the exit codes of a command that wasn't interrupted
 INTERRUPTED, TERMINATED, UNREAD = 130, 143, 141  # what a shell makes of SIGINT, SIGTERM and SIGPIPE
 FINISH_WITHIN_S = 2.0
-SHOWN = 80  # characters of a text in the output of `lyra check`
+SHOWN = 80  # characters of a text in the output
+LISTED = 20  # questions in one list
 NOTHING = {
     "retrieve": "the check query found nothing; choose one your data answers",
     "rerank": "it kept none of the documents it was given, so the shape of its result can't be seen",
 }
+EXAMPLE = """schema = 1
+
+[[questions]]
+query = "Why would a cat bite me?"
+expect = ["words from the passage that answers it"]
+
+[[questions]]
+query = "What does a cat cost per month?"
+expect = []  # nothing in the data answers it
+"""
 # The kind of stage whose result is an input of others.
 SUPPLIERS = {"documents": "retrieve", "answer": "generate"}
 
@@ -318,6 +341,7 @@ class _Check:
 
 
 def _check(engine: Engine, args: argparse.Namespace, console: _Console) -> int:
+    from lyra.questions import QuestionError, questions_path, read_questions
     from lyra.scan import PLACEHOLDER_QUERY
 
     projects = {project.name: project for project in engine.projects()}
@@ -342,6 +366,15 @@ def _check(engine: Engine, args: argparse.Namespace, console: _Console) -> int:
             continue
         for note in manifest.notes + project.warnings:
             console.say(f"{project.name}: {note}")
+        try:
+            questions = read_questions(questions_path(engine.home, project.name))
+        except QuestionError as error:
+            console.say(f"{project.name}'s questions\n" + textwrap.indent(f"FAILED: {error}", "  "))
+            results.append("failed")
+        else:
+            without = sum(not question.answerable for question in questions)
+            if questions:
+                console.say(f"{project.name}: {len(questions)} questions, {without} of them without an answer")
         check = _Check(engine, manifest, console)
         wanted = [stage for stage in manifest.stages.values() if args.stage in (None, stage.name)]
         if not wanted:
@@ -358,6 +391,200 @@ def _check(engine: Engine, args: argparse.Namespace, console: _Console) -> int:
             engine.stop(project.name)  # so that its models are gone before the next project loads its own
     console.say("\n" + ", ".join(f"{count} {result}" for result, count in Counter(results).items()))
     return UNUSABLE if "unusable" in results else FAILED if "failed" in results else OK
+
+
+class _Progress:
+    """One line that is rewritten, for a person at a terminal."""
+
+    def __init__(self) -> None:
+        self.width = 0
+        self.shown = sys.stderr is not None and sys.stderr.isatty()
+
+    def __call__(self, row: str, done: int, total: int) -> None:
+        self.show(f"{row} {done} of {total}")
+
+    def show(self, text: str) -> None:
+        if self.shown:
+            with contextlib.suppress(OSError):
+                print(f"\r{text.ljust(self.width)}", end="" if text else "\r", file=sys.stderr, flush=True)
+            self.width = len(text)
+
+
+def _compare(engine: Engine, args: argparse.Namespace, console: _Console) -> int:
+    from dataclasses import asdict
+
+    from lyra.measure import measure
+    from lyra.questions import questions_path, read_questions
+    from lyra.results import load, may_save, save
+
+    if args.replace and not args.save:
+        raise InputError("--replace goes with --save")
+    if args.allow_lost is not None and not args.against:
+        raise InputError("--allow-lost goes with --against")
+    name, home = args.project, engine.home
+    projects = {project.name: project for project in engine.projects()}
+    if name not in projects:
+        raise NotFoundError("project", name, projects)
+    manifest = projects[name].manifest
+    if manifest is None:
+        raise ManifestError(projects[name].problems)
+    for variant in args.variants:
+        if variant not in manifest.variants:
+            raise NotFoundError("variant", variant, manifest.variants)
+    path = questions_path(home, name)
+    questions = read_questions(path)
+    if not questions:
+        raise InputError(f"{name} has no questions yet. Write some to {path}, in this form:\n\n{EXAMPLE}")
+    if args.save:
+        may_save(home, name, args.save, args.replace, args.against)
+    before = load(home, name, args.against) if args.against else None
+
+    variants = {variant: manifest.variants[variant] for variant in args.variants}
+    progress = _Progress()
+    progress.show(f"{name}: loading")
+    try:
+        done = measure(engine, name, args.pipeline, variants, questions, before=before, progress=progress)
+    except (ContractError, ShapeError, StageFailed, StageTimeout, WorkerError) as error:  # it was run, and it failed
+        progress.show("")
+        console.complain(error)
+        return FAILED
+    finally:
+        progress.show("")
+    if args.json:
+        console.say(json.dumps(asdict(done), default=lambda at: at.isoformat(), indent=2))
+    else:
+        for line in _report(done, missed=not variants):
+            console.say(line)
+    code = _outcome(done, args.allow_lost or 0)
+    if args.save:
+        try:
+            save(home, name, args.save, done, args.replace)
+        except LyraError as error:
+            console.complain(error)
+            return FAILED
+        if not args.json:
+            console.say(f"\nSaved as {args.save}")
+    return code
+
+
+def _outcome(done: Comparison, allowed: int) -> int:
+    if done.unfinished or any(row.failed for row in done.rows):
+        return FAILED
+    now = done.baseline
+    if "found" in now.against or "silent" in now.against:
+        return FAILED if len(now.lost) > allowed else OK
+    return FAILED if any(one.verdict == "worse" for one in now.against.values()) else OK
+
+
+def _report(done: Comparison, missed: bool) -> Iterator[str]:
+    """The comparison as text. `missed` lists the questions that the project misses as it is."""
+    first, *others = done.rows
+    yield (
+        f"{done.project}, pipeline {done.pipeline}: {done.answerable} questions with an answer, "
+        f"{done.unanswerable} without"
+    )
+    if done.against:
+        yield f"before: the saved result {done.against}"
+    yield ""
+    yield from _table(done.rows)
+    for row in others:
+        yield f"\n{row.name} against {first.name}"
+        if not row.results:
+            yield "  it failed at the first question"
+        yield from _verdicts(row)
+        if row.won or row.lost:
+            yield ""
+        yield from _listed("  won   ", row.won)
+        yield from _listed("  lost  ", row.lost)
+    if missed and done.baseline.missed:
+        yield f"\nmissed by {done.baseline.name}"
+        yield from _listed("  ", done.baseline.missed)
+    if any(row.failed for row in done.rows):
+        yield "\nErrors"
+    for row in done.rows:
+        if row.failed:
+            many = f"{row.failed} question{'s' * (row.failed != 1)} failed" + ", the first" * (row.failed > 1)
+            yield textwrap.indent(f"{row.name}: {many}: {row.error}", "  ")
+    notes = [f"{row.name}: {note}" if len(others) > 1 else note for row in others for note in row.notes] + done.notes
+    if notes:
+        yield "\nNotes"
+    yield from (f"  {note}" for note in notes)
+
+
+def _table(rows: list[Row]) -> Iterator[str]:
+    def share(share: Any) -> str:
+        return f"{share.count} of {share.of}" if share else "-"
+
+    def number(value: float | None, digits: int) -> str:
+        if value is None:
+            return "-"
+        return f"{value:.0f}" if abs(value) >= 10**digits else f"{value:.{digits}g}"
+
+    columns: list[tuple[str, list[str]]] = []
+    if any(row.found for row in rows):
+        found = [share(row.found) for row in rows]
+        between = [f"{row.found.low * 100:.0f}-{row.found.high * 100:.0f}%" if row.found else "" for row in rows]
+        widths = max(map(len, found)), max(map(len, between))
+        cells = [f"{a:>{widths[0]}}  {b:<{widths[1]}}" for a, b in zip(found, between, strict=True)]
+        columns.append(("found".ljust(len(cells[0])), cells))
+        # After the last step it is `found`.
+        for step in dict.fromkeys(step for row in rows for step in list(row.found_after)[:-1]):
+            columns.append((f"after {step}", [str(row.found_after.get(step, "-")) for row in rows]))
+    if any(row.silent for row in rows):
+        columns.append(("silent", [share(row.silent) for row in rows]))
+    if any(row.rank is not None for row in rows):
+        columns.append(("rank", ["-" if row.rank is None else f"{row.rank:.2f}" for row in rows]))
+    if any(row.characters is not None for row in rows):
+        columns.append(("characters", ["-" if row.characters is None else f"{row.characters:.0f}" for row in rows]))
+    for name in dict.fromkeys(name for row in rows for name in row.scores):
+        means = [row.scores.get(name) for row in rows]
+        some = [
+            "" if mean is None or mean.of == len(row.results) else f" of {mean.of}"
+            for row, mean in zip(rows, means, strict=True)
+        ]
+        columns.append(
+            (name, [number(mean.value if mean else None, 3) + of for mean, of in zip(means, some, strict=True)])
+        )
+    columns.append(("seconds", [number(row.seconds, 2) for row in rows]))
+    if any(row.failed for row in rows):
+        columns.append(("failed", [str(row.failed) for row in rows]))
+    names = max(len(row.name) for row in rows)
+    for name, line in zip(
+        ["", *(row.name for row in rows)], zip(*([head, *cells] for head, cells in columns), strict=True), strict=True
+    ):
+        cells = [cell.rjust(max(len(head), *map(len, of))) for cell, (head, of) in zip(line, columns, strict=True)]
+        yield "  ".join([name.ljust(names), *cells]).rstrip()
+
+
+def _verdicts(row: Row) -> Iterator[str]:
+    from lyra.measure import SCORES
+
+    lines = []
+    for measured, one in row.against.items():
+        counts = f"{one.won} won, {one.lost} lost" if measured in ("found", "silent") else ""
+        lines.append((measured.removeprefix(SCORES), one.verdict, counts, _p(one.p)))
+    widths = [max(map(len, column)) for column in zip(*lines, strict=True)]
+    for line in lines:
+        yield "  " + "  ".join(cell.ljust(width) for cell, width in zip(line, widths, strict=True)).rstrip()
+
+
+def _p(p: float) -> str:
+    """With as many digits as it takes to see on which side of the limit it is."""
+    from lyra.stats import SIGNIFICANT
+
+    if p < 0.001:
+        return "p < 0.001"
+    texts = (f"{p:.{digits}f}".rstrip("0").rstrip(".") for digits in range(3, 9))
+    return "p = " + next((text for text in texts if (float(text) <= SIGNIFICANT) == (p <= SIGNIFICANT)), str(p))
+
+
+def _listed(label: str, cases: list[Case]) -> Iterator[str]:
+    for case in cases[:LISTED]:
+        query = " ".join(case.query.split())
+        cut = query if len(query) <= SHOWN else query[:SHOWN] + "\u2026"
+        yield f"{label}{cut}" + (f"   {case.why}" if case.why else "")
+    if len(cases) > LISTED:
+        yield f"{' ' * len(label)}and {len(cases) - LISTED} more"
 
 
 def _serve(args: argparse.Namespace, console: _Console) -> int:
@@ -384,6 +611,12 @@ def _serve(args: argparse.Namespace, console: _Console) -> int:
         return FAILED
     console.leave()
     return OK
+
+
+def _count(text: str) -> int:
+    if not text.isdecimal():
+        raise argparse.ArgumentTypeError(f"{text!r} isn't a number of questions")
+    return int(text)
 
 
 def _folder(text: str) -> Path:
@@ -419,6 +652,19 @@ def _parser() -> argparse.ArgumentParser:
     check.add_argument("--stage", help="check only this one; those that supply it are run too, but not recorded")
     signatures = "only compare the functions' parameters with the last check, and call nothing"
     check.add_argument("--signatures", action="store_true", help=signatures)
+
+    says = "ask the project's own questions, and say what a variant or a change makes better or worse"
+    compare = commands.add_parser("compare", parents=[common], help=says)
+    compare.add_argument("project", help="whose questions are asked")
+    compare.add_argument("pipeline", nargs="?", help="can be left out if only one finds documents")
+    variant = "a variant of the manifest to compare with the project as it is; can be given more than once"
+    compare.add_argument("--with", dest="variants", action="append", default=[], metavar="VARIANT", help=variant)
+    compare.add_argument("--save", metavar="NAME", help="keep the result of the project as it is, without the variants")
+    compare.add_argument("--replace", action="store_true", help="with --save: replace the result of that name")
+    compare.add_argument("--against", metavar="NAME", help="judge against a saved result; exit 1 if questions are lost")
+    allow = "with --against: how many questions may be lost (default: 0)"
+    compare.add_argument("--allow-lost", type=_count, metavar="N", help=allow)
+    compare.add_argument("--json", action="store_true", help="print everything as one JSON object")
     commands.add_parser("serve", parents=[common], help="run the MCP server over stdin and stdout")
     return parser
 
@@ -443,4 +689,5 @@ def main() -> int:
     from lyra.engine import Engine
 
     engine = Engine(args.home)
-    return _supervise(console, lambda: _check(engine, args, console), engine.close)
+    work = _check if args.command == "check" else _compare
+    return _supervise(console, lambda: work(engine, args, console), engine.close)
