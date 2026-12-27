@@ -316,6 +316,8 @@ What each kind takes and returns; the inputs in brackets are optional:
 | `generate` | `query` (`documents`) | `answer` |
 | `evaluate` | `answer` (`query`, `reference`, `documents`) | `scores` |
 
+A comparison reads a higher score as the better one.
+
 A document has an `id`, a `content`, a `score` and `metadata`. Lyra finds these fields in lists, tuples, dicts and objects under their usual names, those of LangChain and LlamaIndex included.
 
 ### `[stages.<name>.output]`

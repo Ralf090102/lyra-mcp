@@ -8,6 +8,7 @@
 - Choosing the best of many settings by itself. Why: it needs far more questions than anybody has written yet.
 - A held-out part of a question set that Lyra keeps apart. Why: `docs/measuring.md` says how to do it by hand; build it if people don't.
 - A history of saved results.
+- A key in the manifest for scores of which lower is better. Why: found by v3's bug sweep; a hook can turn a score around, and the docs say so.
 - The table of `lyra compare` could name what each variant changes, such as `retrieve.k = 1`. Why: found by the fresh reader of ticket 09; `--json` and the tool have it, and whoever named the variant knows it.
 
 ## Deferred from v2

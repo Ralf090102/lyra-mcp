@@ -66,3 +66,6 @@ A fresh critic returned 30 points, 21 of them important, several with a simulati
 ## Amendments
 - **2026-12-27, 09:** it also touches `CHANGELOG.md`, which the ticket forgot, and `tests/integration/test_stdio.py`, whose test runs the README's tool examples; the two new tools have theirs there. The toy's question set is a file of its own, `docs/toy-questions.toml`, so that a reader can copy it.
 - **2026-12-27, 09:** the advice on quotes follows the finished code. Only letters and digits are compared, so a hyphen at a line's end does no harm. A page number inside the quote does, and so does a number at either end of it.
+- **2026-12-27, 02, from the bug sweep:** two questions are the same if their words are. Compared by letters and digits only, `What is C++?` and `What is C#?` were one question, and a file with both couldn't be read. Quotes are compared as before.
+- **2026-12-27, 06 and 07, from the bug sweep:** `--save` with `--against` is refused when the saved result lacks some of today's questions, since the new result would lack them for good. And `--against` ends with 1 when there is nothing left to judge by, such as a score that the pipeline no longer returns.
+- **2026-12-27, 05, from the reader's test of 09:** the note on a missing verdict says when the set is too small for one.

@@ -79,8 +79,8 @@ Name it under `[variants.<name>]` in the manifest and pass `--with <name>`, as [
 
 What a verdict doesn't cover:
 
-- **Several measures.** Each has its own chance of a false `better`, so decide before the run which one counts.
-- **Several calls.** Whoever tries settings again and again finds a `better` by chance in the end.
+- **Several measures and several calls.** Each has its own chance of a false `better`, so decide before the run which measure counts.
+- **What a score means.** Lyra reads higher as better. For a rate of errors, return `1 - rate` from a [hook](../README.md#hooks).
 - **The size of the gain.** The best of many variants looks better than it is. Confirm it on questions that weren't used to choose it.
 
 ## 5. Compare with an earlier version
@@ -123,7 +123,7 @@ Notes
   1 question that `before` found has no right document after any step now. After another chunking the quote may be cut in two: then the passage is still there, and the quote has to be shorter. "When does a puppy know what it is called?"
 ```
 
-If a quote was cut in two, shorten it and save the result again on the old version: a question whose quote has changed is a new one.
+If a quote was cut in two, shorten it and save the result again on the old version: a question whose quote has changed is a new one. After adding questions, save again too. A run with `--against` asks only those that the saved result has, so it can't be saved itself then.
 
 ## 6. In CI
 
@@ -132,7 +132,7 @@ If a quote was cut in two, shorten it and save the result again on the old versi
 | Exit code | Meaning |
 |---|---|
 | 0 | No question was lost, or no more than `--allow-lost` says. |
-| 1 | More were lost on found and silent together, or a question ended in an error. For a pipeline with scores only: a score is `worse`. |
+| 1 | More were lost on found and silent together, or a question ended in an error. For a pipeline with scores only: a score is `worse`, or gone. |
 | 2 | It couldn't run: a mistake in the manifest, the questions or the command. |
 
 One lost question is enough, whatever the verdict. For a RAG that always gives the same result, a lost question is a fact about that question. The machine needs `projects/`, `questions/` and `results/` from `~/.lyra`. `--save main --replace` keeps the new state once you accept it, and `--json` prints everything that a comparison holds.
