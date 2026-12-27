@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import threading
 import tomllib
 import unicodedata
@@ -19,6 +20,8 @@ from lyra.lock import patiently, replace_file
 SCHEMA = 1
 MIN_QUOTE = 8  # letters and digits; anything shorter is in too many passages
 KEPT_CONTROLS = "\t\n\r"
+# Between words. Before a digit they mean something, as in 1.5 and -5.
+PUNCTUATION = re.compile(r"[.,;:!?'\"()\u2010-\u2015\u2018-\u201f\u3001\u3002-](?!\d)")
 
 _adding = threading.Lock()
 
@@ -163,7 +166,9 @@ def _problems(tables: list[Any], old: list[Question] | None = None) -> list[str]
 
 
 def _topic(query: str) -> str:
-    return _essence(query) or query.strip()
+    """What two questions are compared by: their words. Unlike a quote's, their signs count: C++ isn't C#."""
+    folded = unicodedata.normalize("NFKC", unicodedata.normalize("NFKC", query).casefold())
+    return " ".join(PUNCTUATION.sub(" ", folded).split()) or query.strip()
 
 
 def _start(query: Any) -> str:

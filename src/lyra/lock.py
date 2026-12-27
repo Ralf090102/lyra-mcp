@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import time
@@ -58,11 +60,17 @@ def patiently[T](action: Callable[[], T], seconds: float) -> T:
 
 
 def replace_file(path: Path, data: bytes) -> None:
-    """Write a file that other processes always see whole, the old one or the new one. Raises OSError."""
+    """Write a file that other processes always see whole, the old one or the new one. Raises OSError.
+
+    A link stays one, and the file it leads to keeps its mode.
+    """
+    path = path.resolve() if path.is_symlink() else path
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=path.parent, prefix=path.stem, suffix=".tmp", delete=False) as file:
         file.write(data)
     try:
+        with contextlib.suppress(FileNotFoundError):  # it is a new file
+            shutil.copymode(path, file.name)
         patiently(lambda: os.replace(file.name, path), 2.0)
     except OSError:
         os.unlink(file.name)

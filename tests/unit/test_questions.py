@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import random
+import sys
 import threading
 import tomllib
 from pathlib import Path
@@ -191,6 +192,40 @@ def test_any_text_survives(path: Path) -> None:
     for start in range(0, 200, 50):
         assert add_questions(path, new[start : start + 50]) == start + 50
     assert read_questions(path) == new
+
+
+@pytest.mark.parametrize(
+    ("one", "other", "same"),
+    [
+        ("What is C++?", "What is C#?", False),
+        ("Is 1.5 mg safe?", "Is 15 mg safe?", False),
+        ("Is -5 degrees too cold?", "Is 5 degrees too cold?", False),
+        ("What changed in 2.10?", "What changed in 21.0?", False),
+        ("Do cats purr, or do dogs bark?", "do CATS purr - or do dogs bark", True),
+        ("What is a well-known cat?", "What is a \u201cwell known\u201d  cat ?!", True),
+        ("Is 1.5 mg safe?", "is 1.5 mg safe", True),
+    ],
+)
+def test_two_questions_are_the_same_if_only_punctuation_differs(path: Path, one: str, other: str, same: bool) -> None:
+    add_questions(path, [Question(one, ())])
+    if same:
+        with pytest.raises(QuestionError, match="question 1 asks the same"):
+            add_questions(path, [Question(other, ())])
+    else:
+        assert add_questions(path, [Question(other, ())]) == 2 and len(read_questions(path)) == 2
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="links need a privilege there, and files have no mode")
+def test_a_linked_file_stays_linked_and_keeps_its_mode(path: Path, tmp_path: Path) -> None:
+    own = tmp_path / "repo" / "questions.toml"
+    own.parent.mkdir()
+    own.write_text(FILE, encoding="utf-8")
+    own.chmod(0o664)
+    path.symlink_to(own)
+    before = len(read_questions(path))
+    assert add_questions(path, [Question("Is this new?", ())]) == before + 1
+    assert path.is_symlink() and len(read_questions(own)) == before + 1
+    assert own.stat().st_mode & 0o777 == 0o664 and list(own.parent.iterdir()) == [own]
 
 
 @pytest.mark.parametrize(
