@@ -1,4 +1,4 @@
-"""What the docs say about Lyra: its names held against the source, and the output of `lyra compare` against a run."""
+"""What the docs say about Lyra: its names held against the source, and the output of its commands against a run."""
 
 from __future__ import annotations
 
@@ -51,18 +51,21 @@ def test_every_quoted_message_is_in_the_source() -> None:
 
 
 def examples(text: str) -> list[tuple[str, str]]:
-    """Each `lyra compare` in a block of its own, with the output in the next block, or nothing if text comes first."""
-    return re.findall(r"^```\n(lyra compare [^\n]+)\n```\n(?:\n```\n(.*?)^```$)?", text, re.MULTILINE | re.DOTALL)
+    """Each command in a block of its own, with the output in the next block, or nothing if text comes first."""
+    return re.findall(
+        r"^```\n(lyra (?:init|check|compare) [^\n]+)\n```\n(?:\n```\n(.*?)^```$)?", text, re.MULTILINE | re.DOTALL
+    )
 
 
 def steady(output: str) -> str:
     """Without the times, and without the width that they give their column."""
+    output = re.sub(r"^  ok in [\d.]+ s$", "  ok", output, flags=re.MULTILINE)
     output = re.sub(r" +seconds$", " seconds", output, flags=re.MULTILINE)
     return re.sub(r"^((?:baseline|strict|before|now) .*\S) +[\d.e-]+$", r"\1", output, flags=re.MULTILINE)
 
 
 @pytest.mark.timeout(240)  # it runs the command six times
-def test_the_comparisons_are_what_a_reader_gets(tmp_path: Path) -> None:
+def test_the_outputs_are_what_a_reader_gets(tmp_path: Path) -> None:
     """In the docs' order, on the project that the README wraps, with the change that docs/measuring.md describes."""
     home, rag = tmp_path / "home", tmp_path / "toy_rag"
     shutil.copytree(TOY_ROOT, rag, ignore=shutil.ignore_patterns("__pycache__"))
@@ -70,22 +73,25 @@ def test_the_comparisons_are_what_a_reader_gets(tmp_path: Path) -> None:
         re.search(rf"```toml\n(\[{name}\].*?)```", README, re.DOTALL) for name in ("check", r"variants\.strict")
     )
     assert check and variant
-    lyra(home, "init", rag, "--name", "toy", "--python", sys.executable)
+    (command, drafted), *shown = examples(README) + examples(MEASURING)
+    assert command.startswith("lyra init tests/fixtures/toy_rag --name toy --python")
+    done = lyra(home, "init", rag, "--name", "toy", "--python", sys.executable)
     file = home / "projects" / "toy.toml"
+    assert done.stdout.replace(str(file), "/home/you/.lyra/projects/toy.toml") == drafted
     draft = file.read_text(encoding="utf-8")
     file.write_text(draft[: draft.index("[check]")] + check[1] + variant[1], encoding="utf-8")
-    assert lyra(home, "check", "toy").returncode == 0
-    (home / "questions").mkdir()
-    shutil.copy(REPO / "docs" / "toy-questions.toml", home / "questions" / "toy.toml")
 
-    shown = examples(README) + examples(MEASURING)
     assert [command for command, _ in shown] == [
+        "lyra check toy",
         "lyra compare toy --with strict",
         "lyra compare toy",
         "lyra compare toy --save main",
         "lyra compare toy --against main",
     ]
     for command, output in shown:
+        if "--with" in command:
+            (home / "questions").mkdir()
+            shutil.copy(REPO / "docs" / "toy-questions.toml", home / "questions" / "toy.toml")
         if "--against" in command:
             whole = "Dogs bark at strangers. A dog learns its name within days."
             edit(rag / "toy" / "search.py", (whole, whole.replace("its name", 'its", "dog-2": "name')))

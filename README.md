@@ -37,7 +37,7 @@ Wrote /home/you/.lyra/projects/toy.toml
 
 Stages, chosen by their names and parameters:
   retrieve: toy.search:Retriever().query (toy/search.py:43)
-  rerank: toy.search:Reranker().rerank (toy/search.py:58)
+  rerank: toy.search:Reranker().rerank (toy/search.py:58); 1 more in the manifest
   evaluate: toy.answer:evaluate (toy/answer.py:37)
 
 To look at:
