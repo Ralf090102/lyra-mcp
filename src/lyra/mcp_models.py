@@ -273,7 +273,7 @@ class RowInfo(_Model):
     )
     documents: float | None = Field(default=None, exclude_if=_unset, description="per question")
     characters: int | None = Field(default=None, exclude_if=_unset, description="in them: what an answer has to read")
-    scores: dict[str, float] = Field(default={}, exclude_if=_empty, description="the means")
+    scores: dict[str, float] = Field(default={}, exclude_if=_empty, description="the means; higher is read as better")
     scored: dict[str, int] = Field(
         default={}, exclude_if=_empty, description="how many questions have a score that not all of them have"
     )

@@ -33,6 +33,9 @@ steps = ["find"]
 [pipelines.judge]
 steps = ["generate", "evaluate"]
 
+[pipelines.write]
+steps = ["generate"]
+
 [variants.wide]
 args = { retrieve = { k = 1 }, rerank = { top_k = 1 } }
 
@@ -180,6 +183,31 @@ def test_scores_that_get_clearly_worse_fail(home: Path) -> None:
     assert worse.returncode == 1 and re.search(r"overlap +worse +p = 0\.002", worse.stdout), worse.stdout
 
 
+def test_a_score_that_is_gone_fails(home: Path) -> None:
+    ask(home, [("a question", (), "I don't know")])
+    assert lyra(home, "compare", "toy", "judge", "--save", "before").returncode == 0
+    edit(source(home, "answer.py"), ('"overlap":', '"overlapping":'))
+    gone = lyra(home, "compare", "toy", "judge", "--against", "before")
+    assert gone.returncode == 1 and "`now` has no `overlap`, which `before` has" in gone.stdout, gone.stdout
+
+
+def test_nothing_to_judge_by_is_no_pass(home: Path) -> None:
+    assert lyra(home, "compare", "toy", "write", "--save", "before").returncode == 0
+    done = lyra(home, "compare", "toy", "write", "--against", "before")
+    assert done.returncode == 1 and "there is nothing to judge by" in done.stdout
+
+
+def test_a_new_question_isnt_left_out_of_what_is_saved(home: Path) -> None:
+    ask(home, SET[:5])
+    assert lyra(home, "compare", "toy", "query", "--save", "old").returncode == 0
+    ask(home, SET)
+    before = events(home)
+    both = lyra(home, "compare", "toy", "query", "--against", "old", "--save", "new")
+    assert both.returncode == 2 and events(home) == before
+    assert "'old' has 5 of the 12 questions" in both.stderr and "`new`" in both.stderr
+    assert lyra(home, "compare", "toy", "query", "--against", "old").returncode == 0
+
+
 def test_a_question_that_ends_in_an_error(home: Path) -> None:
     edit(
         source(home),
@@ -206,7 +234,7 @@ def test_what_cant_be_run(home: Path) -> None:
     before = events(home)
     for args, expected in [
         (["toy", "query", "--with", "wde"], ["unknown variant 'wde'. Known: wide, slow"]),
-        (["toy", "qery"], ["unknown pipeline 'qery'. Known: query, full, find, judge"]),
+        (["toy", "qery"], ["unknown pipeline 'qery'. Known: query, full, find, judge, write"]),
         (["tyo", "query"], ["unknown project 'tyo'. Known: toy"]),
         (["toy"], ["several pipelines", "query, full, find", "Name one"]),
         (["toy", "query", "--against", "older"], ["unknown saved result 'older'. Known: old"]),

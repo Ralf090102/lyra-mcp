@@ -6,6 +6,7 @@ A file holds no text of a question or a document, no document's id, and no value
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from importlib.metadata import version
@@ -20,6 +21,7 @@ from lyra.manifest import NAME
 
 if TYPE_CHECKING:
     from lyra.measure import Comparison
+    from lyra.questions import Question
 
 SCHEMA = 1
 
@@ -63,6 +65,17 @@ def may_save(home: Path, project: str, name: str, replace: bool = False, against
     if path.exists() and not replace:
         replaces = f"`lyra compare {project} --save {name} --replace` replaces it"
         raise InputError(f"there is a saved result {name!r} already. Another name keeps both, and {replaces}")
+
+
+def refuse_partial(before: Saved, name: str, questions: Sequence[Question]) -> None:
+    """InputError if `before` lacks some of the questions. A run compared with it leaves them out, and so would a
+    result saved from that run as `name`, and each one after it. For before the run."""
+    both = sum(question.key in before.results for question in questions)
+    if both < len(questions):
+        raise InputError(
+            f"{before.name!r} has {both} of the {len(questions)} questions that there are now. A comparison with it asks "
+            f"no others, so `{name}` would lack them too. Save `{name}` in a run of its own, without a comparison"
+        )
 
 
 def save(home: Path, project: str, name: str, comparison: Comparison, replace: bool = False) -> None:

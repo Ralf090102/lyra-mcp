@@ -415,7 +415,7 @@ def _compare(engine: Engine, args: argparse.Namespace, console: _Console) -> int
 
     from lyra.measure import measure
     from lyra.questions import questions_path, read_questions
-    from lyra.results import load, may_save, save
+    from lyra.results import load, refuse_partial, may_save, save
 
     if args.replace and not args.save:
         raise InputError("--replace goes with --save")
@@ -438,6 +438,8 @@ def _compare(engine: Engine, args: argparse.Namespace, console: _Console) -> int
     if args.save:
         may_save(home, name, args.save, args.replace, args.against)
     before = load(home, name, args.against) if args.against else None
+    if args.save and before:
+        refuse_partial(before, args.save, questions)
 
     variants = {variant: manifest.variants[variant] for variant in args.variants}
     progress = _Progress()
@@ -468,9 +470,17 @@ def _compare(engine: Engine, args: argparse.Namespace, console: _Console) -> int
 
 
 def _outcome(done: Comparison, allowed: int) -> int:
+    from lyra.measure import SCORES
+
     if done.unfinished or any(row.failed for row in done.rows):
         return FAILED
-    now = done.baseline
+    if done.against is None:
+        return OK
+    before, now = done.rows[0], done.baseline
+    had = [name for name, share in (("found", before.found), ("silent", before.silent)) if share]
+    had = had or [SCORES + name for name in before.scores]
+    if not had or not all(name in now.against and now.against[name].pairs for name in had):
+        return FAILED  # nothing was judged, which is no pass
     if "found" in now.against or "silent" in now.against:
         return FAILED if len(now.lost) > allowed else OK
     return FAILED if any(one.verdict == "worse" for one in now.against.values()) else OK
@@ -515,11 +525,6 @@ def _table(rows: list[Row]) -> Iterator[str]:
     def share(share: Any) -> str:
         return f"{share.count} of {share.of}" if share else "-"
 
-    def number(value: float | None, digits: int) -> str:
-        if value is None:
-            return "-"
-        return f"{value:.0f}" if abs(value) >= 10**digits else f"{value:.{digits}g}"
-
     columns: list[tuple[str, list[str]]] = []
     if any(row.found for row in rows):
         found = [share(row.found) for row in rows]
@@ -543,9 +548,9 @@ def _table(rows: list[Row]) -> Iterator[str]:
             for row, mean in zip(rows, means, strict=True)
         ]
         columns.append(
-            (name, [number(mean.value if mean else None, 3) + of for mean, of in zip(means, some, strict=True)])
+            (name, [_number(mean.value if mean else None, 3) + of for mean, of in zip(means, some, strict=True)])
         )
-    columns.append(("seconds", [number(row.seconds, 2) for row in rows]))
+    columns.append(("seconds", [_number(row.seconds, 2) for row in rows]))
     if any(row.failed for row in rows):
         columns.append(("failed", [str(row.failed) for row in rows]))
     names = max(len(row.name) for row in rows)
@@ -554,6 +559,13 @@ def _table(rows: list[Row]) -> Iterator[str]:
     ):
         cells = [cell.rjust(max(len(head), *map(len, of))) for cell, (head, of) in zip(line, columns, strict=True)]
         yield "  ".join([name.ljust(names), *cells]).rstrip()
+
+
+def _number(value: float | None, digits: int) -> str:
+    if value is None:
+        return "-"
+    text = f"{value:.{digits}g}"
+    return f"{value:.0f}" if "e+" in text else text
 
 
 def _verdicts(row: Row) -> Iterator[str]:

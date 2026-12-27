@@ -693,6 +693,9 @@ def test_a_comparison_can_be_saved_and_compared_with(connect: Connect, tmp_path:
     assert now["lost"] == {"retrieve never found it": ["Do fish sleep with their eyes open?"]}
 
     search.write_text(code.replace('count("query")', 'count("query"); assert "xyzzy" not in query_text'), "utf-8")
+    lyra.data("add_questions", project="toy", questions=[{"query": "Is this new?", "expect": []}])
+    told = lyra.error("compare", project="toy", pipeline="query", against="before", save="after")
+    assert "'before' has 12 of the 13 questions" in told
     failed = lyra.data("compare", project="toy", pipeline="query", save="after")
     assert "saved" not in failed and "nothing was saved as 'after'" in failed["notes"][0]
     assert failed["rows"][0]["failed"] == 1 and failed["rows"][0]["error"].startswith('"xyzzy": retrieve: ')

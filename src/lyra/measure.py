@@ -169,7 +169,7 @@ def measure(
     rows = [one.row(asked) for one in running if one.complete]
     if before:
         rows.insert(0, _saved_row(before, asked))
-        notes += _since(before, rows[1], commit) + _cut_in_two(rows[0], rows[1], asked)
+        notes += _gone(rows[0], rows[1], asked) + _since(before, rows[1], commit) + _cut_in_two(rows[0], rows[1], asked)
     unfinished = [one.name for one in running if not one.complete]
     if unfinished:
         time = f"no further question was started after {limit_s} s. `lyra compare` in a terminal has no limit"
@@ -495,6 +495,15 @@ def _named(queries: list[str]) -> str:
     cut = [query if len(query) <= SHOWN else query[:SHOWN] + "\u2026" for query in queries[:NAMED]]
     more = f" and {len(queries) - NAMED} more" if len(queries) > NAMED else ""
     return ", ".join(f'"{query}"' for query in cut) + more
+
+
+def _gone(before: Row, now: Row, questions: list[Question]) -> list[str]:
+    """What can't be judged any more."""
+    had, has = _values(before.results, questions), _values(now.results, questions)
+    if not had:
+        return ["there is nothing to judge by: `before` has neither a document step nor a score"]
+    gone = [f"`{name.removeprefix(SCORES)}`" for name in had if name not in has]
+    return [f"`now` has no {', '.join(gone)}, which `before` has"] if gone else []
 
 
 def _since(before: Saved, now: Row, commit: str | None) -> list[str]:
