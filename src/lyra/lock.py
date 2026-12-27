@@ -45,7 +45,7 @@ class _File(BaseModel):
     stages: dict[str, StageLock]
 
 
-def _patiently[T](action: Callable[[], T], seconds: float) -> T:
+def patiently[T](action: Callable[[], T], seconds: float) -> T:
     """Windows refuses to open or replace a file while another process has it open or is replacing it."""
     deadline = time.monotonic() + seconds
     while True:
@@ -57,10 +57,22 @@ def _patiently[T](action: Callable[[], T], seconds: float) -> T:
             time.sleep(0.02)
 
 
+def replace_file(path: Path, data: bytes) -> None:
+    """Write a file that other processes always see whole, the old one or the new one. Raises OSError."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=path.stem, suffix=".tmp", delete=False) as file:
+        file.write(data)
+    try:
+        patiently(lambda: os.replace(file.name, path), 2.0)
+    except OSError:
+        os.unlink(file.name)
+        raise
+
+
 def read_lock(path: Path) -> dict[str, StageLock]:
     """The entries by stage; none without a file. OSError: it can't be read. ValueError: it makes no sense."""
     try:
-        text = _patiently(path.read_bytes, 0.3)
+        text = patiently(path.read_bytes, 0.3)
     except FileNotFoundError:
         return {}
     try:
@@ -77,20 +89,12 @@ def write_entry(path: Path, stage: str, entry: StageLock) -> None:
     When two processes write entries of one project at the same moment, the last one wins and the other's is lost.
     """
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
         try:
             entries = read_lock(path)
         except ValueError:
             entries = {}  # nothing in it can be kept
         stages = {name: seen.model_dump(mode="json") for name, seen in {**entries, stage: entry}.items()}
-        text = json.dumps({"schema": 1, "stages": stages}, indent=2, ensure_ascii=False)
-        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=path.stem, suffix=".tmp", delete=False) as file:
-            file.write(text.encode("utf-8"))
-        try:
-            _patiently(lambda: os.replace(file.name, path), 2.0)
-        except OSError:
-            os.unlink(file.name)
-            raise
+        replace_file(path, json.dumps({"schema": 1, "stages": stages}, indent=2, ensure_ascii=False).encode("utf-8"))
     except OSError as error:
         raise LyraError(f"the lock {path} can't be written: {error}") from error
 
