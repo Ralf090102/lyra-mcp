@@ -81,3 +81,7 @@ class WorkerError(LyraError):
     def __init__(self, message: str, stderr_tail: str = "") -> None:
         self.stderr_tail = stderr_tail
         super().__init__(message + (f"\nThe end of its error output:\n{stderr_tail}" if stderr_tail else ""))
+
+
+class TrialStopped(WorkerError):
+    """The project was stopped while a trial had it, so the trial can't run anything more."""

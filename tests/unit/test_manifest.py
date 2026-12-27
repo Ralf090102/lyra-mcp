@@ -105,6 +105,73 @@ def test_single_mistakes(tmp_path: Path, body: str, expected: str) -> None:
     assert expected in problems(write(tmp_path, body))
 
 
+VARIANTS = """
+[pipelines.query]
+steps = ["retrieve"]
+[variants.wide]
+args = { retrieve = { k = 20, since = 2026-12-27 } }
+[variants.strict]
+pipeline = "query"
+env = { THRESHOLD = "0.5" }
+"""
+
+
+def test_variants_are_read(tmp_path: Path) -> None:
+    variants = load_manifest(write(tmp_path, RETRIEVE + VARIANTS)).variants
+    assert list(variants) == ["wide", "strict"]
+    wide, strict = variants.values()
+    assert (wide.pipeline, wide.args, wide.env) == (None, {"retrieve": {"k": 20, "since": "2026-12-27"}}, {})
+    assert (strict.pipeline, strict.args, strict.env) == ("query", {}, {"THRESHOLD": "0.5"})
+    assert load_manifest(write(tmp_path, RETRIEVE)).variants == {}
+
+
+def test_every_mistake_in_the_variants_is_reported_at_once(tmp_path: Path) -> None:
+    text = problems(
+        write(
+            tmp_path,
+            RETRIEVE
+            + """
+[variants.a]
+pipeline = "nope"
+[variants.b]
+args = { rerank = { top_k = 1 } }
+[variants.c]
+args = { retrieve = { query_text = "x" } }
+[variants.d]
+arg = { retrieve = { k = 1 } }
+[variants.before]
+args = { retrieve = { k = 1 } }
+[variants.Wide]
+args = { retrieve = { k = 1 } }
+[variants.e]
+args = { retrieve = 5 }
+[variants.f]
+args = {}
+[variants.g]
+env = { N = 1 }
+""",
+        )
+    )
+    assert text.splitlines() == [
+        "demo.toml: variants.a.pipeline: there is no pipeline 'nope'. Known: none",
+        "demo.toml: variants.b.args.rerank: there is no such stage. Known: retrieve",
+        "demo.toml: variants.c.args.retrieve.query_text: already filled by `input`",
+        "demo.toml: variants.d: changes nothing. It needs `pipeline`, `args` or `env`",
+        "demo.toml: variants.d.arg: unknown key",
+        "demo.toml: variants.before: this name has a meaning of its own in a comparison; use another",
+        "demo.toml: variants.Wide: variant names use lower-case letters, digits, `-` and `_`",
+        "demo.toml: variants.e.args.retrieve: Input should be a valid dictionary",
+        "demo.toml: variants.f: changes nothing. It needs `pipeline`, `args` or `env`",
+        "demo.toml: variants.g.env.N: Input should be a valid string",
+    ]
+
+
+def test_env_in_a_variant_needs_a_process(tmp_path: Path) -> None:
+    body = '[stages.s]\nkind = "retrieve"\nurl = "http://127.0.0.1:1/q"\ninput = { query = "q" }\n'
+    text = problems(write(tmp_path, body + '[variants.v]\nenv = { A = "b" }\n', head=""))
+    assert text == "demo.toml: variants.v.env: no stage has a `call`, so there is no process that could get it"
+
+
 def test_paths_are_checked(tmp_path: Path) -> None:
     text = problems(
         write(tmp_path, RETRIEVE, head="root = 'C:/not/here'\npython = 'C:/no/python.exe'\nhooks = 'gone.py'")

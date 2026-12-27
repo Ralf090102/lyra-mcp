@@ -27,6 +27,7 @@ def rows(heading: str) -> list[str]:
         ("### `[stages.<name>]`", [name for name in manifest.Stage.model_fields if name != "name"]),
         ("### `[stages.<name>.output]`", list(Mapping.model_fields)),
         ("### `[pipelines.<name>]`", list(manifest.Pipeline.model_fields)),
+        ("### `[variants.<name>]`", list(manifest.Variant.model_fields)),
         ("### `[check]`", list(manifest.Check.model_fields)),
     ],
 )

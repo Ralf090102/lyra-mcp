@@ -187,6 +187,7 @@ One TOML file per project, `~/.lyra/projects/<name>.toml`. The variable `LYRA_HO
 | `idle_timeout_s` | The RAG's process ends after so many seconds without a call. Default 900. `0`: never. |
 | `stages` | One table per stage, see below. |
 | `pipelines` | One table per pipeline, see below. |
+| `variants` | One table per change you want to compare, see below. |
 | `check` | What `lyra check` sends, see below. |
 
 `root` and `python` aren't needed when every stage has a `url`.
@@ -235,6 +236,18 @@ A path is `.` for the value itself, or names and list positions joined by dots, 
 | Key | Meaning |
 |---|---|
 | `steps` | Names of stages, in order. Each gets the documents or the answer of those before it. |
+
+### `[variants.<name>]`
+
+What a comparison changes. A variant needs at least one of these keys:
+
+| Key | Meaning |
+|---|---|
+| `args` | Values for the stages' arguments, over those of the manifest: `args = { retrieve = { k = 20 } }`. |
+| `pipeline` | Another pipeline, in place of the one that is compared. |
+| `env` | Environment variables, over those of the manifest. The variant gets a process of its own. |
+
+The names `baseline`, `before` and `now` are taken.
 
 ### `[check]`
 
