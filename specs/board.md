@@ -1,6 +1,6 @@
 # Board
 
-## v3: building (sequential)
+## v3: done (sequential)
 
 | Ticket | Status | Depends on | Wave | Account | Evidence |
 |---|---|---|---|---|---|
@@ -19,7 +19,9 @@
 
 **Second review** (`89a289f..bb1ab5c`, high, with the fixes of the first and ticket 10): nine findings, four of them important, and all four came from the first review's fixes. Those fixes were reviewed once more (`bb1ab5c..4f9d88b`, medium): seven findings, two of them important. All 16 are fixed, 13 with a test that failed before; the other three are two options of the oracle, checked by hand, and a test that waited for a fixed time. All deliberate breaks of the fixes are noticed, 12 in the first round and 17 in the second, three of them after a test was added or extended. Two findings changed a decision (`plan.md`, Amendments). Known limit: if the server is killed during a comparison in which the hooks were edited, a hidden copy of the old hooks stays beside them.
 
-**Generated input** (`tests/unit/test_invariants.py`): five files were fixed more than twice in v3, so the rules behind those fixes are now attacked with generated input: which questions are the same, a written file is the old one or the new one, a trial keeps the hooks it began with, what `--allow-lost` counts, and what a saved result holds. Three held. Two had a counterexample, both fixed: a number in quotes or brackets made another question, and `--save` left out questions without a `reference` if a variant needed one (`plan.md`, Amendments). All 13 deliberate breaks are noticed, two of them after a test was widened.
+**Generated input** (`tests/unit/test_invariants.py`): five files were fixed more than twice in v3, so the rules behind those fixes are now attacked with generated input: which questions are the same, a written file is the old one or the new one, a trial keeps the hooks it began with, what `--allow-lost` counts, and what a saved result holds. Three held. Two had a counterexample. `--save` left out questions without a `reference` if a variant needed one; it now refuses. And a number in quotes made another question, the third fault in the same rule, so the user agreed to a simpler one: only capitals, white space and the signs at the end don't count (`plan.md`, Amendments). All 17 deliberate breaks of the five rules as they are now are noticed.
+
+**Open, both for the user** (User-checks of ticket 10, not made yet): whether ten of the questions, picked at random, are ones they would ask, and whether Claude's advice in a session of their own helped. What comes out goes under Post-release in `plan.md`.
 
 ## v2: done (orchestrated)
 

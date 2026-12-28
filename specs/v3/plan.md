@@ -1,6 +1,6 @@
 ---
 version: 3
-status: building
+status: done
 build: sequential
 ---
 
@@ -74,3 +74,4 @@ A fresh critic returned 30 points, 21 of them important, several with a simulati
 - **2026-12-28, 10:** its step 2 returns up to 3 passages, as the owner's manifest says. The spike's own manifest said 5.
 - **2026-12-28, 02, from generated input:** quotes and brackets don't count around a number either, so `(1.5)` is `1.5`. Between two digits they do, as in `5'11`.
 - **2026-12-28, 06, from generated input:** `--save` is refused, before anything runs, when a variant needs a `reference` that some of the questions lack and the pipeline itself could be asked them. The saved result would lack those questions, and only a note said so.
+- **2026-12-28, 02, a simpler rule, agreed by the user:** two questions are the same only if nothing but capitals, white space and the signs that end them differs. This replaces the three entries above on this rule, of 2026-12-27 and twice of 2026-12-28. Every review had found another pair of different questions, or a repeat, that the rule got wrong, each time by judging what a sign inside a question means. A repeat that is missed counts twice; two questions taken for one make the whole set unreadable. So questions that differ in a comma, a hyphen or a kind of quotation mark are two questions now. Quotes are compared with documents as before.
