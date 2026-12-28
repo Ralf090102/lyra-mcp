@@ -144,8 +144,8 @@ def measure(
     anything runs. Without a `pipeline`, it is the project's only one with a document step.
 
     With `before`, the baseline and every variant are judged against that saved result. That, and `fresh`, start the
-    project's process anew, since one that is running may have code from before a change. With `save_as` too, the name
-    that the result is to be saved by, it is an InputError if `before` lacks questions that this pipeline can be asked.
+    project's process anew, since one that is running may have code from before a change. With `save_as`, the name that
+    the result is to be saved by, it is an InputError if questions that this pipeline can be asked would be left out.
 
     After `limit_s` no further question is started. What `progress` raises ends the comparison and is passed on.
     """
@@ -154,9 +154,8 @@ def measure(
     with engine.trial(project, fresh or before is not None) as trial:
         manifest = _manifest(engine, project)
         plans = _plans(trial, pipeline or _only_pipeline(manifest), variants, NOW if before else BASELINE)
-        if before and save_as is not None:
-            # Only the baseline is saved, so what a variant needs doesn't matter.
-            refuse_partial(before, save_as, _fitting(questions, {NOW: plans[NOW]})[0])
+        if save_as is not None:
+            _refuse_partial(save_as, before, questions, plans)
         questions, notes = _on_both_sides(questions, before, engine.home, project)
         asked, more = _fitting(questions, plans)
         notes += more
@@ -275,6 +274,20 @@ def _fitting(questions: Sequence[Question], plans: dict[str, Plan]) -> tuple[lis
     if skipped := len(questions) - len(fitting):
         return fitting, [f"{_questions(skipped)} skipped for lack of a `reference`, which `{needing}` needs"]
     return fitting, []
+
+
+def _refuse_partial(name: str, before: Saved | None, questions: Sequence[Question], plans: dict[str, Plan]) -> None:
+    """InputError if the result to be saved would lack questions that its own pipeline, the baseline's, can be asked."""
+    baseline = next(iter(plans))
+    own = _fitting(questions, {baseline: plans[baseline]})[0]
+    if before:
+        refuse_partial(before, name, own)
+    if left := len(own) - len(_fitting(questions, plans)[0]):
+        needing = [row for row, plan in plans.items() if plan.inputs.get("reference")]
+        raise InputError(
+            f"`{name}` would lack {left} of the {len(own)} questions: they have no `reference`, which these variants "
+            f"need: {', '.join(needing)}. Save `{name}` in a run without them"
+        )
 
 
 # --- running ------------------------------------------------------------------------------------------------

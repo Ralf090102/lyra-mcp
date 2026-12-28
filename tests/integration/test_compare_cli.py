@@ -243,6 +243,12 @@ def test_a_question_that_the_pipeline_cant_be_asked_doesnt_stop_a_save(home: Pat
     manifest.write_text(manifest.read_text(encoding="utf-8") + judged, encoding="utf-8")
     asked = lyra(home, "compare", "toy", "query", "--with", "judged", "--against", "short", "--save", "third")
     assert asked.returncode == 2 and "'short' has 12 of the 13 questions" in asked.stderr, asked.stdout
+    before = events(home)
+    asked = lyra(home, "compare", "toy", "query", "--with", "judged", "--save", "third")
+    assert asked.returncode == 2 and events(home) == before, asked.stdout
+    assert "`third` would lack 1 of the 13 questions" in asked.stderr and "judged" in asked.stderr, asked.stderr
+    assert not (home / "results" / "toy" / "third.json").exists()
+    assert lyra(home, "compare", "toy", "query", "--with", "judged").returncode == 0
 
 
 def test_a_question_that_ends_in_an_error(home: Path) -> None:
