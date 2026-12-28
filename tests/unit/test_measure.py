@@ -679,6 +679,19 @@ def test_only_questions_that_both_sides_have_count(home: Path) -> None:
     assert {sent["query_text"] for name, sent in fakes.calls if name == "retrieve"} == {"q1", "q3", "n1"}
 
 
+def test_a_measure_whose_only_question_failed_isnt_called_gone(home: Path) -> None:
+    before = saved(home, [FIVE[0], FIVE[3]], {})
+
+    def broken(query_text: str, k: int = 2) -> Any:
+        if query_text == "n1":
+            raise StageFailed("call", "RuntimeError", "no such word", "")
+        return retrieve(query_text, k)
+
+    done = compare(home, {}, [FIVE[0], FIVE[3]], before=before, functions={"retrieve": broken})
+    assert done.rows[1].failed == 1 and done.rows[1].silent is None
+    assert not [note for note in done.notes if "`silent`" in note], done.notes
+
+
 def test_without_a_common_question_nothing_runs(home: Path) -> None:
     before = saved(home, FIVE[:2], {})
     fakes = Fakes(retrieve=retrieve, rerank=rerank)

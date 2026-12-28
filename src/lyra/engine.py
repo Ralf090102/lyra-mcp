@@ -37,6 +37,7 @@ from lyra.lock import (
     StageLock,
     definition,
     differences,
+    patiently,
     read_lock,
     target_commit,
     write_entry,
@@ -703,8 +704,8 @@ class Trial:
         self._over = True
         self._engine._end([self._own])
         if self._copy:
-            with contextlib.suppress(OSError):  # a scanner may be reading it, on Windows
-                self._copy.unlink()
+            with contextlib.suppress(OSError):
+                patiently(self._copy.unlink, 2.0)  # a scanner may be reading it
 
     def _check(self) -> None:
         with self._engine._lock:
@@ -731,7 +732,7 @@ class Trial:
 
     def _hooks(self) -> Path | None:
         """The hooks file for a new process: a copy, if the file has been changed since the trial opened. It lies beside
-        the original, since hooks can look for other files there."""
+        the original if it can, since hooks can look for other files there."""
         path = self._target.manifest.hooks
         if path is None:
             return None
@@ -739,12 +740,29 @@ class Trial:
             if path.read_bytes() == self._target.hooks:
                 return path
         if self._copy is None:
-            with tempfile.NamedTemporaryFile(
-                dir=path.parent, prefix=f".{path.stem}-", suffix=".py", delete=False
-            ) as file:
-                self._copy = Path(file.name)
-                file.write(self._target.hooks)
+            try:
+                self._copy = _written(self._target.hooks, path, path.parent)
+            except OSError:  # the folder is gone, or may only be read
+                try:
+                    self._copy = _written(self._target.hooks, path, None)
+                except OSError as error:
+                    message = (
+                        f"{path.name} was changed during the comparison, and its old version can't be kept: {error}"
+                    )
+                    raise WorkerError(message) from error
         return self._copy
+
+
+def _written(hooks: bytes, path: Path, folder: Path | None) -> Path:
+    """A new file with these hooks, in the folder or else where the system keeps temporary files."""
+    with tempfile.NamedTemporaryFile(dir=folder, prefix=f".{path.stem}-", suffix=".py", delete=False) as file:
+        copy = Path(file.name)
+    try:
+        copy.write_bytes(hooks)
+    except OSError:  # no space is left, say
+        copy.unlink(missing_ok=True)
+        raise
+    return copy
 
 
 def _taken(project: str) -> str:

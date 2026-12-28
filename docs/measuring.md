@@ -132,7 +132,7 @@ If a quote was cut in two, shorten it and save the result again on the old versi
 | Exit code | Meaning |
 |---|---|
 | 0 | No question was lost, or no more than `--allow-lost` says. |
-| 1 | More were lost on found and silent together, or a question ended in an error. For a pipeline with scores only: a score is `worse`, or gone. |
+| 1 | More were lost on found and silent together, or a question ended in an error. For a pipeline with scores only: a score is `worse`, or gone for more questions than `--allow-lost` says. |
 | 2 | It couldn't run: a mistake in the manifest, the questions or the command. |
 
 One lost question is enough, whatever the verdict. For a RAG that always gives the same result, a lost question is a fact about that question. The machine needs `projects/`, `questions/` and `results/` from `~/.lyra`. `--save main --replace` keeps the new state once you accept it, and `--json` prints everything that a comparison holds.

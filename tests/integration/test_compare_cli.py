@@ -191,6 +191,16 @@ def test_a_score_that_is_gone_fails(home: Path) -> None:
     assert gone.returncode == 1 and "`now` has no `overlap`, which `before` has" in gone.stdout, gone.stdout
 
 
+def test_a_score_that_is_gone_for_some_questions_counts_them_as_lost(home: Path) -> None:
+    ask(home, [(f"question number {n}", (), f"I don't know {n}") for n in range(5)])
+    assert lyra(home, "compare", "toy", "judge", "--save", "before").returncode == 0
+    edit(source(home, "answer.py"), ('"overlap": len', '"overlap": None if reference[-1] in "012" else len'))
+    gone = lyra(home, "compare", "toy", "judge", "--against", "before")
+    assert gone.returncode == 1 and "overlap: 3 questions are left out of the comparison" in gone.stdout, gone.stdout
+    assert lyra(home, "compare", "toy", "judge", "--against", "before", "--allow-lost", "2").returncode == 1
+    assert lyra(home, "compare", "toy", "judge", "--against", "before", "--allow-lost", "3").returncode == 0
+
+
 def test_nothing_to_judge_by_is_no_pass(home: Path) -> None:
     assert lyra(home, "compare", "toy", "write", "--save", "before").returncode == 0
     done = lyra(home, "compare", "toy", "write", "--against", "before")
@@ -206,6 +216,17 @@ def test_a_new_question_isnt_left_out_of_what_is_saved(home: Path) -> None:
     assert both.returncode == 2 and events(home) == before
     assert "'old' has 5 of the 12 questions" in both.stderr and "`new`" in both.stderr
     assert lyra(home, "compare", "toy", "query", "--against", "old").returncode == 0
+
+
+def test_a_question_that_the_pipeline_cant_be_asked_doesnt_stop_a_save(home: Path) -> None:
+    assert lyra(home, "check", "toy").returncode == 0  # so it is known what evaluate needs
+    file = home / "questions" / "toy.toml"
+    more = '\n[[questions]]\nquery = "no reference"\nexpect = []\n'
+    file.write_text(file.read_text(encoding="utf-8") + more, encoding="utf-8")
+    first = lyra(home, "compare", "toy", "judge", "--save", "old")
+    assert first.returncode == 0 and "1 question skipped for lack of a `reference`" in first.stdout, first.stdout
+    both = lyra(home, "compare", "toy", "judge", "--against", "old", "--save", "new")
+    assert both.returncode == 0 and "Saved as new" in both.stdout, both.stderr
 
 
 def test_a_question_that_ends_in_an_error(home: Path) -> None:

@@ -68,8 +68,8 @@ def may_save(home: Path, project: str, name: str, replace: bool = False, against
 
 
 def refuse_partial(before: Saved, name: str, questions: Sequence[Question]) -> None:
-    """InputError if `before` lacks some of the questions. A run compared with it leaves them out, and so would a
-    result saved from that run as `name`, and each one after it. For before the run."""
+    """InputError if `before` lacks some of the questions, all of which the pipeline can be asked. A run compared with
+    it leaves them out, and so would a result saved from that run as `name`, and each one after it."""
     both = sum(question.key in before.results for question in questions)
     if both < len(questions):
         raise InputError(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import random
 import sys
 import threading
@@ -204,6 +205,13 @@ def test_any_text_survives(path: Path) -> None:
         ("Do cats purr, or do dogs bark?", "do CATS purr - or do dogs bark", True),
         ("What is a well-known cat?", "What is a \u201cwell known\u201d  cat ?!", True),
         ("Is 1.5 mg safe?", "is 1.5 mg safe", True),
+        ("Who can receive A- blood?", "Who can receive A blood?", False),
+        ("Is my blood A-?", "Is my blood A?", False),
+        ("What is .NET?", "What is NET?", False),
+        ("What does != do?", "What does = do?", False),
+        ("What does the ! operator do?", "What does the operator do?", False),
+        ("Cats, dogs; owls: who purrs (loudest)?", "cats dogs owls who purrs loudest", True),
+        ("Who barks?  And why?", "who barks and why...", True),
     ],
 )
 def test_two_questions_are_the_same_if_only_punctuation_differs(path: Path, one: str, other: str, same: bool) -> None:
@@ -226,6 +234,18 @@ def test_a_linked_file_stays_linked_and_keeps_its_mode(path: Path, tmp_path: Pat
     assert add_questions(path, [Question("Is this new?", ())]) == before + 1
     assert path.is_symlink() and len(read_questions(own)) == before + 1
     assert own.stat().st_mode & 0o777 == 0o664 and list(own.parent.iterdir()) == [own]
+
+
+def test_a_file_that_may_only_be_read_leaves_nothing_behind(path: Path) -> None:
+    """Windows refuses to replace it."""
+    path.write_text(FILE, encoding="utf-8")
+    path.chmod(0o444)
+    try:
+        with contextlib.suppress(LyraError):
+            add_questions(path, [Question("Is this new?", ())])
+        assert [file.name for file in path.parent.iterdir()] == ["toy.toml"]
+    finally:
+        path.chmod(0o644)
 
 
 @pytest.mark.parametrize(

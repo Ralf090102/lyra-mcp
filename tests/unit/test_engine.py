@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import inspect
 import os
+import shutil
 import threading
 import time
 from collections.abc import Callable
@@ -1613,6 +1614,40 @@ def test_a_process_started_after_an_edit_of_the_hooks_gets_them_as_they_were(hom
         assert used[1].parent == hooks.parent and used[1].read_bytes() == before
     assert not used[1].exists()
     assert [fake.running for fake in fakes.made] == [False] * 3
+
+
+def test_hooks_whose_folder_is_gone_during_a_trial_are_kept_too(home: Path) -> None:
+    hooks = home / "projects" / "own" / "toy_hooks.py"
+    hooks.parent.mkdir()
+    (home / "projects" / "toy_hooks.py").rename(hooks)
+    edit(home / "projects" / "toy.toml", '"toy_hooks.py"', '"own/toy_hooks.py"')
+    before = hooks.read_bytes()
+    fakes = Fakes()
+    engine = Engine(home, fakes)
+    with engine.trial("toy") as trial:
+        trial.run(trial.plan("query"), QUESTION)
+        shutil.rmtree(hooks.parent)
+        done = trial.run(trial.plan("query", OTHER_ENV), QUESTION)
+        assert done.status == "ok", done.error
+        used = fakes.made[1].manifest.hooks
+        assert used and used.read_bytes() == before
+    assert not used.exists()
+
+
+def test_a_copy_of_the_hooks_goes_even_if_it_is_being_read_when_the_trial_ends(home: Path) -> None:
+    """As a virus scanner does. Windows refuses to delete a file that somebody has open."""
+    fakes = Fakes()
+    engine = Engine(home, fakes)
+    with engine.trial("toy") as trial:
+        edit(home / "projects" / "toy_hooks.py", 'model="toy-1"', 'model="toy-2"')
+        trial.run(trial.plan("full"), QUESTION)
+        copied = fakes.made[0].manifest.hooks
+        assert copied and copied != home / "projects" / "toy_hooks.py"
+        reader = copied.open("rb")
+        closing = threading.Timer(0.2, reader.close)
+        closing.start()
+    closing.join()
+    assert not copied.exists()
 
 
 def test_a_trials_process_that_loads_edited_hooks_isnt_reused(home: Path) -> None:

@@ -415,7 +415,7 @@ def _compare(engine: Engine, args: argparse.Namespace, console: _Console) -> int
 
     from lyra.measure import measure
     from lyra.questions import questions_path, read_questions
-    from lyra.results import load, refuse_partial, may_save, save
+    from lyra.results import load, may_save, save
 
     if args.replace and not args.save:
         raise InputError("--replace goes with --save")
@@ -438,14 +438,14 @@ def _compare(engine: Engine, args: argparse.Namespace, console: _Console) -> int
     if args.save:
         may_save(home, name, args.save, args.replace, args.against)
     before = load(home, name, args.against) if args.against else None
-    if args.save and before:
-        refuse_partial(before, args.save, questions)
 
     variants = {variant: manifest.variants[variant] for variant in args.variants}
     progress = _Progress()
     progress.show(f"{name}: loading")
     try:
-        done = measure(engine, name, args.pipeline, variants, questions, before=before, progress=progress)
+        done = measure(
+            engine, name, args.pipeline, variants, questions, before=before, save_as=args.save, progress=progress
+        )
     except (ContractError, ShapeError, StageFailed, StageTimeout, WorkerError) as error:  # it was run, and it failed
         progress.show("")
         console.complain(error)
@@ -477,12 +477,15 @@ def _outcome(done: Comparison, allowed: int) -> int:
     if done.against is None:
         return OK
     before, now = done.rows[0], done.baseline
-    had = [name for name, share in (("found", before.found), ("silent", before.silent)) if share]
-    had = had or [SCORES + name for name in before.scores]
-    if not had or not all(name in now.against and now.against[name].pairs for name in had):
+    had = {name: share.of for name, share in (("found", before.found), ("silent", before.silent)) if share}
+    had = had or {SCORES + name: score.of for name, score in before.scores.items()}
+    judged = {name: now.against[name].pairs if name in now.against else 0 for name in had}
+    if not had or not all(judged.values()):
         return FAILED  # nothing was judged, which is no pass
     if "found" in now.against or "silent" in now.against:
         return FAILED if len(now.lost) > allowed else OK
+    if any(of - judged[name] > allowed for name, of in had.items()):
+        return FAILED  # a question that had this score has none any more
     return FAILED if any(one.verdict == "worse" for one in now.against.values()) else OK
 
 

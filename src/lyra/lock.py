@@ -73,7 +73,9 @@ def replace_file(path: Path, data: bytes) -> None:
             shutil.copymode(path, file.name)
         patiently(lambda: os.replace(file.name, path), 2.0)
     except OSError:
-        os.unlink(file.name)
+        with contextlib.suppress(OSError):  # the first error says more
+            os.chmod(file.name, 0o600)  # Windows deletes no file that may only be read
+            patiently(lambda: os.unlink(file.name), 0.3)
         raise
 
 

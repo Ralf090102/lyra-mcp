@@ -19,7 +19,7 @@ from lyra.lock import target_commit
 from lyra.manifest import Manifest, Variant
 from lyra.models import KIND_RETURNS
 from lyra.questions import Question
-from lyra.results import Result, Saved, saved_names
+from lyra.results import Result, Saved, refuse_partial, saved_names
 from lyra.stats import SIGNIFICANT, holm, interval, paired_p, wins_needed
 
 BASELINE = "baseline"
@@ -135,6 +135,7 @@ def measure(
     questions: Sequence[Question],
     *,
     before: Saved | None = None,
+    save_as: str | None = None,
     fresh: bool = False,
     limit_s: float | None = None,
     progress: Progress | None = None,
@@ -143,7 +144,8 @@ def measure(
     anything runs. Without a `pipeline`, it is the project's only one with a document step.
 
     With `before`, the baseline and every variant are judged against that saved result. That, and `fresh`, start the
-    project's process anew, since one that is running may have code from before a change.
+    project's process anew, since one that is running may have code from before a change. With `save_as` too, the name
+    that the result is to be saved by, it is an InputError if `before` lacks questions that this pipeline can be asked.
 
     After `limit_s` no further question is started. What `progress` raises ends the comparison and is passed on.
     """
@@ -152,6 +154,8 @@ def measure(
     with engine.trial(project, fresh or before is not None) as trial:
         manifest = _manifest(engine, project)
         plans = _plans(trial, pipeline or _only_pipeline(manifest), variants, NOW if before else BASELINE)
+        if before and save_as is not None:
+            refuse_partial(before, save_as, _fitting(questions, plans)[0])
         questions, notes = _on_both_sides(questions, before, engine.home, project)
         asked, more = _fitting(questions, plans)
         notes += more
@@ -502,7 +506,12 @@ def _gone(before: Row, now: Row, questions: list[Question]) -> list[str]:
     had, has = _values(before.results, questions), _values(now.results, questions)
     if not had:
         return ["there is nothing to judge by: `before` has neither a document step nor a score"]
-    gone = [f"`{name.removeprefix(SCORES)}`" for name in had if name not in has]
+    # Questions that only ended in an error are reported as that.
+    gone = [
+        f"`{name.removeprefix(SCORES)}`"
+        for name, of in had.items()
+        if name not in has and of.keys() & now.results.keys()
+    ]
     return [f"`now` has no {', '.join(gone)}, which `before` has"] if gone else []
 
 

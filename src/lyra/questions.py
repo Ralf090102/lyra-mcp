@@ -20,8 +20,14 @@ from lyra.lock import patiently, replace_file
 SCHEMA = 1
 MIN_QUOTE = 8  # letters and digits; anything shorter is in too many passages
 KEPT_CONTROLS = "\t\n\r"
-# Between words. Before a digit they mean something, as in 1.5 and -5.
-PUNCTUATION = re.compile(r"[.,;:!?'\"()\u2010-\u2015\u2018-\u201f\u3001\u3002-](?!\d)")
+CLOSING = r"'\")\u2019\u201d"
+# Signs that only join, end or enclose words. One that is part of a word means something: 1.5, -5, A-, .NET, !=.
+PUNCTUATION = re.compile(
+    rf"(?<=\S)[.,;:!?]+(?=[\s{CLOSING}]|$)|\s[.,;:!?]+$"  # after a word, or at the end
+    r"|(?<=\w)[,;-](?=[^\W\d])"  # between two words
+    r"|(?<=\s)-+(?=\s)"
+    r"|['\"()\u2010-\u2015\u2018-\u201f\u3001\u3002](?!\d)"
+)
 
 _adding = threading.Lock()
 

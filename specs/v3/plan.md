@@ -69,3 +69,6 @@ A fresh critic returned 30 points, 21 of them important, several with a simulati
 - **2026-12-27, 02, from the bug sweep:** two questions are the same if their words are. Compared by letters and digits only, `What is C++?` and `What is C#?` were one question, and a file with both couldn't be read. Quotes are compared as before.
 - **2026-12-27, 06 and 07, from the bug sweep:** `--save` with `--against` is refused when the saved result lacks some of today's questions, since the new result would lack them for good. And `--against` ends with 1 when there is nothing left to judge by, such as a score that the pipeline no longer returns.
 - **2026-12-27, 05, from the reader's test of 09:** the note on a missing verdict says when the set is too small for one.
+- **2026-12-28, 02, from the second bug sweep:** a sign that is part of a word makes another question, so `A- blood` isn't `A blood` and `.NET` isn't `NET`. Signs that only join, end or enclose words still don't count.
+- **2026-12-28, 07, from the second bug sweep:** for a pipeline with scores only, a question that has lost its score counts as lost for `--against`, and `--allow-lost` covers it. Before, one question that still had the score was enough to pass.
+- **2026-12-28, 10:** its step 2 returns up to 3 passages, as the owner's manifest says. The spike's own manifest said 5.

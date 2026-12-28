@@ -36,7 +36,7 @@ from lyra.mcp_models import (
 )
 from lyra.measure import Progress, measure
 from lyra.questions import Question, add_questions, questions_path, read_questions
-from lyra.results import load, refuse_partial, may_save, save
+from lyra.results import load, may_save, save
 
 logger = logging.getLogger(__name__)
 
@@ -291,8 +291,6 @@ def _compare(
     if save_as is not None:
         may_save(engine.home, project, save_as, against=against)
     before = None if against is None else load(engine.home, project, against)
-    if save_as is not None and before:
-        refuse_partial(before, save_as, questions)
     done = measure(
         engine,
         project,
@@ -300,6 +298,7 @@ def _compare(
         asked,
         questions,
         before=before,
+        save_as=save_as,
         fresh=save_as is not None,
         limit_s=limit_s,
         progress=progress,

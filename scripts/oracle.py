@@ -116,7 +116,8 @@ def comparison(lyra: dict[str, Any], questions: list[dict[str, Any]], k: int | N
             return 2
         if name == "baseline" and k is not None:
             retrieve_args = retrieve_args | {"k": k}
-        ranks, silent = [], []
+        ranks: list[int | None] = []
+        silent: list[bool] = []
         with contextlib.redirect_stdout(sys.stderr):
             ask = target(cutoff)
             answers = [ask(question["query"], retrieve_args, rerank_args) for question in questions]
@@ -131,11 +132,13 @@ def comparison(lyra: dict[str, Any], questions: list[dict[str, Any]], k: int | N
                     f"{name}: question {number}: Lyra has the ranks {list(ours['ranks'].values())} and "
                     f"{ours['documents']} documents, the target {theirs} and {len(answer[-1])}"
                 )
-        found, rank = sum(one is not None for one in ranks), sum(1 / one for one in ranks if one) / len(ranks)
+        found = sum(one is not None for one in ranks)
+        rank = sum(1 / one for one in ranks if one) / max(len(ranks), 1)
         print(f"{name}: {found} of {len(ranks)} found, {sum(silent)} of {len(silent)} silent, rank {rank:.6f}")
-        totals = (row["found"]["count"], row["silent"]["count"], round(row["rank"], 6))
-        if totals != (found, sum(silent), round(rank, 6)):
-            told.append(f"{name}: Lyra has {totals[0]} found, {totals[1]} silent, rank {totals[2]:.6f}")
+        # Lyra leaves a total out if the set has no question for it.
+        ours_found, ours_silent = ((row[one] or {"count": 0})["count"] for one in ("found", "silent"))
+        if (ours_found, ours_silent, round(row["rank"] or 0, 6)) != (found, sum(silent), round(rank, 6)):
+            told.append(f"{name}: Lyra has {ours_found} found, {ours_silent} silent, rank {row['rank'] or 0:.6f}")
     print("\n".join(told) or "the same")
     return 1 if told else 0
 
@@ -149,6 +152,8 @@ def main() -> int:
     with open(args.lyra, encoding="utf-8") as file:
         lyra = json.load(file)
     if args.questions is None:
+        if args.k is not None:
+            parser.error("--k goes with a question set")
         return one_query(lyra)
     with open(args.questions, "rb") as file:
         return comparison(lyra, tomllib.load(file)["questions"], args.k)
