@@ -54,6 +54,9 @@ def exists(pid: int) -> bool:
         waiting = ctypes.windll.kernel32.WaitForSingleObject(handle, 0) != 0
         ctypes.windll.kernel32.CloseHandle(handle)
         return waiting
+    if sys.platform == "darwin":
+        state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout
+        return bool(state.strip()) and not state.startswith("Z")
     try:
         os.kill(pid, 0)
         # Its other threads can be there, and hold its pipes, for some milliseconds after the main one.

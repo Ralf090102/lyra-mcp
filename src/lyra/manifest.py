@@ -21,6 +21,7 @@ from lyra.worker.shape import to_json_safe
 
 NAME = re.compile(r"[a-z0-9][a-z0-9_-]*\Z")
 HOOKS_MODULE = "hooks"
+TAKEN = ("baseline", "before", "now")  # what a comparison calls its own sides
 Seconds = Annotated[float, Field(gt=0)]
 
 
@@ -51,6 +52,16 @@ class Pipeline(BaseModel):
     steps: Annotated[list[str], Field(min_length=1)]
 
 
+class Variant(BaseModel):
+    """What to change for a comparison. An empty one is the project as it is."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    pipeline: str | None = None  # in place of the one that is compared
+    args: dict[str, dict[str, Any]] = Field(default_factory=dict)  # by stage, over the manifest's
+    env: dict[str, str] = Field(default_factory=dict)  # over the manifest's
+
+
 class Check(BaseModel):
     """What `lyra check` sends."""
 
@@ -74,6 +85,7 @@ class Manifest(BaseModel):
     env: dict[str, str] = Field(default_factory=dict)
     stages: dict[str, Stage]
     pipelines: dict[str, Pipeline] = Field(default_factory=dict)
+    variants: dict[str, Variant] = Field(default_factory=dict)
     check: Check = Field(default_factory=Check)
     notes: list[str] = Field(default_factory=list)
 
@@ -132,6 +144,7 @@ class _File(BaseModel):
     env: dict[str, str] = Field(default_factory=dict)
     stages: dict[str, Any] = Field(default_factory=dict)
     pipelines: dict[str, Any] = Field(default_factory=dict)
+    variants: dict[str, Any] = Field(default_factory=dict)
     check: Any = Field(default_factory=dict)
 
 
@@ -233,6 +246,38 @@ class _Reader:
                 self.say(f"{key}.steps", f"{step!r} is listed twice")
         return pipeline
 
+    def variant(self, name: str, data: Any, stages: dict[str, Any], pipelines: dict[str, Any]) -> Variant | None:
+        key = f"variants.{name}"
+        if not isinstance(data, dict):
+            self.say(key, "must be a table")
+            return None
+        if name in TAKEN:
+            self.say(key, "this name has a meaning of its own in a comparison; use another")
+        elif not NAME.match(name):
+            self.say(key, "variant names use lower-case letters, digits, `-` and `_`")
+        pipeline, args, env = data.get("pipeline"), data.get("args"), data.get("env")
+        changed = any(args.values()) if isinstance(args, dict) else args
+        if not (pipeline or changed or env):
+            self.say(key, "changes nothing. It needs `pipeline`, `args` or `env`")
+        if isinstance(pipeline, str) and pipeline not in pipelines:
+            known = ", ".join(pipelines) or "none"
+            self.say(f"{key}.pipeline", f"there is no pipeline {pipeline!r}. Known: {known}")
+        for stage, given in args.items() if isinstance(args, dict) else ():
+            if stage not in stages:
+                self.say(f"{key}.args.{stage}", f"there is no such stage. Known: {', '.join(stages) or 'none'}")
+                continue
+            filled = stages[stage].get("input") if isinstance(stages[stage], dict) else None
+            for argument in given if isinstance(given, dict) else ():
+                if isinstance(filled, dict) and argument in filled.values():
+                    self.say(f"{key}.args.{stage}.{argument}", "already filled by `input`")
+        if env and not _runs_python(stages):
+            self.say(f"{key}.env", "no stage has a `call`, so there is no process that could get it")
+        return self.parse(Variant, {**data, "args": to_json_safe(args)} if isinstance(args, dict) else data, key)
+
+
+def _runs_python(stages: dict[str, Any]) -> bool:
+    return any(isinstance(stage, dict) and "call" in stage for stage in stages.values())
+
 
 def _notes(stages: dict[str, Stage], pipelines: dict[str, Pipeline]) -> list[str]:
     notes = []
@@ -261,7 +306,8 @@ def load_manifest(path: Path) -> Manifest:
     file = reader.parse(_File, data)
     raw_stages = data.get("stages") if isinstance(data.get("stages"), dict) else {}
     raw_pipelines = data.get("pipelines") if isinstance(data.get("pipelines"), dict) else {}
-    assert isinstance(raw_stages, dict) and isinstance(raw_pipelines, dict)
+    raw_variants = data.get("variants") if isinstance(data.get("variants"), dict) else {}
+    assert isinstance(raw_stages, dict) and isinstance(raw_pipelines, dict) and isinstance(raw_variants, dict)
     if not raw_stages:
         reader.say("stages", "at least one is needed")
     if file and file.name != path.stem:
@@ -270,9 +316,11 @@ def load_manifest(path: Path) -> Manifest:
         reader.say("name", "use lower-case letters, digits, `-` and `_`")
 
     stages = {name: reader.stage(name, stage, "hooks" in data) for name, stage in raw_stages.items()}
-    runs_python = any(isinstance(stage, dict) and "call" in stage for stage in raw_stages.values())
-    root, python, hooks = reader.location(file, runs_python) if file else (None, None, None)
+    root, python, hooks = reader.location(file, _runs_python(raw_stages)) if file else (None, None, None)
     pipelines = {name: reader.pipeline(name, pipeline, raw_stages) for name, pipeline in raw_pipelines.items()}
+    variants = {
+        name: reader.variant(name, variant, raw_stages, raw_pipelines) for name, variant in raw_variants.items()
+    }
     check = reader.parse(Check, data.get("check", {}), "check")
 
     if reader.problems or file is None or check is None:
@@ -289,6 +337,7 @@ def load_manifest(path: Path) -> Manifest:
         env=file.env,
         stages=good_stages,
         pipelines=good_pipelines,
+        variants={name: variant for name, variant in variants.items() if variant},
         check=check,
         notes=_notes(good_stages, good_pipelines),
     )

@@ -1,19 +1,27 @@
 # Board
 
-## v3: planning (sequential)
+## v3: done (sequential)
 
 | Ticket | Status | Depends on | Wave | Account | Evidence |
 |---|---|---|---|---|---|
-| 01-clearer-results | ready | none | 1 | any | |
-| 02-question-sets | ready | 01 | 2 | any | |
-| 03-statistics | ready | none | 1 | any | |
-| 04-variants | ready | 01 | 2 | any | |
-| 05-comparison | ready | 02, 03, 04 | 3 | any | |
-| 06-saved-results | ready | 05 | 4 | any | |
-| 07-command-line | ready | 06 | 5 | any | |
-| 08-mcp-tools | ready | 07 | 6 | any | |
-| 09-docs | ready | 08 | 7 | any | |
-| 10-real-run | ready | 09 | 8 | owner | |
+| 01-clearer-results | done | none | 1 | any | CI run 52066590331 (`34f4c28`) green on both systems, all ten jobs. 105 worker tests pass on each of Python 3.9, 3.11, 3.12, 3.14 and 3.15. All 3 deliberate breaks noticed. inline · opus · 0 rounds · pass · 0 conflicts |
+| 02-question-sets | done | 01 | 2 | any | CI run 52068814777 (`d277eb8`) green on both systems, all ten jobs. All 13 deliberate breaks noticed. inline · opus · 0 rounds · pass · 0 conflicts |
+| 03-statistics | done | none | 1 | any | CI run 52068814777 (`d277eb8`) green on both systems, with SciPy's p-values in the frameworks job. The run before it was red: rounding on x86 left 2e-17 where an interval starts at 0; fixed, with a test over 499 sizes. Of 2,000 comparisons of a setting that changes nothing, 2.9% gave a verdict with one variant and 2.1% with three. The simulated power agrees with the plan's table (`evidence/power.md`). All 11 deliberate breaks noticed. inline · opus · 0 rounds · pass · 0 conflicts |
+| 04-variants | done | 01 | 2 | any | CI run 52069765877 (`d398d3f`) green on both systems, all ten jobs. Real processes: at every start of a worker the toy looked for its earlier ones and found none alive, through baseline, two environments and an edit of the manifest in the middle; none with a variant's environment was left after the end, an error, a stop or a close (`test_trials.py`). All 36 deliberate breaks noticed, 3 of them after a test was added. inline · opus · 0 rounds · pass · 0 conflicts |
+| 05-comparison | done | 02, 03, 04 | 3 | any | CI run 52070953920 (`7c9c47e`) green on both systems, all ten jobs. Over real processes, all five rows (another pipeline, arguments, an environment) give the numbers of a script that calls the toy's functions without Lyra (`test_measure_toy.py`). Of 33 deliberate breaks 30 were noticed; tests were added for two, and the third was a check that nothing needed, now removed. inline · opus · 0 rounds · pass · 0 conflicts |
+| 06-saved-results | done | 05 | 4 | any | CI run 52071423945 (`f104416`) green on both systems, all ten jobs. All 24 deliberate breaks noticed, 3 of them after a test was added. inline · opus · 0 rounds · pass · 0 conflicts |
+| 07-command-line | done | 06 | 5 | any | CI run 52072407785 (`f8a52a4`) green on both systems, all ten jobs; `summary` was cancelled by mistake while it waited for a runner, and rerun alone. The installed command prints the numbers of the toy's own functions, called without Lyra. The median of 20 cold `lyra --help` is 74 ms, and 75 ms with 0.2.0. Of 31 deliberate breaks 26 were noticed; tests were extended for three, and the other two were code that nothing needed, now removed. inline · opus · 0 rounds · pass · 0 conflicts |
+| 08-mcp-tools | done | 07 | 6 | any | CI run 52074069808 (`52f93e5`) green on both systems, all ten jobs. The spike's numbers are in the PRD (Claude Code 2.1.356). Over stdio, the rows of `compare` equal those of `lyra compare --json`. 100 questions of 300 characters under four variants give 7,680 characters. The wheel serves seven tools. All 43 deliberate breaks noticed. inline · opus · 0 rounds · pass · 0 conflicts |
+| 09-docs | done | 08 | 7 | any | CI run 52074976220 (`89a289f`) green on both systems, all ten jobs. Every command was run in a fresh clone with its own `LYRA_HOME`; that found an old output of `lyra init` in the README, which a test now compares. An agent that had only the README, `docs/measuring.md` and the wrapped toy wrote ten questions, five of them with an answer, and answered that they can't show whether k = 1 is as good as k = 3, as the verdict says. It listed 20 places where it hesitated; those that mattered are fixed. The search for machine paths, names and addresses finds nothing. inline · opus · 0 rounds · pass · 0 conflicts |
+| 10-real-run | done | 09 | 8 | owner | All seven steps, each with its command and numbers, are in `evidence/real-run.md`. With 84 questions with an answer and 24 without, none from the spike, and a setting chosen before the run (`491b246`): `wider` finds 58 instead of 40, 18 won and 0 lost, p = 0.0000076, `better`; silent 19 instead of 20 of 24, `can't tell`. 161 s with the cold start. The oracle: `the same` for each question, and exit 1 with `k` changed. The gate: exit 0 with nothing changed, exit 1 with `k = 1`. A new Claude session compared three settings in one call and claimed no more than `can't tell`. The live tests of Orion: 6 passed, one of them after Ollama was started. `git status` of Orion is the same, and `src/` is untouched. inline · opus · 0 rounds · pass · 0 conflicts |
+
+**Review of the version so far** (`9ae7d52..89a289f`, high; ticket 10 is still to come): eight findings, five of them important. All eight are fixed, each with a test that failed before, and all 14 deliberate breaks of the fixes were noticed. Two changed a decision (`plan.md`, Amendments), and one, that a lower score can be the better one, is documented, with a key for it in the backlog. On `1053bea`: CI run 52076255978 green, all ten jobs; 1,023 tests pass here, and three fail on a Mac, as they do without v3.
+
+**Second review** (`89a289f..bb1ab5c`, high, with the fixes of the first and ticket 10): nine findings, four of them important, and all four came from the first review's fixes. Those fixes were reviewed once more (`bb1ab5c..4f9d88b`, medium): seven findings, two of them important. All 16 are fixed, 13 with a test that failed before; the other three are two options of the oracle, checked by hand, and a test that waited for a fixed time. All deliberate breaks of the fixes are noticed, 12 in the first round and 17 in the second, three of them after a test was added or extended. Two findings changed a decision (`plan.md`, Amendments). Known limit: if the server is killed during a comparison in which the hooks were edited, a hidden copy of the old hooks stays beside them.
+
+**Generated input** (`tests/unit/test_invariants.py`): five files were fixed more than twice in v3, so the rules behind those fixes are now attacked with generated input: which questions are the same, a written file is the old one or the new one, a trial keeps the hooks it began with, what `--allow-lost` counts, and what a saved result holds. Three held. Two had a counterexample. `--save` left out questions without a `reference` if a variant needed one; it now refuses. And a number in quotes made another question, the third fault in the same rule, so the user agreed to a simpler one: only capitals, white space and the signs at the end don't count (`plan.md`, Amendments). All 17 deliberate breaks of the five rules as they are now are noticed.
+
+**Open, both for the user** (User-checks of ticket 10, not made yet): whether ten of the questions, picked at random, are ones they would ask, and whether Claude's advice in a session of their own helped. What comes out goes under Post-release in `plan.md`.
 
 ## v2: done (orchestrated)
 

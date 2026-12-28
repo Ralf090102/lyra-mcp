@@ -20,6 +20,7 @@ from typing import Any
 
 import pytest
 
+from lyra.errors import StageFailed
 from lyra.manifest import Manifest, load_manifest
 from lyra.models import Document, Mapping, Param, StageDescription
 from tests.toy import make_home
@@ -302,6 +303,247 @@ def test_one_process_survives_every_kind_of_failure(start: Start, tmp_path: Path
     assert counter.read_text().splitlines() == ["build", *["query"] * 4], "built once, and no failed call was retried"
 
 
+DEEP = """import importlib
+
+
+def search(query, way):
+    return globals()[way](way)
+
+
+def plain(way):
+    raise ValueError(f"unsupported way: {way}")
+
+
+def caused(way):
+    try:
+        plain("inner")
+    except ValueError as error:
+        raise RuntimeError(f"the search failed: {way}") from error
+
+
+def followed(way):
+    try:
+        plain("inner")
+    except ValueError:
+        raise RuntimeError(f"the search failed: {way}")
+
+
+def late(way):
+    importlib.import_module("fails_at_import")
+
+
+class Index:
+    def __init__(self):
+        plain("constructor")
+"""
+
+
+def frame(file: Path, line: int, name: str) -> str:
+    """One frame as an error shows it."""
+    return f'  File "{file}", line {line}, in {name}\n    {file.read_text().splitlines()[line - 1].strip()}\n'
+
+
+def deep(start: Start, folder: Path) -> tuple[Path, Callable[..., str]]:
+    """A target that fails two calls deep, and the whole text a caller gets for a failed call of it."""
+    (folder / "deep.py").write_text(DEEP, encoding="utf-8")
+    (folder / "fails_at_import.py").write_text("raise ValueError(f'{1 + 1} models are missing')\n", encoding="utf-8")
+    (folder / "typo.py").write_text("def search(query):\n    return query)\n", encoding="utf-8")
+    worker = start(folder)
+
+    def told(call: str, **rest: Any) -> str:
+        error = worker.bad("call", call, input={"query": "hi"}, **rest)
+        text = str(StageFailed(error["phase"], error["type"], error["message"], error["traceback"]))
+        assert "importlib" not in text.replace("importlib.import_module(", ""), text
+        assert "lyra/worker" not in text.replace("\\", "/"), text
+        return text
+
+    return folder / "deep.py", told
+
+
+def test_an_error_shows_the_frames_of_the_target_and_its_message_once(start: Start, tmp_path: Path) -> None:
+    file, told = deep(start, tmp_path)
+    frames = frame(file, 5, "search") + frame(file, 9, "plain")
+    assert told("deep:search", args={"way": "plain"}) == (
+        "ValueError during call: unsupported way: plain\n" + frames.rstrip()
+    )
+    assert told("deep:Index().search") == (
+        "ValueError during construct: unsupported way: constructor\n"
+        + (frame(file, 32, "__init__") + frame(file, 9, "plain")).rstrip()
+    )
+
+
+def test_an_error_keeps_the_ones_that_led_to_it(start: Start, tmp_path: Path) -> None:
+    file, told = deep(start, tmp_path)
+    for way, line, link in (
+        ("caused", 14, "The above exception was the direct cause of the following exception:"),
+        ("followed", 21, "During handling of the above exception, another exception occurred:"),
+    ):
+        assert told("deep:search", args={"way": way}) == (
+            f"RuntimeError during call: the search failed: {way}\n"
+            "Traceback (most recent call last):\n"
+            + frame(file, line, way)
+            + frame(file, 9, "plain")
+            + f"ValueError: unsupported way: inner\n\n{link}\n\n"
+            + (frame(file, 5, "search") + frame(file, line + 2, way)).rstrip()
+        )
+
+
+def test_an_error_at_import_leads_into_the_module_that_failed(start: Start, tmp_path: Path) -> None:
+    file, told = deep(start, tmp_path)
+    broken = frame(tmp_path / "fails_at_import.py", 1, "<module>").rstrip()
+    assert told("fails_at_import:search") == "ValueError during import: 2 models are missing\n" + broken
+    late = frame(file, 5, "search") + frame(file, 27, "late") + broken
+    assert told("deep:search", args={"way": "late"}) == "ValueError during call: 2 models are missing\n" + late
+    assert told("nowhere:search") == "ModuleNotFoundError during import: No module named 'nowhere'"
+    typo = told("typo:search")
+    assert f'File "{tmp_path / "typo.py"}", line 2\n    return query)\n' in typo and typo.count("SyntaxError") == 1
+
+
+def test_an_error_in_a_hook_shows_the_hooks_frames(start: Start, tmp_path: Path) -> None:
+    file, told = deep(start, tmp_path)
+    hooks = tmp_path / "toy_hooks.py"
+    hooks.write_text("import deep\n\n\ndef find(query):\n    return deep.plain(query)\n", encoding="utf-8")
+    frames = frame(hooks, 5, "find") + frame(file, 9, "plain")
+    assert told("hooks:find", hooks=str(hooks)) == "ValueError during call: unsupported way: hi\n" + frames.rstrip()
+
+
+def test_an_error_of_lyras_own_has_no_frames_of_its_own(start: Start, tmp_path: Path) -> None:
+    _, told = deep(start, tmp_path)
+    (tmp_path / "odd.py").write_text("unreadable = max\n", encoding="utf-8")
+    assert told("deep:nothing").startswith("AttributeError during resolve: module 'deep' has no attribute 'nothing'")
+    assert "\n" not in told("deep:nothing")
+    text = told("odd:unreadable")
+    assert text.startswith("TypeError during resolve: odd:unreadable doesn't tell its parameters")
+    assert "ValueError: no signature found" in text  # the cause
+
+
+def test_a_name_that_is_nearly_right_is_told_as_python_tells_it(start: Start, tmp_path: Path) -> None:
+    deep(start, tmp_path)
+    worker = start(tmp_path)
+    message = worker.bad("describe", "deep:Indx().search")["message"]
+    assert message.startswith("module 'deep' has no attribute 'Indx'")
+    if tuple(map(int, worker.ready["python"].split(".")[:2])) >= (3, 12):
+        assert "Did you mean" in message and "Index" in message  # the words differ between versions
+
+
+def test_an_error_that_holds_others_shows_them(start: Start, tmp_path: Path) -> None:
+    """What a task group raises says itself only how many there are."""
+    code = "def both(query): raise ExceptionGroup('two failed', [ValueError('no index'), OSError('no model')])\n"
+    (tmp_path / "groups.py").write_text(code, encoding="utf-8")
+    worker = start(tmp_path)
+    error = worker.bad("call", "groups:both", input={"query": "hi"})
+    if error["type"] != "NameError":  # before Python 3.11 there are none
+        assert "ValueError: no index\n" in error["traceback"] and "OSError: no model" in error["traceback"]
+        assert error["message"].startswith("two failed") and "two failed (" not in error["traceback"]
+
+
+DOCUMENTED = '''
+import functools
+import inspect
+
+
+def plain(query):
+    """Search the index.
+
+        search_type: 'semantic' or 'hybrid'
+    """
+
+
+def silent(query): ...
+
+
+def blank(query):
+    """   """
+
+
+def number(query): ...
+
+
+number.__doc__ = 3
+
+
+def long(query): ...
+
+
+long.__doc__ = "é" * 5000
+
+
+class Search:
+    """What the class is for."""
+
+    def __call__(self, query):
+        """What a call does."""
+
+    def silent(self, query): ...
+
+
+class Undocumented:
+    """What the class is for."""
+
+    def __call__(self, query): ...
+
+
+class Raises:
+    @property
+    def __doc__(self):
+        raise RuntimeError("no text for you")
+
+    def __call__(self, query): ...
+
+
+class Unreadable:
+    __call__ = Raises()
+    __signature__ = inspect.signature(silent)
+
+
+class Slots:
+    __slots__ = ()
+
+    def __call__(self, query):
+        """What a call does."""
+
+
+class Wrapped:
+    """What the decorator is for."""
+
+    def __init__(self, function):
+        functools.update_wrapper(self, function)
+
+    def __call__(self, query): ...
+
+
+search, undocumented, unreadable, slots = Search(), Undocumented(), Unreadable(), Slots()
+partial = functools.partial(plain)
+wrapped = Wrapped(plain)
+'''
+
+
+@pytest.mark.parametrize(
+    ("call", "doc"),
+    [
+        ("documented:plain", "Search the index.\n\nsearch_type: 'semantic' or 'hybrid'"),
+        ("documented:search", "What a call does."),
+        ("documented:slots", "What a call does."),
+        ("documented:wrapped", "Search the index.\n\nsearch_type: 'semantic' or 'hybrid'"),
+        pytest.param("documented:long", "é" * 1500 + "…", id="long"),
+        ("documented:silent", None),
+        ("documented:Search().silent", None),
+        ("documented:undocumented", None),
+        ("documented:partial", "Search the index.\n\nsearch_type: 'semantic' or 'hybrid'"),
+        ("documented:blank", None),
+        ("documented:number", None),
+        ("documented:unreadable", None),
+    ],
+)
+def test_describe_gives_the_docstring_of_what_is_called(
+    start: Start, tmp_path: Path, call: str, doc: str | None
+) -> None:
+    (tmp_path / "documented.py").write_text(DOCUMENTED, encoding="utf-8")
+    data = start(tmp_path).good("describe", call, takes={"query": "query"})
+    assert data["doc"] == doc
+    assert [param["name"] for param in data["params"]] == ["query"]
+
+
 def test_a_bind_error_names_what_does_not_fit_and_lists_what_does(start: Start, tmp_path: Path) -> None:
     """D9: both removed parameters at once, and a renamed input."""
     worker = start(COUNTER=str(tmp_path / "counter"))
@@ -562,7 +804,7 @@ def test_errors_that_are_hard_to_report_are_still_replies(
     worker = start(COUNTER=str(tmp_path / "counter"))
     error = worker.bad("call", call, input={"query": "hi"}, args={"way": way})
     assert (error["phase"], error["type"]) == (phase, type_)
-    assert "rag.py" in error["traceback"] and type_ in error["traceback"]
+    assert "rag.py" in error["traceback"] and "worker" not in error["traceback"].replace("worker_targets", "")
     assert error.get("shape", {}) == ({"field": None, "path": None, "found": []} if phase == "shape" else {})
     assert contents(worker.good("call", "rag:Retriever().query", input={"query": "hi"})) == ["hi"]
 
@@ -570,8 +812,9 @@ def test_errors_that_are_hard_to_report_are_still_replies(
 def test_a_long_traceback_keeps_its_end(start: Start, tmp_path: Path) -> None:
     worker = start(COUNTER=str(tmp_path / "counter"))
     error = worker.bad("call", "rag:Retriever().query", input={"query": "hi"}, args={"way": "raise long"})
-    assert len(error["traceback"]) == 2000 and error["traceback"].endswith("...the end\n")
-    assert error["message"].startswith("the start...")
+    assert len(error["traceback"]) == 2000 and "...the end\n" in error["traceback"]
+    assert error["traceback"].endswith('raise RuntimeError("no index") from error')
+    assert error["message"] == "no index"
 
 
 @pytest.mark.parametrize("line", [b"{not json", b"[1, 2]", b"", b'"\xff"'])

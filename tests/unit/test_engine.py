@@ -7,8 +7,10 @@ results the way a worker does. What it can't prove is that a real worker process
 
 from __future__ import annotations
 
+import contextlib
 import inspect
 import os
+import shutil
 import threading
 import time
 from collections.abc import Callable
@@ -18,7 +20,7 @@ from typing import Any, Literal, cast
 
 import pytest
 
-from lyra.engine import Engine
+from lyra.engine import UNCHANGED, Engine
 from lyra.errors import (
     ContractError,
     InputError,
@@ -28,10 +30,11 @@ from lyra.errors import (
     ShapeError,
     StageFailed,
     StageTimeout,
+    TrialStopped,
     WorkerError,
 )
 from lyra.lock import read_lock
-from lyra.manifest import Manifest, Stage, load_manifest
+from lyra.manifest import Manifest, Stage, Variant, load_manifest
 from lyra.models import Document, Mapping, Param, StageDescription, StageOutput
 from lyra.worker import shape
 from tests.toy import make_home
@@ -44,6 +47,7 @@ FOUND = [
 
 
 def retrieve(query_text: str, k: int = 3, formatted: bool = False) -> Any:
+    """Finds what fits."""
     return (FOUND[:k], {"total": 0.01})
 
 
@@ -116,7 +120,7 @@ class Fake:
             if isinstance(function, LyraError):  # a target that can't even be loaded
                 raise function
             bound = {target: canonical for canonical, target in stage.input.items()}
-            description = StageDescription()
+            description = StageDescription(doc=function.__doc__)
             for param in inspect.signature(function).parameters.values():
                 if param.kind is param.VAR_KEYWORD:
                     description.accepts_extra = True
@@ -221,6 +225,18 @@ def test_a_stage_runs_with_its_mapped_input_and_the_manifests_args(home: Path) -
     assert (run.run_id, run.project, run.stage, run.args) == ("r1", "toy", "retrieve", {"k": 3})
     assert run.output.documents == [Document(**found) for found in FOUND]
     assert run.output.mapping.documents == "0"
+
+
+def test_a_run_says_how_many_documents_it_was_given(home: Path) -> None:
+    engine = Engine(home, Fakes(rerank=lambda query, search_results: []))
+    run = engine.run_pipeline("toy", "full", {"query": "x", "reference": "y"})
+    assert [(step.stage, step.documents_in) for step in run.steps] == [
+        ("retrieve", None),
+        ("rerank", 2),  # and none out: this is the step that dropped them
+        ("generate", 0),
+        ("evaluate", 0),
+    ]
+    assert engine.run_stage("toy", "generate", {"query": "x"}).documents_in is None  # it takes some, and got none
 
 
 CAT = {"id": "cat", "content": "Cats purr."}
@@ -361,9 +377,11 @@ def test_describe_answers_from_the_lock_without_a_worker_unless_asked_for_live(h
     assert (view.status, view.live, view.config.args) == ("checked", False, {"k": 3})
     assert view.checked_at is not None
     assert [param.name for param in view.tunable] == ["k", "formatted"]
+    assert view.description.doc == "Finds what fits."
     fakes.functions["retrieve"] = lambda query_text, limit=3: FOUND
     live = engine.describe("toy", "retrieve", live=True)
     assert live.live and [param.name for param in live.tunable] == ["limit"]
+    assert live.description.doc is None
 
 
 def test_the_lock_records_the_check_and_nothing_the_target_said(home: Path) -> None:
@@ -843,6 +861,7 @@ def test_every_way_a_connector_fails_ends_a_pipeline_and_is_raised_by_a_stage(ho
     engine = Engine(home, Fakes(rerank=failing))
     failed = engine.run_pipeline("toy", "query", {"query": "x"})
     assert failed.error and (failed.error.type, failed.error.text) == (type(error).__name__, str(error))
+    assert failed.error.raised is error  # for a caller that wants to raise it after all
     with pytest.raises(type(error)):
         engine.run_stage("toy", "rerank", {"query": "x", "documents": FOUND})
 
@@ -1191,3 +1210,514 @@ def test_a_later_step_that_cannot_be_loaded_keeps_what_was_finished(home: Path) 
     failed = engine.run_pipeline("toy", "query", {"query": "x"})
     assert (failed.status, failed.failed_step) == ("failed", "rerank")
     assert [run.stage for run in failed.steps] == ["retrieve"]
+
+
+# --- trials ---------------------------------------------------------------------------------------------------
+
+QUESTION = {"query": "x"}
+OTHER_ENV = Variant(env={"MODE": "other"})
+
+
+def test_a_plan_says_what_would_run(home: Path) -> None:
+    fakes = Fakes()
+    with Engine(home, fakes).trial("toy") as trial:
+        plain = trial.plan("full")
+        assert (plain.pipeline, [stage.name for stage in plain.steps]) == (
+            "full",
+            ["retrieve", "rerank", "generate", "evaluate"],
+        )
+        assert plain.args == {"retrieve": {"k": 3}, "rerank": {}, "generate": {}, "evaluate": {}}
+        assert plain.inputs == {"query": True, "reference": False}
+        assert list(plain.env) == ["TOY_COUNTER"]
+        wide = {"retrieve": {"formatted": False}, "rerank": {"top_k": 9}}
+        changed = trial.plan("full", Variant(pipeline="query", args=wide, env={"MODE": "other"}))
+        assert (changed.pipeline, [stage.name for stage in changed.steps]) == ("query", ["retrieve", "rerank"])
+        assert changed.args == {"retrieve": {"k": 3, "formatted": False}, "rerank": {"top_k": 9}}
+        assert changed.inputs == {"query": True}
+        assert changed.env == {**plain.env, "MODE": "other"}
+    assert fakes.made == []
+
+
+@pytest.mark.parametrize(
+    ("pipeline", "variant", "expected"),
+    [
+        ("ful", Variant(), ["unknown pipeline 'ful'. Known: query, full"]),
+        ("full", Variant(pipeline="ful"), ["unknown pipeline 'ful'. Known: query, full"]),
+        ("query", Variant(args={"generate": {"style": "x"}}), ["toy.query", "`generate` isn't a step"]),
+        ("full", Variant(pipeline="query", args={"generate": {"style": "x"}}), ["`generate` isn't a step"]),
+        ("query", Variant(args={"rerank": {"query": "x"}}), ["`query` of rerank is already filled by the input"]),
+        (
+            "query",
+            Variant(args={"retrieve": {"kk": 1}, "rerank": {"jj": 1}}),
+            ["retrieve had no parameter `kk` when checked (it takes k, formatted)", "`jj`", "top_k", "lyra check toy"],
+        ),
+    ],
+)
+def test_what_is_wrong_with_a_plan_is_said_without_a_process(
+    home: Path, pipeline: str, variant: Variant, expected: list[str]
+) -> None:
+    check(home)
+    fakes = Fakes()
+    with Engine(home, fakes).trial("toy") as trial, pytest.raises(InputError) as caught:
+        trial.plan(pipeline, variant)
+    assert all(part in str(caught.value) for part in expected), str(caught.value)
+    assert fakes.made == []
+
+
+def test_what_only_the_live_function_can_tell_shows_at_the_first_run(home: Path) -> None:
+    fakes = Fakes()
+    with Engine(home, fakes).trial("toy") as trial:
+        plan = trial.plan("query", Variant(args={"rerank": {"kk": 1}}))  # never checked, so nobody knows yet
+        failed = trial.run(plan, QUESTION)
+    assert (failed.status, failed.failed_step) == ("failed", "rerank")
+    assert failed.error and isinstance(failed.error.raised, ContractError)
+
+
+def test_a_trials_runs_are_like_others_and_arent_kept(home: Path) -> None:
+    engine = Engine(home, Fakes())
+    before = engine.run_pipeline("toy", "query", QUESTION)
+    with engine.trial("toy") as trial:
+        plan = trial.plan("query")
+        for _ in range(30):
+            run = trial.run(plan, QUESTION)
+        with pytest.raises(InputError, match="`query` is missing"):
+            trial.run(plan, {})
+    assert [step.run_id for step in run.steps] == ["", ""]
+    assert [step.output for step in run.steps] == [step.output for step in before.steps]
+    after = engine.run_stage("toy", "rerank", QUESTION, documents_from=before.steps[0].run_id)
+    assert after.run_id == "r3"
+
+
+def test_a_trial_has_the_project_to_itself(home: Path) -> None:
+    check(home, "retrieve")
+    add_project(home, "mixed", API)
+    add_project(home, "other")
+    engine = Engine(home, Fakes(api=lambda query: FOUND))
+    refused: list[Callable[[], Any]] = [
+        lambda: engine.run_stage("mixed", "generate", QUESTION),
+        lambda: engine.run_pipeline("mixed", "query", QUESTION),
+        lambda: engine.describe("mixed", "generate"),  # it was never checked, so the target would be asked
+        lambda: engine.describe("mixed", "retrieve", live=True),
+        lambda: engine.trial("mixed").__enter__(),
+    ]
+    with engine.trial("mixed") as trial:
+        for _ in range(2):  # before its first run and after it
+            for call in refused:
+                began = time.monotonic()
+                error = in_thread(call)()
+                assert type(error) is WorkerError and "a comparison is running" in str(error)
+                assert "`stop_project`" in str(error) and time.monotonic() - began < 1
+            assert [project.state for project in engine.projects()] == ["busy", "stopped", "stopped"]
+            trial.run(trial.plan("query"), QUESTION)
+        assert engine.run_stage("mixed", "api", QUESTION).output.documents  # this needs no process
+        assert engine.run_stage("other", "retrieve", QUESTION).output.documents
+    with engine.trial("toy"):
+        assert engine.describe("toy", "retrieve").live is False  # the lock answers
+    assert engine.run_stage("mixed", "generate", QUESTION).output.answer
+    assert [project.state for project in engine.projects()] == ["running", "running", "stopped"]
+
+
+def test_projects_can_be_listed_while_a_trial_ends_its_process(home: Path) -> None:
+    """The listing looks whether there is a process and then takes it. The trial must not take it away in between."""
+    looked, gone = threading.Event(), threading.Event()
+
+    class Watched(dict[str, Any]):
+        def __contains__(self, name: object) -> bool:
+            there = super().__contains__(name)
+            looked.set()
+            gone.wait(0.5)
+            return there
+
+        def __delitem__(self, name: str) -> None:
+            super().__delitem__(name)
+            gone.set()
+
+    fakes, listings = Fakes(), []
+    engine = Engine(home, fakes)
+
+    def listed() -> None:
+        listings.append(in_thread(engine.projects))
+        assert looked.wait(10)
+
+    with engine.trial("toy") as trial:
+        trial.run(trial.plan("query"), {"query": "x"})
+        [workers] = [workers for workers in engine._alive if workers.connectors]
+        workers.connectors = Watched(workers.connectors)
+        fakes.made[0].stopping = listed
+        trial.run(trial.plan("query", OTHER_ENV), {"query": "x"})
+        assert gone.is_set()
+        [listing] = listings
+        assert [project.name for project in listing()] == ["toy"]
+
+
+def test_a_trial_doesnt_open_while_a_call_is_running(home: Path) -> None:
+    gate = Gate()
+    fakes = Fakes(retrieve=gate)
+    engine = Engine(home, fakes)
+    running = in_thread(lambda: engine.run_stage("toy", "retrieve", QUESTION))
+    assert gate.started.wait(10)
+    began = time.monotonic()
+    with pytest.raises(WorkerError, match="`stop_project`"), engine.trial("toy"):
+        pass
+    assert time.monotonic() - began < 1
+    gate.go.set()
+    assert running().output.documents
+    fakes.functions["retrieve"] = StageFailed("call", "RuntimeError", "broken")
+    with pytest.raises(StageFailed):
+        engine.run_stage("toy", "retrieve", QUESTION)
+    with engine.trial("toy"):  # neither a finished call nor a failed one is in its way
+        pass
+
+
+def test_a_trial_opens_right_after_a_running_call_was_stopped(home: Path) -> None:
+    for _ in range(20):  # the call's thread needs a moment to notice
+        gate = Gate()
+        engine = Engine(home, Fakes(retrieve=gate))
+        running = in_thread(lambda: engine.run_stage("toy", "retrieve", QUESTION))  # noqa: B023
+        assert gate.started.wait(10)
+        engine.stop("toy")
+        with engine.trial("toy"):
+            assert isinstance(running(), WorkerError)
+
+
+def modes(fakes: Fakes) -> list[str | None]:
+    return [fake.manifest.env.get("MODE") for fake in fakes.made]
+
+
+def test_each_environment_has_its_process_and_no_two_are_there_at_once(home: Path) -> None:
+    fakes = Fakes()
+    left: list[int] = []
+
+    def factory(manifest: Manifest) -> Fake:
+        left.append(sum(fake.running for fake in fakes.made))
+        return fakes(manifest)
+
+    engine = Engine(home, factory)
+    engine.run_stage("toy", "retrieve", QUESTION)
+    with engine.trial("toy") as trial:
+        plain, other = trial.plan("query"), trial.plan("query", OTHER_ENV)
+        wide = trial.plan("query", Variant(args={"retrieve": {"k": 9}}))
+        same = trial.plan("query", Variant(env=dict(plain.env)))  # the values that the manifest has too
+        for plan in (plain, wide, same, plain):
+            assert trial.run(plan, QUESTION).status == "ok"
+        assert modes(fakes) == [None] and fakes.made[0].starts == 1  # the one that was there
+        for plan in (other, other, plain, other, plain):
+            assert trial.run(plan, QUESTION).status == "ok"
+        assert modes(fakes) == [None, "other", None, "other", None]
+    assert left == [0] * 5
+    assert [fake.running for fake in fakes.made] == [False, False, False, False, True]
+    engine.run_stage("toy", "retrieve", QUESTION)
+    assert len(fakes.made) == 5 and fakes.made[-1].starts == 1  # its models are still loaded
+
+
+@pytest.mark.parametrize("error", [None, RuntimeError("cancelled")], ids=["closed", "error"])
+def test_no_process_with_a_variants_environment_outlives_the_trial(home: Path, error: Exception | None) -> None:
+    fakes = Fakes()
+    engine = Engine(home, fakes)
+    with contextlib.suppress(RuntimeError), engine.trial("toy") as trial:
+        trial.run(trial.plan("query", OTHER_ENV), QUESTION)
+        assert [fake.running for fake in fakes.made] == [True]
+        if error:
+            raise error
+    assert [fake.running for fake in fakes.made] == [False]
+    engine.run_stage("toy", "retrieve", QUESTION)
+    assert modes(fakes) == ["other", None]
+
+
+def test_a_trial_waits_for_a_process_that_an_edit_is_still_ending(home: Path) -> None:
+    fakes = Fakes()
+    engine = Engine(home, fakes)
+    engine.run_stage("toy", "generate", QUESTION)
+    old, ending, gone = fakes.made[0], threading.Event(), threading.Event()
+    old.stopping = lambda: (ending.set(), gone.wait(10))
+    edit(home / "projects" / "toy_hooks.py", 'model="toy-1"', 'model="toy-2"')
+    ends_it = in_thread(engine.projects)
+    assert ending.wait(10)
+
+    def open_and_run() -> list[bool]:
+        with engine.trial("toy") as trial:
+            running = [old.running]
+            trial.run(trial.plan("query"), QUESTION)
+            return running
+
+    opening = in_thread(open_and_run)
+    until(lambda: old.stops == 2 or len(fakes.made) == 2)  # it waits for the same end, or has gone on without
+    gone.set()
+    ends_it()
+    assert opening() == [False]
+
+
+@pytest.mark.parametrize("variant", [UNCHANGED, OTHER_ENV], ids=["edited baseline", "other env"])
+def test_a_project_isnt_free_until_its_trials_process_is_gone(home: Path, variant: Variant) -> None:
+    fakes = Fakes()
+    engine = Engine(home, fakes)
+    ending, gone = threading.Event(), threading.Event()
+
+    def try_it() -> None:
+        with engine.trial("toy") as trial:
+            trial.run(trial.plan("query", variant), QUESTION)
+            fakes.made[0].stopping = lambda: (ending.set(), gone.wait(10))
+            edit(home / "projects" / "toy.toml", "env = {", 'env = { MODE = "edited",')
+            engine.projects()
+
+    trying = in_thread(try_it)
+    assert ending.wait(10)
+    with pytest.raises(WorkerError, match="a comparison is running"):
+        engine.run_stage("toy", "retrieve", QUESTION)
+    gone.set()
+    trying()
+    assert engine.run_stage("toy", "retrieve", QUESTION).output.documents
+
+
+def test_a_trial_that_is_over_runs_nothing(home: Path) -> None:
+    fakes = Fakes()
+    with Engine(home, fakes).trial("toy") as trial:
+        plan = trial.plan("query")
+    with pytest.raises(WorkerError, match="over"):
+        trial.run(plan, QUESTION)
+    with pytest.raises(WorkerError, match="over"):
+        trial.plan("query")
+    assert fakes.made == []
+
+
+def test_fresh_starts_the_process_anew_once_and_only_for_a_run(home: Path) -> None:
+    fakes = Fakes()
+    engine = Engine(home, fakes)
+    engine.run_stage("toy", "retrieve", QUESTION)
+    with engine.trial("toy", fresh=True) as trial:
+        with pytest.raises(InputError):
+            trial.plan("ful")
+    assert [fake.running for fake in fakes.made] == [True]  # a mistake cost nothing
+    with engine.trial("toy", fresh=True) as trial:
+        for _ in range(2):
+            trial.run(trial.plan("query"), QUESTION)
+    assert [(fake.running, fake.starts) for fake in fakes.made] == [(False, 1), (True, 1)]
+
+
+@pytest.mark.parametrize("variant", [Variant(), OTHER_ENV], ids=["baseline", "other env"])
+@pytest.mark.parametrize("end", [Engine.close, lambda engine: engine.stop("toy")], ids=["close", "stop"])
+@pytest.mark.parametrize("during", [True, False], ids=["during a run", "between runs"])
+def test_a_stopped_trial_says_so_and_starts_nothing(
+    home: Path, variant: Variant, end: Callable[[Engine], Any], during: bool
+) -> None:
+    gate = Gate()
+    fakes = Fakes(retrieve=gate)
+    engine = Engine(home, fakes)
+    with engine.trial("toy") as trial:
+        plan = trial.plan("query", variant)
+        running = in_thread(lambda: trial.run(plan, QUESTION))
+        assert gate.started.wait(10)
+        if not during:
+            gate.go.set()
+            assert running().status == "ok"
+        end(engine)
+        if during:
+            assert isinstance(running(), TrialStopped)
+        for _ in range(2):
+            with pytest.raises(TrialStopped, match="toy was stopped"):
+                trial.run(plan, QUESTION)
+            with pytest.raises(TrialStopped, match="toy was stopped"):
+                trial.plan("query")
+        assert [(fake.starts, fake.running) for fake in fakes.made] == [(1, False)]
+
+
+def test_a_stopped_project_is_free_before_its_trial_is_closed(home: Path) -> None:
+    """Whoever holds the trial may take a moment to notice."""
+    engine = Engine(home, Fakes())
+    with engine.trial("toy") as stopped:
+        stopped.run(stopped.plan("query"), QUESTION)
+        assert engine.stop("toy") is True
+        assert engine.run_stage("toy", "retrieve", QUESTION).output.documents
+        with engine.trial("toy") as second:
+            plan = second.plan("query")
+            with pytest.raises(TrialStopped):
+                stopped.run(plan, QUESTION)
+            assert second.run(plan, QUESTION).status == "ok"
+    assert [project.state for project in engine.projects()] == ["running"]
+
+
+def test_an_open_trial_survives_the_end_of_one_that_was_stopped(home: Path) -> None:
+    engine = Engine(home, Fakes())
+    first = engine.trial("toy")
+    first.__enter__()
+    engine.stop("toy")
+    with engine.trial("toy") as second:
+        first.__exit__(None, None, None)
+        with pytest.raises(WorkerError, match="a comparison is running"):
+            engine.run_stage("toy", "retrieve", QUESTION)
+        assert second.run(second.plan("query"), QUESTION).status == "ok"
+
+
+@pytest.mark.parametrize("error", [WorkerError("died"), StageTimeout(0, 60)], ids=["crash", "timeout"])
+@pytest.mark.parametrize("variant", [Variant(), OTHER_ENV], ids=["baseline", "other env"])
+def test_a_process_that_dies_fails_one_run_of_a_trial(home: Path, error: LyraError, variant: Variant) -> None:
+    fakes = Fakes(rerank=error)
+    with Engine(home, fakes).trial("toy") as trial:
+        plan = trial.plan("query", variant)
+        failed = trial.run(plan, QUESTION)
+        assert (failed.status, failed.failed_step) == ("failed", "rerank")
+        assert failed.error and failed.error.raised is error
+        fakes.functions["rerank"] = rerank
+        assert trial.run(plan, QUESTION).status == "ok"
+
+
+def test_a_trial_keeps_the_files_as_they_were_when_it_opened(home: Path) -> None:
+    fakes = Fakes()
+    engine = Engine(home, fakes)
+    manifest, hooks = home / "projects" / "toy.toml", home / "projects" / "toy_hooks.py"
+    with engine.trial("toy") as trial:
+        first = trial.run(trial.plan("full"), QUESTION)
+        edit(manifest, "args = { k = 3 }", "args = { k = 1 }")
+        edit(hooks, 'model="toy-1"', 'model="toy-2"')
+        engine.projects()  # somebody reads the files again
+        again = trial.run(trial.plan("full"), QUESTION)
+        assert again.steps[0].args == {"k": 3}
+        assert [step.definition for step in again.steps] == [step.definition for step in first.steps]
+    run = engine.run_pipeline("toy", "full", QUESTION)
+    assert run.steps[0].args == {"k": 1}
+    assert run.steps[2].definition != first.steps[2].definition
+    assert [fake.running for fake in fakes.made] == [False, True]
+
+
+def test_an_environment_edited_during_a_trial_is_for_the_next_call(home: Path) -> None:
+    fakes = Fakes()
+    engine = Engine(home, fakes)
+    with engine.trial("toy") as trial:
+        trial.run(trial.plan("query"), QUESTION)
+        edit(home / "projects" / "toy.toml", "env = {", 'env = { MODE = "edited",')
+        assert [project.state for project in engine.projects()] == ["busy"]
+        for variant in (OTHER_ENV, Variant()):
+            trial.run(trial.plan("query", variant), QUESTION)
+            assert [fake.running for fake in fakes.made].count(True) == 1
+    assert [fake.running for fake in fakes.made] == [False] * 3  # nobody could use the last one again
+    engine.run_stage("toy", "retrieve", QUESTION)
+    assert modes(fakes) == [None, "other", None, "edited"]
+
+
+@pytest.mark.parametrize("change", ["edited", "deleted"])
+def test_a_process_started_after_an_edit_of_the_hooks_gets_them_as_they_were(home: Path, change: str) -> None:
+    hooks = home / "projects" / "toy_hooks.py"
+    before = hooks.read_bytes()
+    fakes = Fakes()
+    engine = Engine(home, fakes)
+    with engine.trial("toy") as trial:
+        trial.run(trial.plan("full"), QUESTION)
+        assert fakes.made[0].manifest.hooks == hooks
+        if change == "edited":
+            edit(hooks, 'model="toy-1"', 'model="toy-2"')
+        else:
+            hooks.unlink()
+        for variant in (Variant(), OTHER_ENV, Variant()):
+            trial.run(trial.plan("full", variant), QUESTION)
+        used = [fake.manifest.hooks for fake in fakes.made]
+        assert len(used) == 3 and used[0] == hooks and used[1] == used[2] != hooks and used[1]
+        assert used[1].parent == hooks.parent and used[1].read_bytes() == before
+    assert not used[1].exists()
+    assert [fake.running for fake in fakes.made] == [False] * 3
+
+
+@pytest.mark.parametrize("copied", [False, True])
+def test_hooks_whose_folder_is_gone_during_a_trial_are_kept_too(home: Path, copied: bool) -> None:
+    hooks = home / "projects" / "own" / "toy_hooks.py"
+    hooks.parent.mkdir()
+    (home / "projects" / "toy_hooks.py").rename(hooks)
+    edit(home / "projects" / "toy.toml", '"toy_hooks.py"', '"own/toy_hooks.py"')
+    before = hooks.read_bytes()
+    fakes = Fakes()
+    engine = Engine(home, fakes)
+    with engine.trial("toy") as trial:
+        if copied:
+            edit(hooks, 'model="toy-1"', 'model="toy-2"')
+        trial.run(trial.plan("query"), QUESTION)
+        shutil.rmtree(hooks.parent)
+        done = trial.run(trial.plan("query", OTHER_ENV), QUESTION)
+        assert done.status == "ok", done.error
+        used = fakes.made[1].manifest.hooks
+        assert used and used.read_bytes() == before
+    assert not used.exists()
+
+
+def test_a_copy_of_the_hooks_goes_even_if_it_is_being_read_when_the_trial_ends(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """As a virus scanner does. Windows refuses to delete a file that somebody has open; elsewhere this proves little."""
+    delete = Path.unlink
+
+    def unlink(path: Path, missing_ok: bool = False) -> None:
+        try:
+            delete(path, missing_ok)
+        except PermissionError:
+            reader.close()
+            raise
+
+    fakes = Fakes()
+    engine = Engine(home, fakes)
+    with engine.trial("toy") as trial:
+        edit(home / "projects" / "toy_hooks.py", 'model="toy-1"', 'model="toy-2"')
+        trial.run(trial.plan("full"), QUESTION)
+        copied = fakes.made[0].manifest.hooks
+        assert copied and copied != home / "projects" / "toy_hooks.py"
+        reader = copied.open("rb")
+        monkeypatch.setattr(Path, "unlink", unlink)
+    reader.close()
+    assert not copied.exists()
+
+
+def test_a_trials_process_that_loads_edited_hooks_isnt_reused(home: Path) -> None:
+    """The edit comes before the first run, and is taken back after the last one."""
+    hooks = home / "projects" / "toy_hooks.py"
+    fakes = Fakes()
+    engine = Engine(home, fakes)
+    with engine.trial("toy") as trial:
+        edit(hooks, 'model="toy-1"', 'model="toy-2"')
+        trial.run(trial.plan("full"), QUESTION)
+    edit(hooks, 'model="toy-2"', 'model="toy-1"')
+    engine.run_pipeline("toy", "full", QUESTION)
+    assert [(fake.manifest.hooks == hooks, fake.running) for fake in fakes.made] == [(False, False), (True, True)]
+
+
+def test_a_trial_warns_once_per_plan(home: Path) -> None:
+    check(home, "retrieve")
+    fakes = Fakes(retrieve=lost_formatted)
+    with Engine(home, fakes).trial("toy") as trial:
+        plans = [trial.plan("query"), trial.plan("query", OTHER_ENV)]
+        for plan in plans:
+            first, second = trial.run(plan, QUESTION), trial.run(plan, QUESTION)
+            assert "`formatted` is gone" in first.steps[0].warnings[0]
+            assert "never been checked" in first.steps[1].warnings[0]
+            assert (
+                [step.warnings for step in second.steps] == [step.output.warnings for step in second.steps] == [[], []]
+            )
+
+
+def test_what_a_run_does_to_its_args_is_gone_in_the_next(home: Path) -> None:
+    def forgetful(query_text: str, k: int = 3, where: Any = None) -> Any:
+        where["seen"].append(query_text)
+        return FOUND
+
+    with Engine(home, Fakes(retrieve=forgetful)).trial("toy") as trial:
+        plan = trial.plan("query", Variant(args={"retrieve": {"where": {"seen": []}}}))
+        for _ in range(2):
+            assert trial.run(plan, QUESTION).steps[0].args["where"] == {"seen": ["x"]}
+
+
+def test_a_trial_of_services_only(home: Path) -> None:
+    add_project(home, "api", API + '[pipelines.api]\nsteps = ["api"]\n', keep=False)
+    engine = Engine(home, Fakes(FakeService, api=lambda query: FOUND))
+    with engine.trial("api", fresh=True) as trial:
+        assert trial.run(trial.plan("api"), QUESTION).status == "ok"
+        assert engine.projects()[0].state == "busy"
+    assert engine.projects()[0].state == "running"
+
+
+def test_a_closed_engine_has_only_stopped_trials(home: Path) -> None:
+    engine = Engine(home, Fakes())
+    engine.close()
+    with engine.trial("toy") as trial, pytest.raises(TrialStopped):
+        trial.plan("query")
+
+
+def test_a_trial_of_a_project_that_isnt_there(home: Path) -> None:
+    engine = Engine(home, Fakes())
+    with pytest.raises(NotFoundError, match="unknown project 'toi'. Known: toy"), engine.trial("toi"):
+        pass

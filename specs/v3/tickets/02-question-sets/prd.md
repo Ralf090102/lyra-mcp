@@ -22,7 +22,7 @@ reference = "Yes, when they are happy."   # for pipelines that score answers
 ```
 - `query`: text, not blank. `expect`: a list of quotes; **one** of them is enough. `expect` must be there even when it is empty, so that a forgotten quote isn't read as "no answer".
 - `reference`: optional text.
-- An unknown key, a blank query, a quote with fewer than 8 letters and digits, and two questions with the same query (compared as below) are problems. All of them are reported at once, each with the question's number and the start of its query, as `ManifestError` does for manifests.
+- An unknown key, a blank query, a quote with fewer than 8 letters and digits, and two questions with the same query (rule 1) are problems. All of them are reported at once, each with the question's number and the start of its query, as `ManifestError` does for manifests.
 
 ## Interface
 ```python
@@ -37,7 +37,7 @@ def add_questions(path: Path, new: list[Question]) -> int  # the number in the f
 ```
 
 ## Rules
-1. **Comparing texts:** NFKC, case-folded, NFKC again, then only what `str.isalnum` accepts is kept. So white space, hyphens at line ends, Markdown and kinds of quotation marks never matter. A document is right when a quote, treated this way, is part of its content, treated the same way.
+1. **Comparing texts:** NFKC, case-folded, NFKC again, then only what `str.isalnum` accepts is kept. So white space, hyphens at line ends, Markdown and kinds of quotation marks never matter. A document is right when a quote, treated this way, is part of its content, treated the same way. Two queries are the same if only capitals, white space and the signs that end them (`.`, `?`, `!`) differ; every other sign counts.
 2. **Adding** writes new `[[questions]]` blocks at the end and leaves every byte before them as it was, comments included. The whole new file is read and checked before it replaces the old one; if anything is wrong, nothing is written. The replacement is a rename in the same folder, with the retry on Windows that `lock.py` has.
 3. A file with a mistake is never extended.
 4. Control characters and half surrogate pairs in new texts are refused by name.

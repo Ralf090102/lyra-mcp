@@ -1,6 +1,6 @@
 [project]
 name = "lyra-mcp"
-version = "0.2.0"
+version = "0.3.0"
 description = "An MCP server that runs the stages of any RAG pipeline: retrieve, rerank, generate, evaluate"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -43,6 +43,7 @@ frameworks = [
     "langchain-core>=1",
     "llama-index-core>=0.14",
     "numpy>=2",
+    "scipy>=1.15",
 ]
 
 [build-system]

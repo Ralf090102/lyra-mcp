@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.0
+
+Lyra can now say whether a change makes a RAG better.
+
+- **`lyra compare`** asks a project's own questions as it is and under each change, and gives a verdict on each: `better`, `worse` or `can't tell`. `--save` and `--against` compare with an earlier version, with an exit code for CI.
+- **Two new tools:** `compare` and `add_questions`.
+- **New files** in `~/.lyra`: `questions/`, with a quote from the right passage for each question, and `results/`.
+- **`[variants.<name>]`** in the manifest names a change: arguments, another pipeline, or environment variables.
+- `list_projects` shows a project's variants and the size of its question set, and `lyra check` counts its questions.
+- Results explain themselves: the arguments that were used, how many documents a step was given, and the function's docstring in `describe_stage`.
+
+Manifests and locks of 0.2.0 work as they are.
+
 ## 0.2.0
 
 One worker for any RAG, described by a config file, in place of a hand-written adapter per project.

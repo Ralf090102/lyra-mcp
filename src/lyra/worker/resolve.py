@@ -5,11 +5,13 @@ Runs inside targets: standard library only, Python 3.9 or newer, no import from 
 
 from __future__ import annotations
 
+import functools
 import inspect
 import re
 import sys
 from typing import Any, Callable, Optional
 
+DOC_CHARS = 1500  # of a docstring; the rest is cut
 _REST = (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)  # *args and **kwargs
 
 
@@ -61,6 +63,21 @@ def signature(function: Callable[..., Any], stage: dict[str, Any]) -> inspect.Si
         if name in found.parameters and found.parameters[name].kind is inspect.Parameter.POSITIONAL_ONLY:
             raise TypeError(f"{stage['call']} takes {name!r} by position only; write a hook that calls it")
     return found
+
+
+def docstring(function: Callable[..., Any]) -> Optional[str]:
+    """What the target says about the function. None if that is nothing, or can't be read."""
+    try:
+        while isinstance(function, functools.partial):
+            function = function.func
+        if not (
+            inspect.isroutine(function) or inspect.isclass(function) or "__doc__" in getattr(function, "__dict__", ())
+        ):
+            function = type(function).__call__  # an object's own text is that of its class, not about a call
+        text = inspect.cleandoc(function.__doc__).strip() if isinstance(function.__doc__, str) else ""
+    except Exception:  # noqa: BLE001 - target code can do anything
+        return None
+    return text[:DOC_CHARS] + "\u2026" if len(text) > DOC_CHARS else text or None
 
 
 def misfit(signature: inspect.Signature, arguments: dict[str, Any]) -> Optional[str]:

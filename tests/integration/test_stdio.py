@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -25,11 +26,13 @@ from mcp.client.stdio import stdio_client
 from mcp_types import CallToolResult
 
 from lyra.engine import Engine
+from tests.integration.test_measure_toy import SET
 from tests.toy import TOY_ROOT, events, make_home
 from tests.unit.test_process import TARGETS, exists, lines, wait_for
 
 pytestmark = pytest.mark.timeout(180)  # a slow machine starts these processes several times as slowly
 
+REPO = Path(__file__).resolve().parents[2]
 QUESTION = {"query": "Do cats purr or do dogs bark?"}
 CAT = "Cats purr when they are happy, and a purr can also calm a cat that is hurt. " * 12
 DOG = "Dogs bark at strangers. A dog learns its name within days."
@@ -63,6 +66,12 @@ def check(home: Path, stage: str, given: dict[str, Any]) -> None:
         engine.record_check("toy", stage, description, engine.run_stage("toy", stage, given, use_lock=False))
     finally:
         engine.close()
+
+
+def run_lyra(home: Path, *args: str | Path) -> None:
+    command = [Path(sys.executable).with_name("lyra.exe" if os.name == "nt" else "lyra"), *args]
+    done = subprocess.run(command, env=environment(home), capture_output=True, encoding="utf-8", timeout=50)
+    assert done.returncode == 0, done.stdout + done.stderr
 
 
 def text(result: CallToolResult) -> str:
@@ -323,7 +332,11 @@ def test_every_tool_says_what_it_returns(connect: Connect, tmp_path: Path) -> No
         "run_stage": False,
         "run_pipeline": False,
         "stop_project": False,
+        "compare": False,
+        "add_questions": False,
     }
+    adds = lyra.tools["add_questions"].annotations
+    assert adds and (adds.destructive_hint, adds.idempotent_hint) == (False, False)
     for tool in lyra.tools.values():
         assert tool.description
         schema = tool.output_schema
@@ -345,9 +358,82 @@ def test_every_tool_says_what_it_returns(connect: Connect, tmp_path: Path) -> No
     assert all(step["run_id"] and step["seconds"] >= 0 and step["cold"] for step in run["earlier_steps"])
     lyra.data("run_stage", project="toy", stage="retrieve", input=QUESTION)
     lyra.data("run_pipeline", project="toy", pipeline="full", input=reference, args={"retrieve": {"k": "x"}})
+    lyra.data("add_questions", project="toy", questions=twelve())
+    lyra.data("compare", project="toy", pipeline="full", args={"wide": WIDE})
     lyra.data("stop_project", project="toy")
     add_project(tmp_path / "lyra home", "broken", "")
     assert "stages: at least one is needed" in str(lyra.data("list_projects"))
+
+
+def test_a_result_explains_itself(connect: Connect, tmp_path: Path) -> None:
+    """In the first trial `k=5` gave two documents, and nothing in the result said that five had been asked for."""
+    lyra = connect(make_home(tmp_path))
+    run = lyra.data("run_pipeline", project="toy", pipeline="query", input=QUESTION, args={"rerank": {"top_k": 1}})
+    [retrieve], rerank = run["earlier_steps"], run["result"]
+    assert (retrieve["args"], rerank["args"]) == ({"k": 3}, {"top_k": 1})
+    assert "documents_in" not in retrieve
+    assert rerank["documents_in"] == len(retrieve["documents"]) == 2 and len(rerank["documents"]) == 1
+    plain = lyra.data("run_stage", project="toy", stage="rerank", input=QUESTION, documents_from=retrieve["run_id"])
+    assert "args" not in plain and plain["documents_in"] == 2
+
+
+def test_a_docstring_tells_a_client_what_the_parameters_do(connect: Connect, tmp_path: Path) -> None:
+    home = make_home(tmp_path)
+    lyra = connect(home)
+    asked = {"project": "toy", "stage": "retrieve"}
+    doc = "Hits and a timing, or one text when `formatted`."
+    live = lyra.data("describe_stage", **asked)
+    assert (live["lock"], live["doc"]) == ("unchecked", doc)
+    assert "doc" not in lyra.data("describe_stage", project="toy", stage="generate")
+
+    lyra.data("stop_project", project="toy")
+    check(home, "retrieve", QUESTION)
+    built = events(home)
+    locked = lyra.data("describe_stage", **asked)
+    assert (locked["lock"], locked["doc"]) == ("checked", doc)
+
+    lock = home / "locks" / "toy.json"
+    old = json.loads(lock.read_text(encoding="utf-8"))
+    del old["stages"]["retrieve"]["doc"]  # as Lyra 0.2.0 wrote it
+    lock.write_text(json.dumps(old), encoding="utf-8")
+    assert lyra.data("describe_stage", **asked) == {name: value for name, value in locked.items() if name != "doc"}
+    assert events(home) == built and lyra.data("list_projects")["projects"][0]["worker"] == "stopped"
+
+
+def readme_examples() -> Iterator[tuple[str, dict[str, Any], dict[str, Any]]]:
+    """Each tool with what the README sends and gets, in the README's order."""
+    section = (REPO / "README.md").read_text(encoding="utf-8").partition("\n## The tools\n")[2].partition("\n## ")[0]
+    for part in section.split("\n**`")[1:]:
+        blocks = [json.loads(block) for block in re.findall(r"```json\n(.*?)```", part, re.DOTALL)]
+        requests = blocks if len(blocks) > 1 else [{}, *blocks]  # `list_projects` takes nothing
+        for request, answer in zip(requests[::2], requests[1::2], strict=False):  # one request has no answer there
+            yield part.partition("`")[0], request, answer
+
+
+def test_the_readmes_examples_are_what_a_client_gets(connect: Connect, tmp_path: Path) -> None:
+    """Made as the README says: `lyra init`, a question, `lyra check`."""
+    home = tmp_path / "home"
+    readme = (REPO / "README.md").read_text(encoding="utf-8")
+    question = re.search(r"```toml\n(\[check\].*?)```", readme, re.DOTALL)
+    assert question
+    run_lyra(home, "init", TOY_ROOT, "--name", "toy", "--python", sys.executable)
+    manifest = home / "projects" / "toy.toml"
+    draft = manifest.read_text(encoding="utf-8")
+    manifest.write_text(draft[: draft.index("[check]")] + question[1], encoding="utf-8")
+    run_lyra(home, "check", "toy")
+
+    def steady(value: Any) -> Any:
+        """Without what differs from run to run."""
+        if isinstance(value, dict):
+            return {key: "" if key in ("seconds", "checked_on") else steady(item) for key, item in value.items()}
+        return [steady(item) for item in value] if isinstance(value, list) else value
+
+    lyra, seen = connect(home), []
+    for tool, request, answer in readme_examples():
+        assert steady(lyra.data(tool, **request)) == steady(answer), tool
+        seen.append(tool)
+    runs = ["list_projects", "describe_stage", "run_stage", "run_pipeline"]
+    assert seen == [*runs, "add_questions", "compare", "stop_project"]
 
 
 def test_lists_and_descriptions_are_short(connect: Connect, tmp_path: Path) -> None:
@@ -495,6 +581,251 @@ def test_a_cancelled_call_goes_on_until_the_project_is_stopped(connect: Connect,
     assert lyra.data("list_projects")["projects"][0]["worker"] == "busy"
     assert lyra.data("stop_project", project="demo")["was_running"] is True and not exists(worker)
     assert lyra.data("run_stage", project="demo", stage="echo", input={"query": "q"})["documents"]
+
+
+# --- comparing -----------------------------------------------------------------------------------------------
+
+
+FIND = """
+[stages.find]
+kind = "retrieve"
+call = "toy.process:find"
+input = { query = "query" }
+args = { wait_for = GATE }
+
+[pipelines.find]
+steps = ["find"]
+"""
+WIDE = {"retrieve": {"k": 1}, "rerank": {"top_k": 1}}
+
+
+def twelve() -> list[dict[str, Any]]:
+    return [{"query": query, "expect": list(quotes), "reference": right} for query, quotes, right in SET]
+
+
+def extend(home: Path, more: str) -> None:
+    manifest = home / "projects" / "toy.toml"
+    manifest.write_text(manifest.read_text(encoding="utf-8") + more, encoding="utf-8")
+
+
+def contents(home: Path) -> dict[str, bytes]:
+    return {path.relative_to(home).as_posix(): path.read_bytes() for path in home.rglob("*") if path.is_file()}
+
+
+def told(row: dict[str, Any]) -> dict[str, Any]:
+    """A row of `lyra compare --json` as the tool says it, but for the seconds and the arguments."""
+
+    def share(one: dict[str, Any]) -> str:
+        return f"{one['count']} of {one['of']} ({one['low'] * 100:.0f}-{one['high'] * 100:.0f}%)"
+
+    said = {
+        "name": row["name"],
+        "found": share(row["found"]),
+        "found_after": row["found_after"],
+        "silent": share(row["silent"]),
+        "rank": pytest.approx(row["rank"], abs=1e-3),
+        "documents": pytest.approx(row["documents"], abs=0.05),
+        "characters": round(row["characters"]),
+    }
+    if row["against"]:
+        said["verdicts"] = {}
+        for name, one in row["against"].items():
+            how = f"{one['won']} won, {one['lost']} lost" if name in ("found", "silent") else f"{one['change']:+.3g}"
+            said["verdicts"][name] = f"{one['verdict']}: {how}, p = {one['p']:.3g}"
+    if row["won"]:
+        said["won"] = [case["query"] for case in row["won"]]
+    for case in row["lost"]:
+        said.setdefault("lost", {}).setdefault(case["why"], []).append(case["query"])
+    return said | ({"notes": row["notes"]} if row["notes"] else {})
+
+
+def test_a_comparison_gives_what_the_command_gives(connect: Connect, tmp_path: Path) -> None:
+    home = make_home(tmp_path)
+    extend(home, "\n[variants.wide]\nargs = { retrieve = { k = 1 }, rerank = { top_k = 1 } }\n")
+    lyra = connect(home)
+    questions = twelve()
+    assert lyra.data("add_questions", project="toy", questions=questions[:5])["questions"] == 5
+    added = lyra.data("add_questions", project="toy", questions=questions[5:])
+    assert added == {"project": "toy", "questions": 12, "without_an_answer": 4}
+    strict = {"retrieve": {"min_score": 0.45}}
+    done = lyra.data("compare", project="toy", pipeline="query", variants=["wide"], args={"strict": strict})
+    lyra.data("stop_project", project="toy")
+
+    extend(home, "\n[variants.strict]\nargs = { retrieve = { min_score = 0.45 } }\n")
+    command = ["compare", "toy", "query", "--with", "wide", "--with", "strict", "--json"]
+    names = Path(sys.executable).with_name("lyra.exe" if os.name == "nt" else "lyra"), *command
+    ran = subprocess.run(names, env=environment(home), capture_output=True, encoding="utf-8", timeout=50)
+    assert ran.returncode == 0, ran.stderr
+    whole = json.loads(ran.stdout)
+
+    assert {name: done[name] for name in ("project", "pipeline", "questions", "without_an_answer")} == {
+        "project": "toy",
+        "pipeline": "query",
+        "questions": 12,
+        "without_an_answer": 4,
+    }
+    rows = done["rows"]
+    assert [row.pop("args") for row in rows] == [{"retrieve": {"k": 3}}, WIDE, strict]
+    assert all(row.pop("seconds") >= 0 for row in rows)
+    assert rows == [told(row) for row in whole["rows"]]
+    assert rows[2]["lost"], "the example has to lose a question, or it shows less than it could"
+    assert done["notes"] == whole["notes"]
+
+
+def test_a_comparison_can_be_saved_and_compared_with(connect: Connect, tmp_path: Path) -> None:
+    root = tmp_path / "toy rag"
+    shutil.copytree(TOY_ROOT, root, ignore=shutil.ignore_patterns("__pycache__"))
+    home = make_home(tmp_path, root)
+    lyra = connect(home)
+    lyra.data("add_questions", project="toy", questions=twelve())
+    first = lyra.data("compare", project="toy", pipeline="query", save="before")
+    assert first["saved"] == "before" and list(contents(home / "results")) == ["toy/before.json"]
+    # One row: what it misses is told, since there is nothing to win or lose.
+    assert first["rows"][0]["missed"] == {"not silent": ["Is the moon happy?", "What does a cat cost?"]}
+
+    search = root / "toy" / "search.py"
+    code = search.read_text(encoding="utf-8")
+    assert "Fish sleep with their eyes open." in code
+    search.write_text(code.replace("Fish sleep with their eyes open.", "Fish sleep."), encoding="utf-8")
+    again = lyra.data("compare", project="toy", pipeline="query", against="before")
+    before, now = again["rows"]
+    assert (again["against"], before["name"], now["name"]) == ("before", "before", "now")  # and the new code ran
+    assert now["lost"] == {"retrieve never found it": ["Do fish sleep with their eyes open?"]}
+
+    search.write_text(code.replace('count("query")', 'count("query"); assert "xyzzy" not in query_text'), "utf-8")
+    lyra.data("add_questions", project="toy", questions=[{"query": "Is this new?", "expect": []}])
+    told = lyra.error("compare", project="toy", pipeline="query", against="before", save="after")
+    assert "'before' has 12 of the 13 questions" in told
+    failed = lyra.data("compare", project="toy", pipeline="query", save="after")
+    assert "saved" not in failed and "nothing was saved as 'after'" in failed["notes"][0]
+    assert failed["rows"][0]["failed"] == 1 and failed["rows"][0]["error"].startswith('"xyzzy": retrieve: ')
+    assert list(contents(home / "results")) == ["toy/before.json"]
+
+
+def test_a_comparison_cannot_choose_more_than_arguments(connect: Connect, tmp_path: Path) -> None:
+    home = make_home(tmp_path)
+    extend(home, "\n[variants.wide]\nargs = { retrieve = { k = 1 } }\n")
+    lyra = connect(home)
+    lyra.data("add_questions", project="toy", questions=twelve())
+    lyra.data("compare", project="toy", pipeline="query", save="old")
+    lyra.data("stop_project", project="toy")
+    before, files = events(home), contents(home)
+    for given, expected in [
+        ({"args": {"x": {"env": {"TOY_CUTOFF": "1"}}}}, "`env` isn't a step"),
+        ({"args": {"x": {"pipeline": {"name": "full"}}}}, "`pipeline` isn't a step"),
+        ({"args": {"x": {"pipeline": "full"}}}, "args.x.pipeline"),
+        ({"args": {"x": {"retrieve": {"query_text": "y"}}}}, "query_text"),
+        ({"args": {"wide": {"retrieve": {"k": 2}}}}, "`wide`"),
+        ({"args": {"now": {"retrieve": {"k": 2}}}}, "`now`"),
+        ({"args": {"../x": {"retrieve": {"k": 2}}}}, "lower-case letters"),
+        ({"variants": ["wde"]}, "unknown variant 'wde'. Known: wide"),
+        ({"save": "../x"}, "lower-case letters"),
+        ({"save": "old"}, "`lyra compare toy --save old --replace`"),
+        ({"save": "old", "against": "old"}, "'old' is what this run is compared with"),
+        ({"against": "../old"}, "lower-case letters"),
+        ({"against": "older"}, "unknown saved result 'older'. Known: old"),
+        ({"pipeline": "qery"}, "unknown pipeline 'qery'"),
+        ({"pipeline": None}, "several pipelines"),
+        ({"project": "../toy"}, "unknown project '../toy'. Known: toy"),
+        ({"limit_s": 0}, "greater than 0"),
+        ({"env": {"TOY_CUTOFF": "1"}}, "no argument `env`"),
+        ({"replace": True}, "no argument `replace`"),
+    ]:
+        told = lyra.error("compare", **{"project": "toy", "pipeline": "query", **given})
+        assert expected in told, (given, told)
+    assert events(home) == before and contents(home) == files
+
+
+def test_a_comparison_without_questions_says_how_to_add_some(connect: Connect, tmp_path: Path) -> None:
+    home = make_home(tmp_path)
+    told = connect(home).error("compare", project="toy", pipeline="query")
+    assert "toy has no questions yet" in told and "`add_questions`" in told and events(home) == []
+
+
+def test_questions_are_added_all_or_none(connect: Connect, tmp_path: Path) -> None:
+    home = make_home(tmp_path)
+    lyra = connect(home)
+    lyra.data("add_questions", project="toy", questions=twelve()[:2])
+    files = contents(home)
+    new = {"query": "Is this new?", "expect": ["words from a passage"]}
+    for wrong, expected in [
+        ({"query": "Who?", "expect": ["cat"]}, "fewer than 8 letters"),
+        ({"query": "do CATS purr or do dogs  bark", "expect": []}, "question 1 asks the same"),
+        ({"query": "Who?"}, "expect"),
+        ({"query": "Who?", "expect": [], "quote": "x"}, "quote"),
+    ]:
+        assert expected in lyra.error("add_questions", project="toy", questions=[new, wrong])
+    assert "unknown project 'toi'. Known: toy" in lyra.error("add_questions", project="toi", questions=[new])
+    assert "unknown project" in lyra.error("add_questions", project="../projects/toy", questions=[new])
+    assert contents(home) == files
+
+
+def test_the_list_of_projects_tells_of_questions_and_variants(connect: Connect, tmp_path: Path) -> None:
+    home = make_home(tmp_path)
+    lyra = connect(home)
+    [plain] = lyra.data("list_projects")["projects"]
+    assert "questions" not in plain and "variants" not in plain and "warnings" not in plain
+    extend(home, "\n[variants.wide]\nargs = { retrieve = { k = 1 } }\n")
+    lyra.data("add_questions", project="toy", questions=twelve())
+    [toy] = lyra.data("list_projects")["projects"]
+    assert toy == plain | {"questions": "12 (4 without an answer)", "variants": ["wide"]}
+
+    file = home / "questions" / "toy.toml"
+    file.write_text("schema = 1\n[[questions]]\nquery = 'a'\n[[questions]]\nquery = 'b'\n", encoding="utf-8")
+    [toy] = lyra.data("list_projects")["projects"]
+    [warning] = toy.pop("warnings")
+    assert toy == plain | {"variants": ["wide"]}
+    assert str(file) in warning and "`expect` is missing" in warning and "1 more" in warning
+    assert lyra.data("run_stage", project="toy", stage="retrieve", input=QUESTION)["documents"]
+
+
+def test_progress_is_told_to_a_client_that_asks(tmp_path: Path) -> None:
+    home = make_home(tmp_path)
+    with plain_server(home) as (server, _):
+        assert server.stdout
+        ask(server, 1, "add_questions", project="toy", questions=twelve())
+        assert json.loads(server.stdout.readline())["id"] == 1
+        given = {"project": "toy", "pipeline": "query", "args": {"wide": WIDE}}
+        ask(server, 2, "compare", **given)
+        assert json.loads(server.stdout.readline())["id"] == 2  # nothing came before the result
+        told = {"name": "compare", "arguments": given, "_meta": {"progressToken": "p"}}
+        send(server, id=3, method="tools/call", params=told)
+        messages = [json.loads(server.stdout.readline())]
+        while messages[-1].get("id") != 3:
+            messages.append(json.loads(server.stdout.readline()))
+    assert not messages[-1]["result"].get("isError")
+    assert [message["params"] for message in messages[:-1]] == [
+        {"progressToken": "p", "progress": number, "total": 24, "message": f"{row}: {done} of 12"}
+        for number, (row, done) in enumerate(((row, n) for row in ("baseline", "wide") for n in range(1, 13)), 1)
+    ]
+
+
+def test_a_cancelled_comparison_ends_after_the_question_that_is_running(connect: Connect, tmp_path: Path) -> None:
+    home, gate = make_home(tmp_path), tmp_path / "gate"
+    extend(home, FIND.replace("GATE", json.dumps(gate.as_posix())))
+    lyra = connect(home)
+    lyra.data("add_questions", project="toy", questions=twelve())
+    call = lyra.start("compare", project="toy", pipeline="find")
+
+    def asked() -> int:
+        return len([event for event in events(home) if event.startswith("find")])
+
+    wait_for(lambda: asked() == 1, 30)
+    call.cancel()
+    run = {"project": "toy", "stage": "retrieve", "input": QUESTION}
+    assert "a comparison is running on toy" in lyra.error("run_stage", **run)  # its question is still under way
+    gate.touch()
+    wait_for(lambda: not lyra.call("run_stage", **run).is_error, 10)
+    assert asked() == 1
+
+
+def test_a_comparison_out_of_time_says_so(connect: Connect, tmp_path: Path) -> None:
+    home = make_home(tmp_path)
+    lyra = connect(home)
+    lyra.data("add_questions", project="toy", questions=twelve())
+    told = lyra.error("compare", project="toy", pipeline="query", limit_s=1e-6)
+    assert "were enough for 0 of 12 questions of the baseline" in told and "`lyra compare toy` in a terminal" in told
+    assert events(home) == []
 
 
 # --- ending --------------------------------------------------------------------------------------------------

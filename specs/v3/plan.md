@@ -1,6 +1,6 @@
 ---
 version: 3
-status: planning
+status: done
 build: sequential
 ---
 
@@ -64,4 +64,14 @@ Those of v2, and:
 A fresh critic returned 30 points, 21 of them important, several with a simulation or a line of code. The surprising ones were checked. All were taken. Those that changed the design: a comparison has the project to itself (04); errors leave the pairs (05); a tool call can't replace a saved result, and saving loads the code anew (06, 08); at most one question per passage (09); the real run confirms one setting chosen before it (10).
 
 ## Amendments
-None yet.
+- **2026-12-27, 09:** it also touches `CHANGELOG.md`, which the ticket forgot, and `tests/integration/test_stdio.py`, whose test runs the README's tool examples; the two new tools have theirs there. The toy's question set is a file of its own, `docs/toy-questions.toml`, so that a reader can copy it.
+- **2026-12-27, 09:** the advice on quotes follows the finished code. Only letters and digits are compared, so a hyphen at a line's end does no harm. A page number inside the quote does, and so does a number at either end of it.
+- **2026-12-27, 02, from the bug sweep:** two questions are the same if their words are. Compared by letters and digits only, `What is C++?` and `What is C#?` were one question, and a file with both couldn't be read. Quotes are compared as before.
+- **2026-12-27, 06 and 07, from the bug sweep:** `--save` with `--against` is refused when the saved result lacks some of today's questions, since the new result would lack them for good. And `--against` ends with 1 when there is nothing left to judge by, such as a score that the pipeline no longer returns.
+- **2026-12-27, 05, from the reader's test of 09:** the note on a missing verdict says when the set is too small for one.
+- **2026-12-28, 02, from the second bug sweep:** a sign that is part of a word makes another question, so `A- blood` isn't `A blood` and `.NET` isn't `NET`. Signs that only join, end or enclose words still don't count.
+- **2026-12-28, 07, from the second bug sweep:** for a pipeline with scores only, a question that has lost its score counts as lost for `--against`, and `--allow-lost` covers it. Before, one question that still had the score was enough to pass.
+- **2026-12-28, 10:** its step 2 returns up to 3 passages, as the owner's manifest says. The spike's own manifest said 5.
+- **2026-12-28, 02, from generated input:** quotes and brackets don't count around a number either, so `(1.5)` is `1.5`. Between two digits they do, as in `5'11`.
+- **2026-12-28, 06, from generated input:** `--save` is refused, before anything runs, when a variant needs a `reference` that some of the questions lack and the pipeline itself could be asked them. The saved result would lack those questions, and only a note said so.
+- **2026-12-28, 02, a simpler rule, agreed by the user:** two questions are the same only if nothing but capitals, white space and the signs that end them differs. This replaces the three entries above on this rule, of 2026-12-27 and twice of 2026-12-28. Every review had found another pair of different questions, or a repeat, that the rule got wrong, each time by judging what a sign inside a question means. A repeat that is missed counts twice; two questions taken for one make the whole set unreadable. So questions that differ in a comma, a hyphen or a kind of quotation mark are two questions now. Quotes are compared with documents as before.

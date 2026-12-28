@@ -3,14 +3,26 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
+from pathlib import Path
 from typing import Any, Literal
 
+import pydantic_core
 from pydantic import BaseModel, ConfigDict, Field
 
 from lyra.engine import PipelineRun, ProjectStatus, StageRun, StageView
 from lyra.lock import LockStatus
+from lyra.measure import SCORES, Case, Comparison, Difference, Row, Share
 from lyra.models import Document, StageKind
+from lyra.questions import QuestionError, questions_path, read_questions
 from lyra.runtime.connector import State
+
+
+ARG_CHARS = 200  # of a text in `args`; the rest is cut
+QUERY_CHARS = 100  # of a question in a list
+NOTE_CHARS = 500  # of an error or a note in a comparison
+LISTED = 10  # questions in a list
+COMPARED_CHARS = 8000  # of a whole comparison, with shorter lists if it takes them
 
 
 def _unset(value: Any) -> bool:
@@ -39,10 +51,12 @@ class ProjectInfo(_Model):
     problems: list[str] = Field(
         default=[], exclude_if=_empty, description="what is wrong with the manifest; the project can't run until fixed"
     )
+    variants: list[str] = Field(default=[], exclude_if=_empty, description="changes that `compare` can measure")
+    questions: str | None = Field(default=None, exclude_if=_unset, description="how many `compare` asks")
     warnings: list[str] = Field(default=[], exclude_if=_empty)
 
     @classmethod
-    def of(cls, project: ProjectStatus) -> ProjectInfo:
+    def of(cls, project: ProjectStatus, home: Path) -> ProjectInfo:
         info = cls(name=project.name, worker=project.state, problems=project.problems, warnings=project.warnings)
         if project.manifest:
             stages, pipelines = project.manifest.stages, project.manifest.pipelines
@@ -53,7 +67,18 @@ class ProjectInfo(_Model):
             for name, pipeline in pipelines.items():
                 takes = [given if must else f"optional {given}" for given, must in project.inputs[name].items()]
                 info.pipelines.append(f"{name}: {' > '.join(pipeline.steps)} (input: {', '.join(takes)})")
+            info.variants = list(project.manifest.variants)
             info.warnings += project.manifest.notes
+        path = questions_path(home, project.name)
+        try:
+            questions = read_questions(path)
+        except QuestionError as error:
+            first, *others = error.problems
+            more = f" and {len(others)} more. `lyra check {project.name}` lists them" if others else ""
+            info.warnings.append(f"no question can be asked: {path}: {first.removeprefix(f'{path.name}: ')}{more}")
+        else:
+            without = sum(not question.answerable for question in questions)
+            info.questions = f"{len(questions)} ({without} without an answer)" if questions else None
         return info
 
 
@@ -82,6 +107,7 @@ class StageInfo(_Model):
     input: dict[str, str] = Field(description="what `input` takes -> the target's own parameter")
     args: dict[str, Any] = Field(description="set by the manifest; a run's `args` go over them")
     parameters: list[Parameter] = Field(description="what `args` can set")
+    doc: str | None = Field(default=None, exclude_if=_unset, description="the function's own docstring")
     any_parameter: bool = Field(default=False, exclude_if=_empty, description="`args` may hold other names too")
     lock: LockStatus = Field(description="whether `lyra check` has proved the stage as it is now")
     checked_on: str | None = Field(default=None, exclude_if=_unset)
@@ -100,6 +126,7 @@ class StageInfo(_Model):
             input=stage.input,
             args=stage.args,
             parameters=[Parameter(**param.model_dump(exclude={"bound_to"})) for param in view.tunable],
+            doc=view.description.doc,
             any_parameter=view.description.accepts_extra,
             lock=view.status,
             checked_on=f"{view.checked_at:%Y-%m-%d}" if view.checked_at else None,
@@ -142,6 +169,10 @@ class DocumentText(DocumentScore):
 class _Step(_Model):
     run_id: str = Field(description="for `documents_from`")
     stage: str
+    args: dict[str, Any] = Field(
+        default={}, exclude_if=_empty, description="as used: the manifest's, with the run's over them; long text is cut"
+    )
+    documents_in: int | None = Field(default=None, exclude_if=_unset, description="how many documents it was given")
     seconds: float
     cold: bool = Field(description="the stage's first success in this worker, so the time includes loading")
     answer: str | None = Field(default=None, exclude_if=_unset)
@@ -151,12 +182,23 @@ class _Step(_Model):
     warnings: list[str] = Field(default=[], exclude_if=_empty)
 
 
+def _brief(value: Any) -> Any:
+    """With long texts cut, and marked by the last character."""
+    if isinstance(value, dict):
+        return {name: _brief(item) for name, item in value.items()}
+    if isinstance(value, list):
+        return [_brief(item) for item in value]
+    return value[:ARG_CHARS] + "…" if isinstance(value, str) and len(value) > ARG_CHARS else value
+
+
 def _step(run: StageRun, max_chars: int) -> dict[str, Any]:
     output, answer = run.output, run.output.answer
     cut = answer is not None and 0 < max_chars < len(answer)
     return {
         "run_id": run.run_id,
         "stage": run.stage,
+        "args": _brief(run.args),
+        "documents_in": run.documents_in,
         "seconds": round(output.seconds, 3),
         "cold": output.cold,
         "answer": answer[:max_chars] if answer and cut else answer,
@@ -203,6 +245,165 @@ class PipelineResult(_Model):
             result=StageResult.of(run.steps[-1], max_chars) if run.steps else None,
             earlier_steps=[EarlierStep.of(step, max_chars) for step in run.steps[:-1]],
         )
+
+
+# --- compare and add_questions --------------------------------------------------------------------------------
+
+
+class RowInfo(_Model):
+    """The questions under one setting."""
+
+    name: str
+    pipeline: str | None = Field(default=None, exclude_if=_unset, description="if it isn't the first row's")
+    args: dict[str, dict[str, Any]] = Field(
+        default={}, exclude_if=_empty, description="by step: all of the first row's, and what the others have instead"
+    )
+    found: str | None = Field(
+        default=None,
+        exclude_if=_unset,
+        description="questions with an answer that had a right document after the last document step, and between which "
+        "shares the true one lies with 95% certainty",
+    )
+    found_after: dict[str, int] = Field(default={}, exclude_if=_empty, description="the same after each document step")
+    silent: str | None = Field(
+        default=None, exclude_if=_unset, description="questions without an answer that got no document, which is right"
+    )
+    rank: float | None = Field(
+        default=None, exclude_if=_unset, description="the mean of 1/place of the first right document, 0 without one"
+    )
+    documents: float | None = Field(default=None, exclude_if=_unset, description="per question")
+    characters: int | None = Field(default=None, exclude_if=_unset, description="in them: what an answer has to read")
+    scores: dict[str, float] = Field(default={}, exclude_if=_empty, description="the means; higher is read as better")
+    scored: dict[str, int] = Field(
+        default={}, exclude_if=_empty, description="how many questions have a score that not all of them have"
+    )
+    seconds: float | None = Field(default=None, exclude_if=_unset, description="the median")
+    failed: int = Field(default=0, exclude_if=_empty, description="questions that ended in an error; not counted above")
+    error: str | None = Field(default=None, exclude_if=_unset, description="the first one's")
+    verdicts: dict[str, str] = Field(
+        default={}, exclude_if=_empty, description="against the first row, with p corrected for the number of variants"
+    )
+    won: list[str] = Field(default=[], exclude_if=_empty, description="questions that only this row gets right")
+    lost: dict[str, list[str]] = Field(
+        default={}, exclude_if=_empty, description="questions that only the first row gets right, by what went wrong"
+    )
+    missed: dict[str, list[str]] = Field(default={}, exclude_if=_empty, description="by what went wrong")
+    more: dict[str, int] = Field(default={}, exclude_if=_empty, description="how many questions a list leaves out")
+    notes: list[str] = Field(default=[], exclude_if=_empty)
+
+    @classmethod
+    def of(cls, row: Row, first: Row, missed: Sequence[Case], listed: int, chars: int) -> RowInfo:
+        lists = {"won": row.won, "lost": row.lost, "missed": missed}
+        return cls(
+            name=row.name,
+            pipeline=row.pipeline if row.pipeline != first.pipeline else None,
+            args=_brief(_changed({} if row is first else first.args, row.args)),
+            found=_share(row.found),
+            found_after=row.found_after,
+            silent=_share(row.silent),
+            rank=_short(row.rank),
+            documents=_short(row.documents),
+            characters=None if row.characters is None else round(row.characters),
+            scores={name: _short(mean.value) for name, mean in row.scores.items()},
+            scored={name: mean.of for name, mean in row.scores.items() if mean.of < len(row.results)},
+            seconds=_short(row.seconds),
+            failed=row.failed,
+            error=_cut(row.error, max(chars, 2 * QUERY_CHARS)) if row.error else None,  # it begins with the question
+            verdicts={name.removeprefix(SCORES): _verdict(name, one) for name, one in row.against.items()},
+            won=[_cut(case.query, QUERY_CHARS) for case in row.won[:listed]],
+            lost=_by_reason(row.lost[:listed]),
+            missed=_by_reason(missed[:listed]),
+            more={name: len(cases) - listed for name, cases in lists.items() if len(cases) > listed},
+            notes=[_cut(note, chars) for note in row.notes],
+        )
+
+
+class Compared(_Model):
+    project: str
+    pipeline: str
+    against: str | None = Field(default=None, exclude_if=_unset, description="the saved result in the row `before`")
+    questions: int = Field(description="asked of each row")
+    without_an_answer: int = Field(description="of these")
+    rows: list[RowInfo] = Field(description="the others are judged against the first")
+    unfinished: list[str] = Field(default=[], exclude_if=_empty, description="rows that were cut short and left out")
+    saved: str | None = Field(default=None, exclude_if=_unset, description="the name that this result now has")
+    notes: list[str] = Field(default=[], exclude_if=_empty)
+
+    @classmethod
+    def of(cls, done: Comparison, saved: str | None = None, notes: Sequence[str] = ()) -> Compared:
+        """With every list shortened alike until the whole is short enough, to one question at the least. If that isn't
+        enough, errors and notes are cut shorter too."""
+        first = done.rows[0]
+        alone = len(done.rows) == (1 if done.against is None else 2)
+        result = None
+        for listed, chars in [*((listed, NOTE_CHARS) for listed in range(LISTED, 0, -1)), (1, 200), (1, 100)]:
+            result = cls(
+                project=done.project,
+                pipeline=done.pipeline,
+                against=done.against,
+                questions=done.answerable + done.unanswerable,
+                without_an_answer=done.unanswerable,
+                rows=[
+                    RowInfo.of(row, first, row.missed if alone and row is done.baseline else [], listed, chars)
+                    for row in done.rows
+                ],
+                unfinished=done.unfinished,
+                saved=saved,
+                notes=[_cut(note, chars) for note in (*notes, *done.notes)],
+            )
+            if len(pydantic_core.to_json(result.model_dump(), indent=2).decode()) <= COMPARED_CHARS:  # as it is sent
+                break
+        assert result
+        return result
+
+
+def _cut(text: str, chars: int) -> str:
+    return text if len(text) <= chars else text[:chars] + "\u2026"
+
+
+def _share(share: Share | None) -> str | None:
+    if share is None:
+        return None
+    return f"{share.count} of {share.of} ({share.low * 100:.0f}-{share.high * 100:.0f}%)"
+
+
+def _short[T: (float, float | None)](value: T) -> T:
+    return value if value is None else float(f"{value:.4g}")
+
+
+def _verdict(measured: str, one: Difference) -> str:
+    how = f"{one.won} won, {one.lost} lost" if measured in ("found", "silent") else f"{one.change:+.3g}"
+    return f"{one.verdict}: {how}, p = {one.p:.3g}"
+
+
+def _by_reason(cases: Sequence[Case]) -> dict[str, list[str]]:
+    reasons: dict[str, list[str]] = {}
+    for case in cases:
+        reasons.setdefault(case.why, []).append(_cut(case.query, QUERY_CHARS))
+    return reasons
+
+
+def _changed(before: dict[str, dict[str, Any]], now: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    changed = {
+        step: {name: value for name, value in args.items() if step not in before or before[step].get(name) != value}
+        for step, args in now.items()
+    }
+    return {step: args for step, args in changed.items() if args}
+
+
+class NewQuestion(_Model):
+    query: str = Field(description="as the user would ask it, not in the passage's words")
+    expect: list[str] = Field(
+        description="quotes from the source document, each from a passage that answers it; one that is found is enough. "
+        "Empty: nothing in the data answers it"
+    )
+    reference: str | None = Field(default=None, description="the right answer, for an evaluate stage that takes one")
+
+
+class QuestionSet(_Model):
+    project: str
+    questions: int = Field(description="in the set now")
+    without_an_answer: int = Field(description="of these")
 
 
 # --- stop_project ---------------------------------------------------------------------------------------------

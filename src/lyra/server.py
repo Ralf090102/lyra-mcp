@@ -1,4 +1,4 @@
-"""The MCP server: five tools over stdio, each a call of the engine."""
+"""The MCP server: seven tools over stdio."""
 
 from __future__ import annotations
 
@@ -12,24 +12,44 @@ from pathlib import Path
 from typing import Annotated, Any
 
 import anyio
+import anyio.from_thread
 import anyio.to_thread
 from mcp.server import MCPServer
+from mcp.server.mcpserver import Context
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp_types import ToolAnnotations
 from pydantic import BaseModel, Field
 
 from lyra.engine import Engine
-from lyra.errors import InputError, LyraError
-from lyra.mcp_models import PipelineResult, ProjectInfo, ProjectList, StageInfo, StageResult, Stopped
+from lyra.errors import InputError, LyraError, ManifestError, NotFoundError
+from lyra.manifest import NAME, TAKEN, Variant
+from lyra.mcp_models import (
+    Compared,
+    NewQuestion,
+    PipelineResult,
+    ProjectInfo,
+    ProjectList,
+    QuestionSet,
+    StageInfo,
+    StageResult,
+    Stopped,
+)
+from lyra.measure import Progress, measure
+from lyra.questions import Question, add_questions, questions_path, read_questions
+from lyra.results import load, may_save, save
 
 logger = logging.getLogger(__name__)
 
 INSTRUCTIONS = """Lyra runs the stages of RAG projects on this machine (retrieve, rerank, generate, evaluate), each \
-in its project's own Python. Start with `list_projects`: the other tools take the names it gives."""
+in its project's own Python. Start with `list_projects`: the other tools take the names it gives. `compare` asks the \
+project's own questions, and says whether a change makes it better."""
+
+LIMIT_S = 1500  # Claude Code gives up on a tool that says nothing for 30 minutes, and the last question takes time too
 
 READS = ToolAnnotations(read_only_hint=True, idempotent_hint=True)
 RUNS = ToolAnnotations(read_only_hint=False)  # Lyra can't know what a target does
 LOADS = ToolAnnotations(read_only_hint=False, idempotent_hint=True)  # nor what importing it does
+ADDS = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False)
 STOPS = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=False)
 
 MaxChars = Annotated[
@@ -73,7 +93,7 @@ def build(engine: Engine) -> MCPServer:
         """The RAG projects Lyra can run, with their stages, pipelines and state. Call this first."""
 
         def look() -> ProjectList:
-            found = [ProjectInfo.of(project) for project in engine.projects()]
+            found = [ProjectInfo.of(project, engine.home) for project in engine.projects()]
             if any(not project.problems for project in found):
                 return ProjectList(projects=found)
             fix = "Correct the problems of those listed, or let" if found else "Let"
@@ -145,6 +165,73 @@ def build(engine: Engine) -> MCPServer:
 
         return await _ask(run)
 
+    @server.tool(annotations=RUNS)
+    async def compare(
+        context: Context,
+        project: str,
+        pipeline: Annotated[
+            str | None, Field(description="Can be left out if only one has a retrieve or rerank step.")
+        ] = None,
+        variants: Annotated[list[str] | None, Field(description="Names of variants in the manifest.")] = None,
+        args: Annotated[
+            dict[str, dict[str, dict[str, Any]]] | None,
+            Field(description="Variants for this call only, by a name you choose: {name: {step: {parameter: value}}}."),
+        ] = None,
+        save: Annotated[
+            str | None,
+            Field(description="Keep the result of the project as it is, without the variants, by this name."),
+        ] = None,
+        against: Annotated[
+            str | None,
+            Field(description="A saved result to judge by, say from before a change to the code or the index."),
+        ] = None,
+        limit_s: Annotated[
+            float,
+            Field(
+                gt=0,
+                description="After so many seconds no further question is asked, and unfinished rows are left out.",
+            ),
+        ] = LIMIT_S,
+    ) -> Compared:
+        """Ask all of the project's own questions as it is and under each variant, and say what is better, worse or
+        can't be told. Without variants: how good it is now, and which questions it misses.
+
+        One question is an anecdote, so run this before you call a setting better. Put every variant you consider into
+        one call: calling again and again finds a "better" by chance. Report each verdict as it is, `can't tell`
+        included.
+
+        It takes the time of one run per question and row, and has the project to itself meanwhile.
+        """
+        rows = 1 + len({*(variants or []), *(args or {})})
+
+        def run() -> Compared:
+            return _compare(
+                engine, project, pipeline, variants or [], args or {}, save, against, limit_s, _teller(context, rows)
+            )
+
+        return await _ask(run)
+
+    @server.tool(name="add_questions", annotations=ADDS)
+    async def add(project: str, questions: list[NewQuestion]) -> QuestionSet:
+        """Add to the questions that `compare` asks: all of these, or none if one is wrong. Only what the user asked for.
+
+        Take each quote from the source document and not from a result of Lyra's: a set made of what the RAG finds can't
+        show what it misses. At most one question per passage. Ask as the user would, not in the passage's words. Add
+        some that the data can't answer, with an empty `expect`: a RAG should find nothing for them.
+        """
+
+        def write() -> QuestionSet:
+            known = [one.name for one in engine.projects()]
+            if project not in known:
+                raise NotFoundError("project", project, known)
+            path = questions_path(engine.home, project)
+            add_questions(path, [Question(one.query, tuple(one.expect), one.reference) for one in questions])
+            now = read_questions(path)
+            without = sum(not question.answerable for question in now)
+            return QuestionSet(project=project, questions=len(now), without_an_answer=without)
+
+        return await _ask(write)
+
     @server.tool(annotations=STOPS)
     async def stop_project(project: str) -> Stopped:
         """End a project's process, which frees its memory. The next run loads the models again.
@@ -164,6 +251,79 @@ def _refuse_cut(input: dict[str, Any]) -> None:
                 f"`documents[{index}]` is truncated, so the stage would see only the start of its text. Leave "
                 "`documents` out and call `run_stage` with `documents_from`, the run id of the result it came from"
             )
+
+
+def _compare(
+    engine: Engine,
+    project: str,
+    pipeline: str | None,
+    variants: list[str],
+    args: dict[str, dict[str, dict[str, Any]]],
+    save_as: str | None,
+    against: str | None,
+    limit_s: float,
+    progress: Progress,
+) -> Compared:
+    projects = {one.name: one for one in engine.projects()}
+    if project not in projects:
+        raise NotFoundError("project", project, projects)
+    manifest = projects[project].manifest
+    if manifest is None:
+        raise ManifestError(projects[project].problems)
+    asked: dict[str, Variant] = {}
+    for name in variants:
+        if name not in manifest.variants:
+            raise NotFoundError("variant", name, manifest.variants)
+        asked[name] = manifest.variants[name]
+    for name, own in args.items():
+        if name in TAKEN or name in manifest.variants:
+            whose = "a comparison's own" if name in TAKEN else "a variant of the manifest's"
+            raise InputError(f"`args`: `{name}` is {whose} name. Give your variant another one")
+        if not NAME.match(name):
+            raise InputError(f"`args`: a variant can't be called {name!r}: use lower-case letters, digits, `-` and `_`")
+        asked[name] = Variant(args=own)
+    questions = read_questions(questions_path(engine.home, project))
+    if not questions:
+        raise InputError(
+            f"{project} has no questions yet. Add some with `add_questions`: agree with the user on what to ask, and "
+            "quote the passages that answer it from the source documents"
+        )
+    if save_as is not None:
+        may_save(engine.home, project, save_as, against=against)
+    before = None if against is None else load(engine.home, project, against)
+    done = measure(
+        engine,
+        project,
+        pipeline,
+        asked,
+        questions,
+        before=before,
+        save_as=save_as,
+        fresh=save_as is not None,
+        limit_s=limit_s,
+        progress=progress,
+    )
+    if save_as is None:
+        return Compared.of(done)
+    try:
+        save(engine.home, project, save_as, done)
+    except LyraError as error:  # what was measured is still worth having
+        return Compared.of(done, notes=[str(error)])
+    return Compared.of(done, saved=save_as)
+
+
+def _teller(context: Context, rows: int) -> Progress:
+    """Tells a client that asked how far a comparison is, and ends the comparison once the client has cancelled it."""
+    begun: list[str] = []
+
+    def tell(row: str, done: int, of: int) -> None:
+        anyio.from_thread.check_cancelled()
+        if row not in begun:
+            begun.append(row)
+        so_far = (len(begun) - 1) * of + done
+        anyio.from_thread.run(context.report_progress, so_far, rows * of, f"{row}: {done} of {of}")
+
+    return tell
 
 
 async def _on_a_thread[T](work: Callable[[], T]) -> T:

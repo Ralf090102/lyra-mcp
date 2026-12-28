@@ -16,6 +16,7 @@ from typing import Any
 
 import pytest
 
+from lyra.cli import _number, _p
 from lyra.engine import KEPT_RUNS, Engine
 from lyra.manifest import load_manifest
 from lyra.scan import PLACEHOLDER_QUERY
@@ -305,6 +306,15 @@ def test_a_new_result_shape_is_recorded_by_the_next_check(tmp_path: Path, toy: P
     assert set(statuses(home).values()) == {"checked"}
 
 
+def test_a_changed_docstring_is_no_change(tmp_path: Path, toy: Path) -> None:
+    home = make_home(tmp_path, toy)
+    assert lyra(home, "check").returncode == 0
+    assert entry(home, "rerank")["doc"] == "Shorter documents first. Takes and returns dicts."
+    edit(toy / "toy" / "search.py", ("Shorter documents first.", "Longer documents last."))
+    same = lyra(home, "check", "--signatures")
+    assert same.returncode == 0 and "4 ok" in same.stdout and same.stdout.count("ok, as in the last check\n") == 4
+
+
 def test_a_changed_signature_is_named_without_a_call(tmp_path: Path, toy: Path) -> None:
     """What happened to Orion: its `query` lost a parameter, and only a failing call told. (D9)"""
     home = make_home(tmp_path, toy)
@@ -482,8 +492,8 @@ def test_a_traceback_is_shown_when_it_leads_into_the_target(tmp_path: Path, toy:
     assert plain.returncode == debug.returncode == 1
     for told in ("AttributeError during resolve", "'qury'", "ModuleNotFoundError during import", "'toy.anwser'"):
         assert told in plain.stdout
-    assert plain.stdout.count("Traceback") == 1 and 'search.py", line' in plain.stdout
-    assert debug.stdout.count("Traceback") == 3
+    assert plain.stdout.count('  File "') == 1 and 'search.py", line' in plain.stdout
+    assert debug.stdout == plain.stdout
 
 
 def test_names_that_do_not_exist(tmp_path: Path) -> None:
@@ -693,3 +703,34 @@ def test_an_interrupted_server_cleans_up_and_ends(tmp_path: Path, hangs: bool) -
     assert process.stdout and process.stdout.readline() == "None\n"
     process.send_signal(INTERRUPT)
     assert process.communicate(timeout=50) == ("stopped\n", "") and process.returncode == 130
+
+
+@pytest.mark.parametrize(
+    ("p", "text"),
+    [
+        (1.0, "p = 1"),
+        (0.25, "p = 0.25"),
+        (0.0078125, "p = 0.008"),
+        (0.05, "p = 0.05"),
+        (103 / 2048, "p = 0.0503"),  # 0.05 would look like a verdict that is missing
+        (0.0004, "p < 0.001"),
+    ],
+)
+def test_p_is_printed_on_its_side_of_the_limit(p: float, text: str) -> None:
+    assert _p(p) == text
+
+
+@pytest.mark.parametrize(
+    ("value", "digits", "text"),
+    [
+        (99.7, 2, "100"),
+        (999.6, 3, "1000"),
+        (98.2, 2, "98"),
+        (101.0, 2, "101"),
+        (0.4381, 3, "0.438"),
+        (-99.7, 2, "-100"),
+        (None, 2, "-"),
+    ],
+)
+def test_a_number_in_a_table_has_no_exponent(value: float | None, digits: int, text: str) -> None:
+    assert _number(value, digits) == text

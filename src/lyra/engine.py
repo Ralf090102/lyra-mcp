@@ -5,12 +5,14 @@ An `Engine` may be used from several threads at once.
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import logging
 import os
+import tempfile
 import threading
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -19,18 +21,28 @@ from typing import Any, Literal
 
 from pydantic import ValidationError
 
-from lyra.errors import ContractError, InputError, LyraError, ManifestError, NotFoundError, ShapeError, WorkerError
+from lyra.errors import (
+    ContractError,
+    InputError,
+    LyraError,
+    ManifestError,
+    NotFoundError,
+    ShapeError,
+    TrialStopped,
+    WorkerError,
+)
 from lyra.lock import (
     LockStatus,
     Sample,
     StageLock,
     definition,
     differences,
+    patiently,
     read_lock,
     target_commit,
     write_entry,
 )
-from lyra.manifest import Manifest, Stage, load_manifest, lyra_home
+from lyra.manifest import Manifest, Stage, Variant, load_manifest, lyra_home
 from lyra.models import KIND_INPUTS, KIND_RETURNS, Document, Param, StageDescription, StageOutput
 from lyra.runtime.connector import Connector, ConnectorFactory, State
 from lyra.runtime.http import HttpConnector
@@ -38,6 +50,7 @@ from lyra.runtime.process import PythonConnector
 
 KEPT_RUNS = 20
 CLOSE_WITHIN_S = 10.0
+UNCHANGED = Variant()
 # How each canonical input is given, for people who got it wrong.
 FORMS = {
     "query": "text",
@@ -51,19 +64,21 @@ FORMS = {
 class StageRun:
     """One finished call of a stage."""
 
-    run_id: str  # `documents_from` takes it
+    run_id: str  # `documents_from` takes it; empty for a run of a trial, which isn't kept
     project: str
     stage: str
     output: StageOutput
     args: dict[str, Any]  # as used: the manifest's, with this run's over them
     warnings: list[str]  # the engine's, then the connector's own from `output.warnings`
     definition: str  # which version of the stage ran; `record_check` puts it in the lock
+    documents_in: int | None = None  # how many documents it was given; None if it was given no list
 
 
 @dataclass(frozen=True)
 class StepError:
     type: str  # the name of a class in `lyra.errors`
     text: str
+    raised: LyraError | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -86,7 +101,7 @@ class ProjectStatus:
     path: Path
     manifest: Manifest | None
     problems: list[str]
-    state: State  # of the worker; always "running" when every stage has a `url`
+    state: State  # of the worker: "busy" during a trial, else always "running" when every stage has a `url`
     locks: dict[str, LockStatus]  # by stage
     inputs: dict[str, dict[str, bool]]  # by pipeline: what the caller gives, and whether it is required
     warnings: list[str]
@@ -130,6 +145,7 @@ class _Workers:
     project: str
     environment: Any  # an edit that changes this needs a new worker
     users: int = 0
+    calls: int = 0  # how many of the users may ask the process
     retired: bool = False  # by an edit: nobody new gets these, and the last user has them stopped
     stopped: bool = False  # on request: those who still hold them get no further connector either
     connectors: dict[str, Connector] = field(default_factory=dict)  # by "call" and "url"
@@ -189,6 +205,18 @@ class _Project:
         return f"{why}, so the shape of its result was detected. `lyra check {self.name}` proves and records it"
 
 
+@dataclass(frozen=True)
+class Plan:
+    """A pipeline under a variant, for the runs of the trial that made it."""
+
+    pipeline: str
+    steps: list[Stage]
+    args: dict[str, dict[str, Any]]  # by step: the manifest's, with the variant's over them
+    env: dict[str, str]  # the manifest's, with the variant's over it
+    inputs: dict[str, bool]  # what a run gives, and whether it is required
+    _warned: set[str] = field(default_factory=set, compare=False, repr=False)  # steps that have run once
+
+
 class Engine:
     def __init__(self, home: Path | None = None, connectors: ConnectorFactory | None = None) -> None:
         self.home = Path(os.path.abspath(home)) if home else lyra_home()
@@ -199,10 +227,11 @@ class Engine:
         self._closed = False
         self._runs: dict[str, StageRun] = {}  # the last ones, the oldest first
         self._count = 0
+        self._trials: dict[str, Trial] = {}  # by project, which it has to itself
 
     def projects(self) -> list[ProjectStatus]:
         """Every manifest in the home, by name. Starts nothing."""
-        found: list[tuple[Path, _Project | None, list[str], list[Connector]]] = []
+        found: list[tuple[Path, _Project | None, list[str], list[Connector], bool]] = []
         with self._bookkeeping() as unused:
             for path in self._paths(unused).values():
                 target, problems = None, []
@@ -211,18 +240,24 @@ class Engine:
                 except ManifestError as error:
                     problems = error.problems
                 mine = [workers.connectors for workers in self._alive if workers.project == path.stem]
-                found.append((path, target, problems, [kinds["call"] for kinds in mine if "call" in kinds]))
+                asked = [kinds["call"] for kinds in mine if "call" in kinds]
+                found.append((path, target, problems, asked, path.stem in self._trials))
         return [copy.deepcopy(_status(*project)) for project in found]  # the caller's to change
 
     def describe(self, project: str, stage: str, live: bool = False) -> StageView:
         """From the lock when the stage is checked. Otherwise, or with `live`, the target is asked, which can take
         as long as a cold call."""
-        with self._using(project) as target:
+
+        def asked(target: _Project) -> list[Stage]:
+            config = target.stage(stage)
+            return [config] if live or not target.checked(config) else []
+
+        with self._using(project, asked) as target:
             config = target.stage(stage)
             entry = target.entries.get(stage)
             locked = None if live else target.checked(config)
             if locked:
-                description = StageDescription(params=locked.params, accepts_extra=locked.accepts_extra)
+                description = StageDescription(params=locked.params, accepts_extra=locked.accepts_extra, doc=locked.doc)
             else:
                 description = self._signature(target, config, again=live)
             view = StageView(
@@ -251,14 +286,14 @@ class Engine:
         `documents_from` is the id of an earlier run whose documents are the input. `use_lock=False` ignores what the
         last check recorded and detects the shape of the result.
         """
-        with self._using(project) as target:
+        with self._using(project, lambda target: [target.stage(stage)]) as target:
             config = target.stage(stage)
             if documents_from is not None:
                 if "documents" in input:
                     raise InputError(f"{project}.{stage}: give `documents` or `documents_from`, not both")
                 input = {**input, "documents": self._documents_of(documents_from)}
             values, merged = _prepare(target, f"{project}.{stage}", [config], input, {stage: args or {}}, use_lock)
-            return self._run(target, config, values, merged[stage], use_lock)
+            return self._keep(self._run(target, config, values, merged[stage], use_lock))
 
     def run_pipeline(
         self, project: str, pipeline: str, input: dict[str, Any], args: dict[str, dict[str, Any]] | None = None
@@ -268,22 +303,48 @@ class Engine:
         What is wrong with any step's input or args is raised before the first one runs. After that nothing is raised:
         a step that fails ends the run, and the result holds the error and every finished step.
         """
-        with self._using(project) as target:
+        with self._using(project, lambda target: target.steps(pipeline)) as target:
             steps = target.steps(pipeline)
             values, merged = _prepare(target, f"{project}.{pipeline}", steps, input, args or {})
             self._confirm_args(target, steps, merged)
-            finished: list[StageRun] = []
-            for stage in steps:
-                given = {name: values[name] for name in stage.input if name in values}
-                try:
-                    run = self._run(target, stage, given, merged[stage.name])
-                except LyraError as error:
-                    reason = StepError(type(error).__name__, str(error))
-                    return PipelineRun(project, pipeline, "failed", finished, stage.name, reason)
-                finished.append(run)
-                # Only what the kind must return: the documents of a generate step are often shortened previews.
-                values.update(run.output.model_dump(include={KIND_RETURNS[stage.kind]}))
-            return PipelineRun(project, pipeline, "ok", finished)
+            return _in_order(
+                project,
+                pipeline,
+                steps,
+                values,
+                lambda stage, given: self._keep(self._run(target, stage, given, merged[stage.name])),
+            )
+
+    @contextmanager
+    def trial(self, project: str, fresh: bool = False) -> Iterator[Trial]:
+        """The project for many runs in a row, with nothing else in between: until the end, every other call that
+        needs its process is refused. WorkerError if one is under way.
+
+        `fresh` starts the process anew before the first run, so that code changed since is loaded.
+        """
+        with self._bookkeeping() as unused:
+            target = self._read(project, unused)
+            if project in self._trials:
+                raise WorkerError(_taken(project))
+            if any(workers.calls for workers in self._alive if workers.project == project):
+                raise WorkerError(
+                    f"a call of {project} is running, and a comparison needs its process to itself. Wait until the "
+                    "call has ended, or end it with `stop_project`"
+                )
+            own = _Workers(project, environment=None)
+            trial = self._trials[project] = Trial(self, target, own, fresh)
+            target.workers.users += 1
+            # Those an edit has replaced may still be ending.
+            unused += [
+                workers for workers in self._alive if workers.project == project and workers is not target.workers
+            ]
+            self._alive.append(own)
+        try:
+            yield trial
+        finally:
+            trial.close()
+            self._release(target)
+            self._free(project, trial)
 
     def record_check(self, project: str, stage: str, description: StageDescription, run: StageRun) -> None:
         """Write what a check saw into the lock: a live description and a run of the stage without the lock."""
@@ -296,6 +357,7 @@ class Engine:
                 args=run.args,
                 params=description.params,
                 accepts_extra=description.accepts_extra,
+                doc=description.doc,
                 mapping=run.output.mapping,
                 sample=Sample(
                     seconds=run.output.seconds,
@@ -329,7 +391,11 @@ class Engine:
                 paths = self._paths(unused)
                 if project not in paths:
                     raise NotFoundError("project", project, paths)
-        return self._end(mine)
+            trial = self._trials.get(project)
+        running = self._end(mine)
+        if trial:  # it can't start anything again, so the project needn't wait until its holder has noticed
+            self._free(project, trial)
+        return running
 
     def close(self) -> None:
         """Stop every worker at the same time, running calls included. The engine can't run anything afterwards."""
@@ -374,18 +440,23 @@ class Engine:
                 raise
             message = f"{error}\n{_since_check(target.name, entry, args)}"
             raise ShapeError(message, error.field, error.path, error.found) from error
-        kept = output.model_copy(deep=True)  # the caller may change what it gets
+        return StageRun(
+            run_id="",
+            project=target.name,
+            stage=stage.name,
+            output=output,
+            args=args,
+            warnings=warnings + output.warnings,
+            definition=target.definition(stage),
+            documents_in=len(input["documents"]) if "documents" in input else None,
+        )
+
+    def _keep(self, run: StageRun) -> StageRun:
+        """The run with an id, under which `documents_from` finds it."""
+        kept = run.output.model_copy(deep=True)  # the caller may change what it gets
         with self._lock:
             self._count += 1
-            run = StageRun(
-                run_id=f"r{self._count}",
-                project=target.name,
-                stage=stage.name,
-                output=output,
-                args=args,
-                warnings=warnings + output.warnings,
-                definition=target.definition(stage),
-            )
+            run = replace(run, run_id=f"r{self._count}")
             self._runs[run.run_id] = replace(run, output=kept)
             if len(self._runs) > KEPT_RUNS:
                 del self._runs[next(iter(self._runs))]
@@ -452,18 +523,45 @@ class Engine:
             return connectors[kind]
 
     @contextmanager
-    def _using(self, project: str) -> Iterator[_Project]:
-        """The project as its files are now. Its workers aren't stopped for an edit while somebody is in here."""
+    def _using(self, project: str, asked: Callable[[_Project], list[Stage]] = lambda target: []) -> Iterator[_Project]:
+        """The project as its files are now. Its workers aren't stopped for an edit while somebody is in here.
+
+        `asked` are the stages whose target may be asked. If one of them needs the project's process and a trial has
+        it, this raises WorkerError.
+        """
         with self._bookkeeping() as unused:
             target = self._read(project, unused)
+            calls = any(stage.call for stage in asked(target))
+            if calls and project in self._trials:
+                raise WorkerError(_taken(project))
+            target.workers.calls += calls
             target.workers.users += 1
         try:
             yield target
         finally:
-            with self._bookkeeping() as unused:
-                target.workers.users -= 1
-                if target.workers.retired and not target.workers.users:
-                    unused.append(target.workers)
+            self._release(target, calls)
+
+    def _release(self, target: _Project, calls: bool = False) -> None:
+        with self._bookkeeping() as unused:
+            target.workers.calls -= calls
+            target.workers.users -= 1
+            if target.workers.retired and not target.workers.users:
+                unused.append(target.workers)
+
+    def _free(self, project: str, trial: Trial) -> None:
+        """The end of a trial, unless it has been stopped and another one has the project now."""
+        with self._lock:
+            if self._trials.get(project) is trial:
+                del self._trials[project]
+
+    def _end_process(self, workers: _Workers) -> None:
+        """End the process and wait until it is gone. The next call starts another one."""
+        connector = workers.connectors.get("call")
+        if connector is None:
+            return
+        connector.stop()
+        with self._lock:
+            del workers.connectors["call"]  # it can't start again
 
     @contextmanager
     def _bookkeeping(self) -> Iterator[list[_Workers]]:
@@ -477,7 +575,8 @@ class Engine:
 
     def _end(self, ended: list[_Workers]) -> bool:
         """Stops them for good. Needs the lock to be free."""
-        running = any([connector.stop() for workers in ended for connector in workers.connectors.values()])
+        # A list, since the thread of a trial may be taking one out.
+        running = any([connector.stop() for workers in ended for connector in list(workers.connectors.values())])
         with self._lock:
             self._alive = [workers for workers in self._alive if workers not in ended]
         return running
@@ -549,13 +648,157 @@ class Engine:
         return replace(known, entries={}, lock_problem=problem, lock_stamp=stamp)
 
 
-def _status(path: Path, target: _Project | None, problems: list[str], workers: list[Connector]) -> ProjectStatus:
+class Trial:
+    """A project held for many runs in a row, by the thread that opened it. `Engine.trial` makes one.
+
+    It uses the manifest, the hooks and the lock as they were when it opened, and never has two processes at once.
+    After `Engine.stop` or `Engine.close`, `plan` and `run` raise TrialStopped.
+    """
+
+    def __init__(self, engine: Engine, target: _Project, own: _Workers, fresh: bool) -> None:
+        self._engine, self._target, self._fresh = engine, target, fresh
+        self._own = own  # for processes that nobody else can use: they have another environment, or hooks of old
+        self._now = target  # what the process that may be there was started from
+        self._copy: Path | None = None  # of the hooks as they were
+        self._over = False
+
+    def plan(self, pipeline: str, variant: Variant = UNCHANGED) -> Plan:
+        """What the pipeline would run under the variant. InputError if that can't work, as far as the manifest and
+        the lock can tell. Starts nothing."""
+        self._check()
+        target, name = self._target, variant.pipeline or pipeline
+        try:
+            steps = target.steps(name)
+        except NotFoundError as error:
+            raise InputError(str(error)) from error
+        entries = {stage.name: target.checked(stage) for stage in steps}
+        merged, problems, unknown = _merge(steps, entries, variant.args)
+        if problems or unknown:
+            advice = f". `lyra check {target.name}` records parameters that are new" if unknown else ""
+            raise InputError(f"{target.name}.{name}: {'; '.join(problems + unknown)}{advice}")
+        env = {**target.manifest.env, **variant.env}
+        return Plan(name, steps, merged, env, _takes(steps, entries))
+
+    def run(self, plan: Plan, input: dict[str, Any]) -> PipelineRun:
+        """Run a plan, as `Engine.run_pipeline` runs a pipeline. A process that dies fails this run only."""
+        self._check()
+        values, problems = _read_input(plan.steps, plan.inputs, input)
+        if problems:
+            raise _wrong_input(f"{self._target.name}.{plan.pipeline}", problems, plan.inputs)
+        target = self._ready(plan.env)
+
+        def one(stage: Stage, given: dict[str, Any]) -> StageRun:
+            run = self._engine._run(target, stage, given, copy.deepcopy(plan.args[stage.name]))
+            if stage.name in plan._warned:
+                return replace(run, warnings=run.output.warnings)
+            plan._warned.add(stage.name)
+            return run
+
+        done = _in_order(target.name, plan.pipeline, plan.steps, values, one)
+        if done.status == "failed":
+            self._check()
+        return done
+
+    def close(self) -> None:
+        """End what nobody else can use. The process with the project's own environment stays."""
+        self._over = True
+        self._engine._end([self._own])
+        if self._copy:
+            with contextlib.suppress(OSError):
+                patiently(self._copy.unlink, 2.0)  # a scanner may be reading it
+
+    def _check(self) -> None:
+        with self._engine._lock:
+            stopped = self._engine._closed or self._own.stopped
+        if stopped:
+            raise TrialStopped(f"{self._target.name} was stopped, which ended the comparison")
+        if self._over:
+            raise WorkerError(f"this trial of {self._target.name} is over")
+
+    def _ready(self, env: dict[str, str]) -> _Project:
+        """The project with this environment, once no process with another one is left.
+
+        Without a process there is a new connector too: the next one would load the hooks as they are now.
+        """
+        connector = self._now.workers.connectors.get("call")
+        if connector and connector.worker_id() is not None and env == self._now.manifest.env and not self._fresh:
+            return self._now
+        self._engine._end_process(self._now.workers)
+        self._fresh = False
+        manifest = self._target.manifest.model_copy(update={"env": env, "hooks": self._hooks()})
+        same = manifest == self._target.manifest
+        self._now = self._target if same else replace(self._target, manifest=manifest, workers=self._own)
+        return self._now
+
+    def _hooks(self) -> Path | None:
+        """The hooks file for a new process: a copy, if the file has been changed since the trial opened. It lies beside
+        the original if it can, since hooks can look for other files there."""
+        path = self._target.manifest.hooks
+        if path is None:
+            return None
+        with contextlib.suppress(OSError):
+            if path.read_bytes() == self._target.hooks:
+                return path
+        if self._copy is None or not self._copy.exists():
+            try:
+                self._copy = _written(self._target.hooks, path, path.parent)
+            except OSError:  # the folder is gone, or may only be read
+                try:
+                    self._copy = _written(self._target.hooks, path, None)
+                except OSError as error:
+                    message = (
+                        f"{path.name} was changed during the comparison, and its old version can't be kept: {error}"
+                    )
+                    raise WorkerError(message) from error
+        return self._copy
+
+
+def _written(hooks: bytes, path: Path, folder: Path | None) -> Path:
+    """A new file with these hooks, in the folder or else where the system keeps temporary files."""
+    with tempfile.NamedTemporaryFile(dir=folder, prefix=f".{path.stem}-", suffix=".py", delete=False) as file:
+        copy = Path(file.name)
+    try:
+        copy.write_bytes(hooks)
+    except OSError:  # no space is left, say
+        copy.unlink(missing_ok=True)
+        raise
+    return copy
+
+
+def _taken(project: str) -> str:
+    return f"a comparison is running on {project}, which has its process to itself. `stop_project` ends it"
+
+
+def _in_order(
+    project: str,
+    pipeline: str,
+    steps: list[Stage],
+    values: dict[str, Any],
+    run: Callable[[Stage, dict[str, Any]], StageRun],
+) -> PipelineRun:
+    """Runs the steps, each with what those before it returned, up to the first that fails."""
+    finished: list[StageRun] = []
+    for stage in steps:
+        try:
+            done = run(stage, {name: values[name] for name in stage.input if name in values})
+        except LyraError as error:
+            reason = StepError(type(error).__name__, str(error), error)
+            return PipelineRun(project, pipeline, "failed", finished, stage.name, reason)
+        finished.append(done)
+        # Only what the kind must return: the documents of a generate step are often shortened previews.
+        values.update(done.output.model_dump(include={KIND_RETURNS[stage.kind]}))
+    return PipelineRun(project, pipeline, "ok", finished)
+
+
+def _status(
+    path: Path, target: _Project | None, problems: list[str], workers: list[Connector], on_trial: bool
+) -> ProjectStatus:
     states = {connector.state() for connector in workers}
-    state: State = "busy" if "busy" in states else "running" if "running" in states else "stopped"
+    state: State = "busy" if on_trial or "busy" in states else "running" if "running" in states else "stopped"
     if target is None:
         return ProjectStatus(path.stem, path, None, problems, state, {}, {}, [])
     stages = target.manifest.stages
-    if all(stage.url for stage in stages.values()):
+    if all(stage.url for stage in stages.values()) and not on_trial:
         state = "running"
     entries = {name: target.checked(stage) for name, stage in stages.items()}
     return ProjectStatus(
@@ -597,6 +840,23 @@ def _prepare(
     entries = {stage.name: target.checked(stage) if use_lock else None for stage in steps}
     takes = _takes(steps, entries)
     values, problems = _read_input(steps, takes, input)
+    merged, wrong, unknown = _merge(steps, entries, args)
+    if problems or wrong:
+        raise _wrong_input(where, problems + wrong + unknown, takes)
+    return values, merged
+
+
+def _wrong_input(where: str, problems: list[str], takes: dict[str, bool]) -> InputError:
+    needs = [f"{name} ({FORMS[name]}{', required' if must else ''})" for name, must in takes.items()]
+    return InputError(f"{where}: {'; '.join(problems)}. It takes {', '.join(needs)}")
+
+
+def _merge(
+    steps: list[Stage], entries: dict[str, StageLock | None], args: dict[str, Any]
+) -> tuple[dict[str, dict[str, Any]], list[str], list[str]]:
+    """Each step's args with those of the manifest under them, what is wrong with them, and those that the function
+    didn't take when it was checked."""
+    problems = []
     for name, given in args.items():
         if name not in entries:
             problems.append(f"`{name}` isn't a step (args are given per step: {', '.join(entries)})")
@@ -610,14 +870,11 @@ def _prepare(
             if parameter in merged[stage.name]:
                 problems.append(f"arg `{parameter}` of {stage.name} is already filled by the input `{canonical}`")
         entry = entries[stage.name]
-        if entry:
-            unknown += [
-                f"{stage.name} had no parameter `{name}` when checked" for name in _unknown(merged[stage.name], entry)
-            ]
-    if problems:
-        needs = [f"{name} ({FORMS[name]}{', required' if must else ''})" for name, must in takes.items()]
-        raise InputError(f"{where}: {'; '.join(problems + unknown)}. It takes {', '.join(needs)}")
-    return values, merged
+        if entry and (strange := _unknown(merged[stage.name], entry)):
+            names = ", ".join(f"`{name}`" for name in strange)
+            takes = ", ".join(param.name for param in entry.params if param.bound_to is None) or "no args"
+            unknown.append(f"{stage.name} had no parameter {names} when checked (it takes {takes})")
+    return merged, problems, unknown
 
 
 def _takes(steps: list[Stage], entries: dict[str, StageLock | None]) -> dict[str, bool]:
