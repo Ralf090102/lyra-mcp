@@ -66,9 +66,10 @@ def replace_file(path: Path, data: bytes) -> None:
     """
     path = path.resolve() if path.is_symlink() else path
     path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=path.stem, suffix=".tmp", delete=False) as file:
-        file.write(data)
+    file = tempfile.NamedTemporaryFile(dir=path.parent, prefix=path.stem, suffix=".tmp", delete=False)
     try:
+        with file:
+            file.write(data)
         with contextlib.suppress(FileNotFoundError):  # it is a new file
             shutil.copymode(path, file.name)
         patiently(lambda: os.replace(file.name, path), 2.0)

@@ -17,6 +17,8 @@
 
 **Review of the version so far** (`9ae7d52..89a289f`, high; ticket 10 is still to come): eight findings, five of them important. All eight are fixed, each with a test that failed before, and all 14 deliberate breaks of the fixes were noticed. Two changed a decision (`plan.md`, Amendments), and one, that a lower score can be the better one, is documented, with a key for it in the backlog. On `1053bea`: CI run 52076255978 green, all ten jobs; 1,023 tests pass here, and three fail on a Mac, as they do without v3.
 
+**Second review** (`89a289f..bb1ab5c`, high, with the fixes of the first and ticket 10): nine findings, four of them important, and all four came from the first review's fixes. Those fixes were reviewed once more (`bb1ab5c..4f9d88b`, medium): seven findings, two of them important. All 16 are fixed, 13 with a test that failed before; the other three are two options of the oracle, checked by hand, and a test that waited for a fixed time. All 27 deliberate breaks are noticed, three of them after a test was added or extended. Two findings changed a decision (`plan.md`, Amendments). Known limit: if the server is killed during a comparison in which the hooks were edited, a hidden copy of the old hooks stays beside them.
+
 ## v2: done (orchestrated)
 
 | Ticket | Status | Depends on | Wave | Account | Evidence |

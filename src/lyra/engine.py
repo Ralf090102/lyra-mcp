@@ -739,7 +739,7 @@ class Trial:
         with contextlib.suppress(OSError):
             if path.read_bytes() == self._target.hooks:
                 return path
-        if self._copy is None:
+        if self._copy is None or not self._copy.exists():
             try:
                 self._copy = _written(self._target.hooks, path, path.parent)
             except OSError:  # the folder is gone, or may only be read

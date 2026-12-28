@@ -1616,7 +1616,8 @@ def test_a_process_started_after_an_edit_of_the_hooks_gets_them_as_they_were(hom
     assert [fake.running for fake in fakes.made] == [False] * 3
 
 
-def test_hooks_whose_folder_is_gone_during_a_trial_are_kept_too(home: Path) -> None:
+@pytest.mark.parametrize("copied", [False, True])
+def test_hooks_whose_folder_is_gone_during_a_trial_are_kept_too(home: Path, copied: bool) -> None:
     hooks = home / "projects" / "own" / "toy_hooks.py"
     hooks.parent.mkdir()
     (home / "projects" / "toy_hooks.py").rename(hooks)
@@ -1625,6 +1626,8 @@ def test_hooks_whose_folder_is_gone_during_a_trial_are_kept_too(home: Path) -> N
     fakes = Fakes()
     engine = Engine(home, fakes)
     with engine.trial("toy") as trial:
+        if copied:
+            edit(hooks, 'model="toy-1"', 'model="toy-2"')
         trial.run(trial.plan("query"), QUESTION)
         shutil.rmtree(hooks.parent)
         done = trial.run(trial.plan("query", OTHER_ENV), QUESTION)
@@ -1634,8 +1637,19 @@ def test_hooks_whose_folder_is_gone_during_a_trial_are_kept_too(home: Path) -> N
     assert not used.exists()
 
 
-def test_a_copy_of_the_hooks_goes_even_if_it_is_being_read_when_the_trial_ends(home: Path) -> None:
-    """As a virus scanner does. Windows refuses to delete a file that somebody has open."""
+def test_a_copy_of_the_hooks_goes_even_if_it_is_being_read_when_the_trial_ends(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """As a virus scanner does. Windows refuses to delete a file that somebody has open; elsewhere this proves little."""
+    delete = Path.unlink
+
+    def unlink(path: Path, missing_ok: bool = False) -> None:
+        try:
+            delete(path, missing_ok)
+        except PermissionError:
+            reader.close()
+            raise
+
     fakes = Fakes()
     engine = Engine(home, fakes)
     with engine.trial("toy") as trial:
@@ -1644,9 +1658,8 @@ def test_a_copy_of_the_hooks_goes_even_if_it_is_being_read_when_the_trial_ends(h
         copied = fakes.made[0].manifest.hooks
         assert copied and copied != home / "projects" / "toy_hooks.py"
         reader = copied.open("rb")
-        closing = threading.Timer(0.2, reader.close)
-        closing.start()
-    closing.join()
+        monkeypatch.setattr(Path, "unlink", unlink)
+    reader.close()
     assert not copied.exists()
 
 

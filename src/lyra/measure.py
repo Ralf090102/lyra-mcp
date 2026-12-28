@@ -155,7 +155,8 @@ def measure(
         manifest = _manifest(engine, project)
         plans = _plans(trial, pipeline or _only_pipeline(manifest), variants, NOW if before else BASELINE)
         if before and save_as is not None:
-            refuse_partial(before, save_as, _fitting(questions, plans)[0])
+            # Only the baseline is saved, so what a variant needs doesn't matter.
+            refuse_partial(before, save_as, _fitting(questions, {NOW: plans[NOW]})[0])
         questions, notes = _on_both_sides(questions, before, engine.home, project)
         asked, more = _fitting(questions, plans)
         notes += more

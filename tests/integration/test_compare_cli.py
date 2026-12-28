@@ -193,12 +193,19 @@ def test_a_score_that_is_gone_fails(home: Path) -> None:
 
 def test_a_score_that_is_gone_for_some_questions_counts_them_as_lost(home: Path) -> None:
     ask(home, [(f"question number {n}", (), f"I don't know {n}") for n in range(5)])
+    edit(source(home, "answer.py"), ('"judge": "toy"', '"judge": "toy", "third": 1'))
     assert lyra(home, "compare", "toy", "judge", "--save", "before").returncode == 0
     edit(source(home, "answer.py"), ('"overlap": len', '"overlap": None if reference[-1] in "012" else len'))
     gone = lyra(home, "compare", "toy", "judge", "--against", "before")
     assert gone.returncode == 1 and "overlap: 3 questions are left out of the comparison" in gone.stdout, gone.stdout
     assert lyra(home, "compare", "toy", "judge", "--against", "before", "--allow-lost", "2").returncode == 1
     assert lyra(home, "compare", "toy", "judge", "--against", "before", "--allow-lost", "3").returncode == 0
+    edit(
+        source(home, "answer.py"), ('"context_chars": seen', '"context_chars": None if reference[-1] in "23" else seen')
+    )
+    assert lyra(home, "compare", "toy", "judge", "--against", "before", "--allow-lost", "3").returncode == 1
+    last = lyra(home, "compare", "toy", "judge", "--against", "before", "--allow-lost", "4")
+    assert last.returncode == 0, last.stdout + last.stderr
 
 
 def test_nothing_to_judge_by_is_no_pass(home: Path) -> None:
@@ -227,6 +234,15 @@ def test_a_question_that_the_pipeline_cant_be_asked_doesnt_stop_a_save(home: Pat
     assert first.returncode == 0 and "1 question skipped for lack of a `reference`" in first.stdout, first.stdout
     both = lyra(home, "compare", "toy", "judge", "--against", "old", "--save", "new")
     assert both.returncode == 0 and "Saved as new" in both.stdout, both.stderr
+    # `query` can be asked it, whatever a variant needs.
+    ask(home, SET)
+    assert lyra(home, "compare", "toy", "query", "--save", "short").returncode == 0
+    file.write_text(file.read_text(encoding="utf-8") + more, encoding="utf-8")
+    manifest = home / "projects" / "toy.toml"
+    judged = '\n[variants.judged]\npipeline = "judge"\n'
+    manifest.write_text(manifest.read_text(encoding="utf-8") + judged, encoding="utf-8")
+    asked = lyra(home, "compare", "toy", "query", "--with", "judged", "--against", "short", "--save", "third")
+    assert asked.returncode == 2 and "'short' has 12 of the 13 questions" in asked.stderr, asked.stdout
 
 
 def test_a_question_that_ends_in_an_error(home: Path) -> None:

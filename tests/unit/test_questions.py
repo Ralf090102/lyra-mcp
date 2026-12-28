@@ -5,9 +5,11 @@ from __future__ import annotations
 import contextlib
 import random
 import sys
+import tempfile
 import threading
 import tomllib
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -210,6 +212,11 @@ def test_any_text_survives(path: Path) -> None:
         ("What is .NET?", "What is NET?", False),
         ("What does != do?", "What does = do?", False),
         ("What does the ! operator do?", "What does the operator do?", False),
+        ("What does the ?? operator do?", "What does the ? operator do?", False),
+        ("What is ..?", "What is .?", False),
+        ("Do I need 2-3 eggs?", "Do I need 2 3 eggs?", False),
+        ("Who can receive A\u2013 blood?", "Who can receive A blood?", False),
+        ("Do cats purr \u2014 or do dogs bark?", "Do cats purr\u2014or do dogs bark?", True),
         ("Cats, dogs; owls: who purrs (loudest)?", "cats dogs owls who purrs loudest", True),
         ("Who barks?  And why?", "who barks and why...", True),
     ],
@@ -246,6 +253,24 @@ def test_a_file_that_may_only_be_read_leaves_nothing_behind(path: Path) -> None:
         assert [file.name for file in path.parent.iterdir()] == ["toy.toml"]
     finally:
         path.chmod(0o644)
+
+
+def test_a_full_disk_leaves_nothing_behind(path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path.write_text(FILE, encoding="utf-8")
+    make = tempfile.NamedTemporaryFile
+
+    def full(*args: Any, **more: Any) -> Any:
+        file = make(*args, **more)
+        monkeypatch.setattr(file, "write", lambda data: file.file.write(data[:5]) and _no_space())
+        return file
+
+    def _no_space() -> None:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(tempfile, "NamedTemporaryFile", full)
+    with pytest.raises(LyraError, match="No space left"):
+        add_questions(path, [Question("Is this new?", ())])
+    assert [file.name for file in path.parent.iterdir()] == ["toy.toml"] and path.read_text(encoding="utf-8") == FILE
 
 
 @pytest.mark.parametrize(

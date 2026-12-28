@@ -477,16 +477,17 @@ def _outcome(done: Comparison, allowed: int) -> int:
     if done.against is None:
         return OK
     before, now = done.rows[0], done.baseline
-    had = {name: share.of for name, share in (("found", before.found), ("silent", before.silent)) if share}
-    had = had or {SCORES + name: score.of for name, score in before.scores.items()}
-    judged = {name: now.against[name].pairs if name in now.against else 0 for name in had}
-    if not had or not all(judged.values()):
+    had = [name for name, share in (("found", before.found), ("silent", before.silent)) if share]
+    had = had or [SCORES + name for name in before.scores]
+    if not had or not all(name in now.against and now.against[name].pairs for name in had):
         return FAILED  # nothing was judged, which is no pass
     if "found" in now.against or "silent" in now.against:
         return FAILED if len(now.lost) > allowed else OK
-    if any(of - judged[name] > allowed for name, of in had.items()):
-        return FAILED  # a question that had this score has none any more
-    return FAILED if any(one.verdict == "worse" for one in now.against.values()) else OK
+    lost = 0  # questions without a score that they had
+    for key, then in before.results.items():
+        scores = now.results[key].scores
+        lost += any(score is not None and scores.get(name) is None for name, score in then.scores.items())
+    return FAILED if lost > allowed or any(one.verdict == "worse" for one in now.against.values()) else OK
 
 
 def _report(done: Comparison, missed: bool) -> Iterator[str]:
