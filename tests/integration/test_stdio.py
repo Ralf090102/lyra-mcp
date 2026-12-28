@@ -750,7 +750,7 @@ def test_questions_are_added_all_or_none(connect: Connect, tmp_path: Path) -> No
     new = {"query": "Is this new?", "expect": ["words from a passage"]}
     for wrong, expected in [
         ({"query": "Who?", "expect": ["cat"]}, "fewer than 8 letters"),
-        ({"query": "Do cats purr, or do dogs bark?", "expect": []}, "question 1 asks the same"),
+        ({"query": "do CATS purr or do dogs  bark", "expect": []}, "question 1 asks the same"),
         ({"query": "Who?"}, "expect"),
         ({"query": "Who?", "expect": [], "quote": "x"}, "quote"),
     ]:

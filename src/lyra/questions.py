@@ -20,16 +20,7 @@ from lyra.lock import patiently, replace_file
 SCHEMA = 1
 MIN_QUOTE = 8  # letters and digits; anything shorter is in too many passages
 KEPT_CONTROLS = "\t\n\r"
-DASHES = str.maketrans(dict.fromkeys("\u2010\u2011\u2012\u2013\u2014\u2015", "-"))
-SIGNS, CLOSING = ".,;:!?", r"'\")\u2019\u201d"
-QUOTES = r"['\"()\u2018-\u201f\u3001\u3002]"
-# What only joins, ends or encloses words. A sign that is part of a word means something: 1.5, -5, A-, .NET, !=, 5'11.
-PUNCTUATION = re.compile(
-    rf"(?<=[^\s{SIGNS}])[{SIGNS}]+(?=[\s{CLOSING}]|$)|\s[!?]+$"  # after a word, or at the end
-    r"|(?<=\w)[,;-]+(?=[^\W\d])"  # between two words
-    r"|(?<=\s)-+(?=\s)"
-    rf"|(?<!\d){QUOTES}|{QUOTES}(?!\d)"
-)
+END = re.compile(r"(?<=[^\s.?!])[.?!]+$")  # after a word; a sign that stands alone is part of the question
 
 _adding = threading.Lock()
 
@@ -174,9 +165,13 @@ def _problems(tables: list[Any], old: list[Question] | None = None) -> list[str]
 
 
 def _topic(query: str) -> str:
-    """What two questions are compared by: their words. Unlike a quote's, their signs count: C++ isn't C#."""
+    """What two questions are compared by: all but capitals, white space and the signs that end them.
+
+    A repeat that is missed counts twice. Two questions taken for one make the whole set unreadable, so every sign
+    inside a question counts.
+    """
     folded = unicodedata.normalize("NFKC", unicodedata.normalize("NFKC", query).casefold())
-    return " ".join(PUNCTUATION.sub(" ", folded.translate(DASHES)).split()) or query.strip()
+    return END.sub("", " ".join(folded.split()))
 
 
 def _start(query: Any) -> str:

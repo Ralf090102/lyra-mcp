@@ -204,9 +204,11 @@ def test_any_text_survives(path: Path) -> None:
         ("Is 1.5 mg safe?", "Is 15 mg safe?", False),
         ("Is -5 degrees too cold?", "Is 5 degrees too cold?", False),
         ("What changed in 2.10?", "What changed in 21.0?", False),
-        ("Do cats purr, or do dogs bark?", "do CATS purr - or do dogs bark", True),
-        ("What is a well-known cat?", "What is a \u201cwell known\u201d  cat ?!", True),
-        ("Is 1.5 mg safe?", "is 1.5 mg safe", True),
+        ("Do cats purr, or do dogs bark?", "  do CATS purr,\n or do dogs   bark", True),
+        ("Who barks?", "who barks...", True),
+        ("Who barks!", "Who barks\u2026", True),
+        ("Who barks", "Who barks?!", True),
+        ("Who barks? And why?", "who barks? and why", True),
         ("Who can receive A- blood?", "Who can receive A blood?", False),
         ("Is my blood A-?", "Is my blood A?", False),
         ("What is .NET?", "What is NET?", False),
@@ -216,14 +218,18 @@ def test_any_text_survives(path: Path) -> None:
         ("What is ..?", "What is .?", False),
         ("Do I need 2-3 eggs?", "Do I need 2 3 eggs?", False),
         ("Who can receive A\u2013 blood?", "Who can receive A blood?", False),
-        ("Do cats purr \u2014 or do dogs bark?", "Do cats purr\u2014or do dogs bark?", True),
-        ("Cats, dogs; owls: who purrs (loudest)?", "cats dogs owls who purrs loudest", True),
-        ("Who barks?  And why?", "who barks and why...", True),
-        ("Is \u201c1.5\u201d mg (2 ml) safe?", "Is 1.5 mg 2 ml safe?", True),
+        ("What does ! mean?", "What does mean?", False),
+        ("What is !", "What is", False),
+        ("Is \u201c1.5\u201d mg safe?", "Is 1.5 mg safe?", False),
         ("Is a cat 5'11 long?", "Is a cat 5 11 long?", False),
+        ("Do cats purr, or do dogs bark?", "Do cats purr or do dogs bark?", False),
+        ("What is a well-known cat?", "What is a well known cat?", False),
     ],
 )
-def test_two_questions_are_the_same_if_only_punctuation_differs(path: Path, one: str, other: str, same: bool) -> None:
+def test_two_questions_are_the_same_apart_from_capitals_spaces_and_the_end(
+    path: Path, one: str, other: str, same: bool
+) -> None:
+    """A repeat that is missed counts twice. Two questions taken for one make the whole set unreadable."""
     add_questions(path, [Question(one, ())])
     if same:
         with pytest.raises(QuestionError, match="question 1 asks the same"):

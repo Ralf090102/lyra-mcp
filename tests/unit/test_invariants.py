@@ -61,18 +61,17 @@ def same(folder: Path, one: str, other: str) -> bool:
 
 
 @pytest.mark.parametrize("seed", range(150))
-def test_punctuation_makes_no_new_question_and_a_word_does(tmp_path: Path, seed: int) -> None:
+def test_only_capitals_spaces_and_the_end_make_no_new_question(tmp_path: Path, seed: int) -> None:
     chance = random.Random(seed)
-    words = [chance.choice(["cats", "Do", "owls", "é", "C++", "1.5", "猫", "x"]) for _ in range(chance.randint(2, 6))]
-    told = []
-    for word in words:
-        style = chance.choice(["{}", "{}", "{},", "{};", "({})", '"{}"', "\u201c{}\u201d", "{} -", "{} \u2014", "{}:"])
-        told.append(style.format(chance.choice([word, word.upper()])))
-    end = chance.choice(["", "?", ".", "!", "?!", " ?", "..."])
-    assert same(tmp_path, " ".join(words), "  ".join(told).rstrip(" -\u2014") + end), (words, told, end)
+    words = [chance.choice(WORDS) for _ in range(chance.randint(1, 5))]
+    words.append(chance.choice(["cats", "C++", "A-", "1.5", "stra\u00dfe", "猫"]))  # no sign that stands alone
+    told = [chance.choice([word, word.upper(), word.lower()]) for word in words]
+    space = chance.choice([" ", "  ", "\n", "\u00a0"])
+    end = chance.choice(["", "?", ".", "!", "?!", "...", "\u2026"])
+    assert same(tmp_path, " ".join(words) + "?", f" {space.join(told)}{end}{space}"), (words, told, end)
     place = chance.randrange(len(words))
     word = words[place]
-    near = [f"{word}-", f"-{word}", f".{word}", f"{word}+"]
+    near = [f"{word}-", f"-{word}", f".{word}", f"{word}+", f"{word},", f"({word})", f'"{word}"', f"{word}?"]
     other = chance.choice(near + [one for one in WORDS if one.casefold() != word.casefold()])
     changed = [*words[:place], other, *words[place + 1 :], "end"]
     assert not same(tmp_path, " ".join([*words, "end"]), " ".join(changed)), (words, changed)
