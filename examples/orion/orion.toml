@@ -15,6 +15,13 @@ call = "src.retrieval.reranker:RerankerManager().rerank_search_results"
 input = { query = "query", documents = "search_results" }
 args = { top_k = 3 }
 
+# `rerank` with a cutoff below 0, which Orion's own config refuses.
+[stages.rerank_low_cutoff]
+kind = "rerank"
+call = "hooks:rerank_with_cutoff"
+input = { query = "query", documents = "search_results" }
+args = { top_k = 3, cutoff = -3.0 }
+
 # It retrieves by itself, so it takes no documents and is no step of `query`.
 [stages.generate]
 kind = "generate"
@@ -24,5 +31,13 @@ input = { query = "query" }
 [pipelines.query]
 steps = ["retrieve", "rerank"]
 
+[pipelines.query_low_cutoff]
+steps = ["retrieve", "rerank_low_cutoff"]
+
 [check]
 query = "What is Drylab 3.0 and when will it launch?"
+
+# lyra compare orion query --with wider
+[variants.wider]
+pipeline = "query_low_cutoff"
+args = { retrieve = { k = 20, enable_mmr = false } }  # more candidates, and none dropped for variety
