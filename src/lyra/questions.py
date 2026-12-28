@@ -22,12 +22,13 @@ MIN_QUOTE = 8  # letters and digits; anything shorter is in too many passages
 KEPT_CONTROLS = "\t\n\r"
 DASHES = str.maketrans(dict.fromkeys("\u2010\u2011\u2012\u2013\u2014\u2015", "-"))
 SIGNS, CLOSING = ".,;:!?", r"'\")\u2019\u201d"
-# What only joins, ends or encloses words. A sign that is part of a word means something: 1.5, -5, A-, .NET, !=.
+QUOTES = r"['\"()\u2018-\u201f\u3001\u3002]"
+# What only joins, ends or encloses words. A sign that is part of a word means something: 1.5, -5, A-, .NET, !=, 5'11.
 PUNCTUATION = re.compile(
     rf"(?<=[^\s{SIGNS}])[{SIGNS}]+(?=[\s{CLOSING}]|$)|\s[!?]+$"  # after a word, or at the end
     r"|(?<=\w)[,;-]+(?=[^\W\d])"  # between two words
     r"|(?<=\s)-+(?=\s)"
-    r"|['\"()\u2018-\u201f\u3001\u3002](?!\d)"
+    rf"|(?<!\d){QUOTES}|{QUOTES}(?!\d)"
 )
 
 _adding = threading.Lock()

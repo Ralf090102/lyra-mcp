@@ -219,6 +219,8 @@ def test_any_text_survives(path: Path) -> None:
         ("Do cats purr \u2014 or do dogs bark?", "Do cats purr\u2014or do dogs bark?", True),
         ("Cats, dogs; owls: who purrs (loudest)?", "cats dogs owls who purrs loudest", True),
         ("Who barks?  And why?", "who barks and why...", True),
+        ("Is \u201c1.5\u201d mg (2 ml) safe?", "Is 1.5 mg 2 ml safe?", True),
+        ("Is a cat 5'11 long?", "Is a cat 5 11 long?", False),
     ],
 )
 def test_two_questions_are_the_same_if_only_punctuation_differs(path: Path, one: str, other: str, same: bool) -> None:
