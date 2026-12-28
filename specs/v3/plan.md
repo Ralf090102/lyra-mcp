@@ -72,3 +72,5 @@ A fresh critic returned 30 points, 21 of them important, several with a simulati
 - **2026-12-28, 02, from the second bug sweep:** a sign that is part of a word makes another question, so `A- blood` isn't `A blood` and `.NET` isn't `NET`. Signs that only join, end or enclose words still don't count.
 - **2026-12-28, 07, from the second bug sweep:** for a pipeline with scores only, a question that has lost its score counts as lost for `--against`, and `--allow-lost` covers it. Before, one question that still had the score was enough to pass.
 - **2026-12-28, 10:** its step 2 returns up to 3 passages, as the owner's manifest says. The spike's own manifest said 5.
+- **2026-12-28, 02, from generated input:** quotes and brackets don't count around a number either, so `(1.5)` is `1.5`. Between two digits they do, as in `5'11`.
+- **2026-12-28, 06, from generated input:** `--save` is refused, before anything runs, when a variant needs a `reference` that some of the questions lack and the pipeline itself could be asked them. The saved result would lack those questions, and only a note said so.
