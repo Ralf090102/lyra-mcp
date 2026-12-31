@@ -1,7 +1,7 @@
 """Prove the built package works outside this repo.
 
 Builds the wheel, installs it in a fresh virtual environment in a temporary folder, starts `lyra-mcp` over
-stdio with the MCP client, and lists its tools. Exit 0: all seven. Exit 1: the package is broken.
+stdio with the MCP client, and lists its tools. Exit 0: all nine. Exit 1: the package is broken.
 Exit 2: the check itself couldn't run.
 """
 
@@ -18,7 +18,7 @@ from pathlib import Path
 from mcp import Client, StdioServerParameters
 
 REPO = Path(__file__).resolve().parent.parent
-TOOLS = 7
+TOOLS = 9
 
 
 def run(*command: str | Path) -> None:

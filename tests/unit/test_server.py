@@ -14,7 +14,7 @@ from lyra.engine import PipelineRun, StageRun
 from lyra.errors import StageFailed
 from lyra.manifest import Variant
 from lyra.mcp_models import Compared, DocumentText, PipelineResult, StageResult
-from lyra.measure import Comparison, Difference, Mean
+from lyra.measure import Answers, Comparison, Difference, KeptRun, Mean, Share
 from lyra.models import Document, StageOutput
 from lyra.questions import Question
 from tests.unit import test_measure
@@ -169,11 +169,57 @@ def test_a_row_with_another_pipeline_scores_of_some_and_one_unfinished(tmp_path:
     baseline, wide, _ = done.rows
     wide = replace(wide, pipeline="full", scores={"overlap": Mean(0.4381234, 7), "length": Mean(1234.56, 100)})
     result = Compared.of(replace(done, rows=[baseline, wide], unfinished=["slow"]))
-    assert result.unfinished == ["slow"]
+    assert result.model_dump()["unfinished"] == {"rows": ["slow"]}  # nothing is kept, so there is no more to say
     first, second = (row.model_dump() for row in result.rows)
     assert "pipeline" not in first and "scores" not in first and "missed" not in first
     assert second["pipeline"] == "full" and second["scores"] == {"overlap": 0.4381, "length": 1235}
     assert second["scored"] == {"overlap": 7}
+
+
+def test_what_a_comparison_says_of_the_answers(tmp_path: Path) -> None:
+    done = hundred(
+        test_measure.make_home(tmp_path), {name: range(40) for name in ("wide", "strict", "cosine", "exact")}
+    )
+    waiting = [*range(1, 4), *range(5, 340, 2), 341, 342]
+    run = KeptRun("r", "a folder", ["went on"], 500, 500, 1.23456, 100, 612, waiting, 0)
+    result = Compared.of(replace(done, run=run), notes=["first"]).model_dump()
+    assert result["answers"].pop("next").startswith("Judge them now, without asking.")
+    assert result["answers"].pop("batches").startswith("1-3, 5, 7, 9, ")
+    assert result["answers"] == {"waiting": 512} and result["notes"][:2] == ["first", "went on"]
+    assert "page" not in result and "unfinished" not in result
+
+    share, mean = Share(31, 40, 0.62, 0.894), Mean(0.775, 40)
+    both = [Answers(100, facts=share, right=one, made_up=one, small=0, not_there=share) for one in (share, mean)]
+    against = {name: Difference(-0.1, 40, 1, 9, 0.02, "worse") for name in ("right", "made_up")}
+    rows = [replace(row, answers=both[0], against={**row.against, **against}) for row in done.rows]
+    judged = replace(run, judged=612, waiting=[], page="page.html")
+    whole = Compared.of(replace(done, run=judged, rows=[*rows[:-1], replace(rows[-1], answers=both[1])]))
+    assert len(as_sent(whole)) <= 8000 and whole.page == "page.html" and "answers" not in whole.model_dump()
+    seen = whole.model_dump()["rows"]
+    said = "31 of 40 (62-89%)"
+    assert {name: seen[0][name] for name in ("facts", "right", "made_up", "small", "not_there")} == {
+        "facts": said,
+        "right": said,
+        "made_up": said,
+        "small": 0,  # which says that none of them has a small addition
+        "not_there": said,
+    }
+    assert (seen[-1]["right"], seen[-1]["made_up"]) == ("78% of 40", "78% of 40")  # several answers to a question
+    assert seen[1]["verdicts"]["right"] == seen[1]["verdicts"]["made_up"] == "worse: 1 won, 9 lost, p = 0.02"
+
+
+def test_a_comparison_without_a_finished_row(tmp_path: Path) -> None:
+    done = hundred(test_measure.make_home(tmp_path), {"wide": range(4)})
+    run = KeptRun("r", "a folder", [], 30, 200, 1.23456, 0, 0, [], 0)
+    result = Compared.of(replace(done, rows=[], unfinished=["baseline", "wide"], run=run, notes=["n"])).model_dump()
+    assert result == {
+        "project": "toy",
+        "pipeline": "query",
+        "questions": 100,
+        "without_an_answer": 20,
+        "unfinished": {"rows": ["baseline", "wide"], "asked": 30, "of": 200, "seconds_each": 1.235},
+        "notes": ["n"],
+    }
 
 
 def test_a_score_of_which_lower_is_better_is_marked(tmp_path: Path) -> None:

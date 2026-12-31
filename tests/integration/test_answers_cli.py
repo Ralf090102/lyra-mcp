@@ -110,17 +110,19 @@ def test_from_the_first_question_to_the_verdict(home: Path) -> None:
 
 def test_the_answers_of_a_saved_result(home: Path) -> None:
     """Its run stays, and a newer one that isn't complete is told of."""
-    cats(home)
+    cats(home, facts="bark")
     assert lyra(home, "compare", "toy", "full", "--save", "old").returncode == 0
     judge(home)
     louder(home)
     lyra(home, "compare", "toy", "full")
     judge(home, wrong)
-    assert re.search(r"baseline +0 of 3", lyra(home, "answers", "toy").stdout.partition("right")[2])
+    assert re.search(r"baseline +3 of 3 +0 of 3", lyra(home, "answers", "toy").stdout.partition("facts")[2])
     old = lyra(home, "answers", "toy", "old")
-    assert old.returncode == 0 and re.search(r"baseline +3 of 3", old.stdout.partition("right")[2])
+    assert old.returncode == 0 and re.search(r"baseline +3 of 3 +3 of 3", old.stdout.partition("facts")[2])
     told = json.loads(lyra(home, "answers", "toy", "--json").stdout)
-    assert told["run"]["id"] == kept_runs(home, "toy")[0] and told["rows"][0]["answers"]["right"]["count"] == 0
+    answers = told["rows"][0]["answers"]
+    assert told["run"]["id"] == kept_runs(home, "toy")[0] and answers["right"]["count"] == 0
+    assert answers["facts"]["count"] == 3 and [one["had"] for one in answers["had_facts"].values()] == [True] * 3
     assert Path(told["run"]["page"]).parent == Path(told["run"]["folder"])
     assert "strangers" not in json.dumps(told["rows"]).lower()  # no text of an answer
 

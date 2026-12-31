@@ -334,10 +334,13 @@ def test_every_tool_says_what_it_returns(connect: Connect, tmp_path: Path) -> No
         "run_pipeline": False,
         "stop_project": False,
         "compare": False,
+        "next_answers": True,
+        "judge_answers": False,
         "add_questions": False,
     }
-    adds = lyra.tools["add_questions"].annotations
-    assert adds and (adds.destructive_hint, adds.idempotent_hint) == (False, False)
+    for name in ("add_questions", "judge_answers"):
+        adds = lyra.tools[name].annotations
+        assert adds and (adds.destructive_hint, adds.idempotent_hint) == (False, False)
     for tool in lyra.tools.values():
         assert tool.description
         schema = tool.output_schema
@@ -628,11 +631,17 @@ def told(row: dict[str, Any]) -> dict[str, Any]:
         "documents": pytest.approx(row["documents"], abs=0.05),
         "characters": round(row["characters"]),
     }
+    if scores := row["scores"]:
+        said["scores"] = {name: pytest.approx(one["value"], rel=1e-3) for name, one in scores.items()}
+    if answers := row["answers"]:
+        said |= {name: share(answers[name]) for name in ("facts", "right", "made_up", "not_there") if answers[name]}
+        said |= {"small": answers["small"]} if answers["small"] is not None else {}
     if row["against"]:
         said["verdicts"] = {}
         for name, one in row["against"].items():
-            how = f"{one['won']} won, {one['lost']} lost" if name in ("found", "silent") else f"{one['change']:+.3g}"
-            said["verdicts"][name] = f"{one['verdict']}: {how}, p = {one['p']:.3g}"
+            counted = name in ("found", "silent", "right", "made_up")
+            how = f"{one['won']} won, {one['lost']} lost" if counted else f"{one['change']:+.3g}"
+            said["verdicts"][name.removeprefix("scores.")] = f"{one['verdict']}: {how}, p = {one['p']:.3g}"
     if row["won"]:
         said["won"] = [case["query"] for case in row["won"]]
     for case in row["lost"]:

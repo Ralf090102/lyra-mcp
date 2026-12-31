@@ -18,6 +18,7 @@ import textwrap
 import threading
 from collections import Counter
 from collections.abc import Callable, Collection, Iterator
+from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -543,13 +544,18 @@ def _told(done: Comparison, args: argparse.Namespace, console: _Console, missed:
     from dataclasses import asdict
 
     if args.json:
-        console.say(json.dumps(asdict(done), default=lambda at: at.isoformat(), indent=2))
+        console.say(json.dumps(asdict(done), default=_plain, indent=2))
     else:
         for line in _report(done, missed):
             console.say(line)
     if done.against and done.run and done.run.waiting:
         console.warn("not all answers are judged yet, so right and made up don't count")
     return _outcome(done, args.allow_lost or 0)
+
+
+def _plain(left: Any) -> Any:
+    """For JSON, what `asdict` leaves as it is: the time of a comparison, and which facts its answers had."""
+    return left.isoformat() if isinstance(left, datetime) else left.model_dump()
 
 
 def _outcome(done: Comparison, allowed: int) -> int:
