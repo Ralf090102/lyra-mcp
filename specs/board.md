@@ -1,5 +1,23 @@
 # Board
 
+## v4: planning (sequential)
+
+| Ticket | Status | Depends on | Wave | Account | Evidence |
+|---|---|---|---|---|---|
+| 01-small-fixes | ready | none | 1 | any | |
+| 02-what-the-model-was-given | ready | 01 | 2 | any | |
+| 03-kept-answers | ready | none | 1 | any | |
+| 04-facts | ready | 01 | 2 | any | |
+| 05-judging | ready | 03 | 3 | any | |
+| 06-answers-in-compare | ready | 01, 02, 03, 04, 05 | 4 | any | |
+| 07-page | ready | 06 | 5 | any | |
+| 08-command-line | ready | 07 | 6 | any | |
+| 09-mcp-tools | ready | 07 | 6 | any | |
+| 10-judge-check | ready | 09 | 7 | any | |
+| 11-orion | ready | 08, 09 | 7 | any | |
+| 12-docs | ready | 10, 11 | 8 | any | |
+| 13-real-run | ready | 12 | 9 | any | |
+
 ## v3: done (sequential)
 
 | Ticket | Status | Depends on | Wave | Account | Evidence |

@@ -1,20 +1,21 @@
 # Backlog
 
-## Found in the user's trial of v3 (2026-12-31)
-- **Measuring answers.** Whether a looser cutoff is worth it depends on what the model does with a weak passage, and `compare` stops at the passages. It takes three things: a variant that reaches the retrieval inside a `generate` stage; several runs per question, since the same question got different answers; and a check of whether an answer declines, is right, or adds something that no passage says. Orion's next version waits for this. It takes in two points deferred from v3 below: judging answers, and repeated runs.
-- **A note when a variant changed nothing.** If every question has the same ranks, documents and characters as under the baseline, `compare` should say so, and that the variant may equal the project's own settings. Now it shows two equal rows without a note.
-- **Say in the description of the tool `compare` that p is corrected** for the number of variants. Only the output schema says it, and Claude discounted a verdict a second time.
-- **`examples/orion/`, `scripts/oracle.py` and the live tests** still have Orion's settings from before 2026-12-28: `k = 5`, and `wider` with its hook, which equals Orion's defaults now. For the owner's account, since the live tests have to pass.
+## Deferred from v4
+- **Taking the first row's answers into another comparison.** Two comparisons of the same project ask the project as it is twice. Why: a run is taken up only if everything is the same, which is simple to explain; build it if the time hurts.
+- Several questions at the same time. Why: a local model gains a third at best, and a target would have to be safe for it.
+- A judge of Lyra's own, local or paid. Why: `gemma2:9b` punished 8 of 9 answers that rightly said "it isn't there"; look again when a small model does better on the check of ticket 10.
+- Judging in the terminal, by hand. Why: the page and Claude cover it.
+- Labels that people make on the page. Why: the page stays without scripts; telling Claude works.
+- Noticing a changed index or another model behind the same name, when a run goes on. Why: Lyra knows neither; `--fresh` is there, and the note says so.
+- Drafting `output.given` in `lyra init`. Why: a wrong guess would make every label wrong.
+- `lyra init` shows no docstring for a method that overrides a documented one without its own. Why: found in an old stash; small, and no target needs it.
 
 ## Deferred from v3
 - Questions that need several passages, and nDCG. Why: one question per passage says the same with less to explain.
 - Document ids or file names as the right answer. Why: they change with every re-chunking.
-- Judging answers with a language model. Why: a target's own `evaluate` covers it, and a judge has to be measured first.
-- Repeated runs for stages that don't give the same result twice (generation). Why: retrieval does, and v3 is about retrieval.
 - Choosing the best of many settings by itself. Why: it needs far more questions than anybody has written yet.
 - A held-out part of a question set that Lyra keeps apart. Why: `docs/measuring.md` says how to do it by hand; build it if people don't.
 - A history of saved results.
-- A key in the manifest for scores of which lower is better. Why: found by v3's bug sweep; a hook can turn a score around, and the docs say so.
 - The table of `lyra compare` could name what each variant changes, such as `retrieve.k = 1`. Why: found by the fresh reader of ticket 09; `--json` and the tool have it, and whoever named the variant knows it.
 
 ## Deferred from v2
