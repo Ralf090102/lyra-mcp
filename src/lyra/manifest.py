@@ -204,6 +204,9 @@ class _Reader:
                 if argument in targets:
                     self.say(f"{key}.args.{argument}", "already filled by `input`")
         self.lower_is_better(f"{key}.lower_is_better", data)
+        output, kind = data.get("output"), data.get("kind")
+        if isinstance(output, dict) and "given" in output and kind in KIND_INPUTS and kind != "generate":
+            self.say(f"{key}.output.given", "only a generate stage has a model that is given something")
         read = {**data, "name": name}
         if isinstance(data.get("args"), dict):
             read["args"] = to_json_safe(data["args"])

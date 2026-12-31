@@ -17,7 +17,7 @@ from lyra.engine import Engine, PipelineRun, Plan, Trial
 from lyra.errors import InputError, LyraError, ManifestError, TrialStopped
 from lyra.lock import target_commit
 from lyra.manifest import Manifest, Variant
-from lyra.models import KIND_RETURNS
+from lyra.models import KIND_RETURNS, StageOutput
 from lyra.questions import Question
 from lyra.results import Result, Saved, refuse_partial, saved_names
 from lyra.stats import SIGNIFICANT, holm, interval, paired_p, wins_needed
@@ -96,7 +96,7 @@ class Row:
     documents: float | None = None  # what the last document step returned, on average
     characters: float | None = None
     scores: dict[str, Mean] = field(default_factory=dict)  # of the last evaluate step
-    seconds: float | None = None  # the median, without cold calls
+    seconds: float | None = None  # the median, without cold calls and answers that were taken over
     missed: list[Case] = field(default_factory=list)
     against: dict[str, Difference] = field(default_factory=dict)  # found, silent, rank, scores.<name>
     won: list[Case] = field(default_factory=list)
@@ -161,12 +161,13 @@ def measure(
             _refuse_partial(save_as, before, questions, plans)
         questions, notes = _on_both_sides(questions, before, engine.home, project)
         asked, more = _fitting(questions, plans)
-        notes += more
+        notes += more + _nobody_can_judge(plans)
         at, commit = datetime.now(UTC).replace(microsecond=0), target_commit(manifest.root)
         running = [_Running(name, plan) for name, plan in plans.items()]
+        answered: dict[str, StageOutput] = {}
         try:
             for one in running:
-                one.ask(trial, asked, stop_at, progress)
+                one.ask(trial, asked, answered, stop_at, progress)
         except _OutOfTime:
             pass
         except TrialStopped:
@@ -295,6 +296,17 @@ def _fitting(questions: Sequence[Question], plans: dict[str, Plan]) -> tuple[lis
     return fitting, []
 
 
+def _nobody_can_judge(plans: Mapping[str, Plan]) -> list[str]:
+    return list(
+        dict.fromkeys(
+            f"the answers of {plan.pipeline} can't be judged, since nothing says what the model was given: map documents "
+            f"in the input of {plan.answer_step.name}, or output.given"
+            for plan in plans.values()
+            if plan.answer_step and not plan.says_what_was_given
+        )
+    )
+
+
 def _refuse_partial(name: str, before: Saved | None, questions: Sequence[Question], plans: dict[str, Plan]) -> None:
     """InputError if the result to be saved would lack questions that its own pipeline, the baseline's, can be asked."""
     baseline = next(iter(plans))
@@ -323,13 +335,24 @@ class _Running:
         self.took: list[float] = []
         self.complete = False
 
-    def ask(self, trial: Trial, questions: list[Question], stop_at: float | None, progress: Progress | None) -> None:
+    def ask(
+        self,
+        trial: Trial,
+        questions: list[Question],
+        answered: dict[str, StageOutput],
+        stop_at: float | None,
+        progress: Progress | None,
+    ) -> None:
+        """`answered` holds the answers of the rows before, which are taken over where nothing has changed for the
+        model. This row's are added."""
         for question in questions:
             began = monotonic()
             if stop_at is not None and began >= stop_at:
                 raise _OutOfTime
             given = {"query": question.query, "reference": question.reference}
-            run = trial.run(self.plan, {name: given[name] for name in self.plan.inputs if given.get(name) is not None})
+            given = {name: given[name] for name in self.plan.inputs if given.get(name) is not None}
+            run = trial.run(self.plan, given, answered)
+            answered |= {step.inputs: step.output for step in run.steps if step.inputs}
             self.took.append(monotonic() - began)
             self.warnings += [warning for step in run.steps for warning in step.warnings]
             if run.error:
@@ -371,8 +394,8 @@ def _result(plan: Plan, question: Question, run: PipelineRun) -> Result:
             documents, characters = len(texts), sum(map(len, texts))
         elif stage.kind == "evaluate":
             scores = step.output.scores or {}
-    cold = any(step.output.cold for step in run.steps)
-    seconds = None if cold else sum(step.output.seconds for step in run.steps)
+    unlike_others = any(step.output.cold or step.reused for step in run.steps)
+    seconds = None if unlike_others else sum(step.output.seconds for step in run.steps)
     return Result(ranks, documents, characters, scores, seconds)
 
 

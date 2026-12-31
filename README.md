@@ -332,6 +332,7 @@ A document has an `id`, a `content`, a `score` and `metadata`. Lyra finds these 
 | `metadata` | The path in each document. |
 | `answer` | The path to the answer. |
 | `scores` | The path to the scores. |
+| `given` | Of a `generate` stage, the path to the text that its model had in front of it: one text, or a list with one for each passage. Lyra never guesses it. Without it, that is the content of the documents that Lyra passed in. Set it when the stage changes them first, by adding a line with the source, say. |
 
 A path is `.` for the value itself, or names and list positions joined by dots, such as `0.page_content`.
 

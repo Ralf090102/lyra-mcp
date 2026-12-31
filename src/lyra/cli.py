@@ -42,6 +42,7 @@ OK, FAILED, UNUSABLE = 0, 1, 2  # the exit codes of a command that wasn't interr
 INTERRUPTED, TERMINATED, UNREAD = 130, 143, 141  # what a shell makes of SIGINT, SIGTERM and SIGPIPE
 FINISH_WITHIN_S = 2.0
 SHOWN = 80  # characters of a text in the output
+GIVEN_SHOWN = 200  # of what a model was given, enough to see how it starts and how the first two texts are joined
 LISTED = 20  # questions in one list
 NOTHING = {
     "retrieve": "the check query found nothing; choose one your data answers",
@@ -226,8 +227,8 @@ def _needs(manifest: Manifest, name: str) -> set[str]:
     return direct.union(*(_needs(manifest, supplier) for supplier in direct))
 
 
-def _short(text: str) -> str:
-    return " ".join(text.split())[:SHOWN]
+def _short(text: str, characters: int = SHOWN) -> str:
+    return " ".join(text.split())[:characters]
 
 
 def _seen(run: StageRun) -> Iterator[str]:
@@ -236,6 +237,9 @@ def _seen(run: StageRun) -> Iterator[str]:
     yield f"ok in {output.seconds:.2f} s"
     if output.answer is not None:
         yield f"answer: {_short(output.answer)}"
+    if output.given is not None:
+        texts = f"{len(output.given)} text{'s' * (len(output.given) != 1)}"
+        yield f"given: {texts}: {_short(' '.join(output.given), GIVEN_SHOWN)}" if output.given else "given: nothing"
     if output.scores is not None:
         yield "scores: " + ", ".join(f"{name} = {score}" for name, score in output.scores.items())
     if output.documents is not None:

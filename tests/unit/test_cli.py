@@ -20,7 +20,7 @@ from lyra.cli import _number, _p
 from lyra.engine import KEPT_RUNS, Engine
 from lyra.manifest import load_manifest
 from lyra.scan import PLACEHOLDER_QUERY
-from tests.toy import TOY_ROOT, events, make_home
+from tests.toy import TOY_ROOT, add_citing, events, make_home
 from tests.unit.test_process import exists, wait_for
 
 pytestmark = pytest.mark.timeout(240)  # some tests run the command four times, and every run starts a worker
@@ -267,9 +267,22 @@ def test_each_stage_gets_what_the_ones_before_it_returned(tmp_path: Path) -> Non
     assert 'id = "document_id"' in retrieve and 'content = "content"' in retrieve
     assert "documents: 2" in rerank and "dog" in rerank
     # The retriever's best document is the generator's first passage, and the evaluator sees both in full.
-    assert "answer: Cats purr when they are happy" in generate
+    assert "answer: Cats purr when they are happy" in generate and "given" not in generate
     assert "overlap = 1" in evaluate and "context_chars = 970" in evaluate
     assert all(re.search(r"ok in \d+\.\d\d s\n", stage) for stage in (retrieve, rerank, generate, evaluate))
+
+
+def test_a_check_shows_what_the_model_was_given(tmp_path: Path) -> None:
+    """A person has to see whether the source lines are in it, or right citations will count as made up."""
+    home = make_home(tmp_path)
+    add_citing(home)
+    done = lyra(home, "check", "--stage", "cite")
+    (given,) = [line for line in done.stdout.splitlines() if line.startswith("  given: ")]
+    start = "  given: 2 texts: "
+    assert given.startswith(start + "[From: cat.txt] Cats purr when they are happy") and len(given) == len(start) + 200
+    assert 'given = "given"' in done.stdout
+    edit(home / "projects" / "toy_hooks.py", ('"given": given}', '"given": []}'))
+    assert "  given: nothing\n" in lyra(home, "check", "--stage", "cite").stdout
 
 
 def test_a_check_of_many_stages_still_has_the_first_ones_documents(tmp_path: Path, toy: Path) -> None:

@@ -130,6 +130,44 @@ def test_an_empty_list_under_any_other_name_is_not_the_documents() -> None:
         read("retrieve", {"status": "failed", "warnings": []})
 
 
+CITED = "[Von: Käse.pdf]\nCats purr.\n\n"
+
+
+@pytest.mark.parametrize(
+    ("context", "given"),
+    [(CITED, [CITED]), ([CITED, "Dogs bark."], [CITED, "Dogs bark."]), ((CITED,), [CITED]), ([], []), ("", [])],
+    ids=["text", "list", "tuple", "nothing", "empty text"],
+)
+def test_what_the_model_was_given_is_read_where_the_manifest_says(context: Any, given: list[str]) -> None:
+    result = {"answer": "They purr.", "sent": {"context": context}}
+    data = read("generate", result, {"given": "sent.context"})
+    assert (data["answer"], data["given"]) == ("They purr.", given)
+
+
+@pytest.mark.parametrize(
+    ("result", "seen"),
+    [
+        ({"answer": "a", "context": ["Cats", 3]}, "holds an item of type int, at place 1"),
+        ({"answer": "a", "context": {"text": "Cats"}}, "is of type dict"),
+        ({"answer": "a", "context": None}, "is of type NoneType"),
+        ({"answer": "a", "contexts": ["Cats"]}, "is missing"),
+    ],
+    ids=["number in the list", "dict", "null", "missing"],
+)
+def test_anything_else_in_place_of_what_was_given_is_an_error(result: Any, seen: str) -> None:
+    """Judged against a guess, right additions would count as made up."""
+    with pytest.raises(ShapeMismatch) as caught:
+        read("generate", result, {"given": "context"})
+    assert str(caught.value).startswith(f"output.given at 'context' {seen}"), caught.value
+    assert (caught.value.field, caught.value.path) == ("given", "context")
+
+
+def test_what_the_model_was_given_is_never_guessed() -> None:
+    result = {"answer": "They purr.", "given": ["Cats purr."], "context": "Cats purr."}
+    mapping, _ = detect("generate", result)
+    assert mapping["given"] is None and "given" not in read("generate", result)
+
+
 def test_what_is_given_wins_and_the_rest_is_detected() -> None:
     result = {"best": [A], "all": [A, B]}
     mapping, _ = detect("retrieve", result, {"documents": "all"})

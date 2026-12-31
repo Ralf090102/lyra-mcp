@@ -1721,3 +1721,149 @@ def test_a_trial_of_a_project_that_isnt_there(home: Path) -> None:
     engine = Engine(home, Fakes())
     with pytest.raises(NotFoundError, match="unknown project 'toi'. Known: toy"), engine.trial("toi"):
         pass
+
+
+# --- what a model was given, and answers that are taken over ------------------------------------------------------
+
+GIVEN = """
+[stages.cited]
+kind = "generate"
+call = "hooks:cited"
+input = { query = "query", documents = "documents" }
+output = { given = "context" }
+
+[stages.closed]
+kind = "generate"
+call = "hooks:closed"
+input = { query = "query" }
+
+[pipelines.cited]
+steps = ["retrieve", "cited", "evaluate"]
+
+[pipelines.closed]
+steps = ["retrieve", "closed"]
+
+[pipelines.early]
+steps = ["generate", "retrieve"]
+
+[pipelines.twice]
+steps = ["closed", "retrieve", "generate", "evaluate"]
+
+[pipelines.undone]
+steps = ["retrieve", "generate", "closed"]
+"""
+
+
+def cited(query: str, documents: Any = None) -> Any:
+    context = [f"[From: {found['id']}]\n{found['content']}" for found in documents or []]
+    return {"answer": "They purr.", "context": context}
+
+
+def closed(query: str) -> Any:
+    return {"answer": "They purr.", "sources": [{"content": "Cats"}]}
+
+
+def answering(home: Path, **functions: Any) -> tuple[Engine, Fakes]:
+    """An engine with a project `more`: the toy with stages that say what their model was given, or don't."""
+    add_project(home, "more", GIVEN)
+    fakes = Fakes(**{"cited": cited, "closed": closed, **functions})
+    return Engine(home, fakes), fakes
+
+
+def test_an_answer_says_what_its_model_was_given(home: Path) -> None:
+    """What the stage says itself, else the documents Lyra passed in; never those that the stage returns."""
+    engine, _ = answering(home)
+
+    def given(pipeline: str, **more: str) -> list[list[str] | None]:
+        return [step.given for step in engine.run_pipeline("more", pipeline, {"query": "x", **more}).steps]
+
+    dog, cat = FOUND[1]["content"], FOUND[0]["content"]
+    assert given("full", reference="y") == [None, None, [dog, cat], None]
+    assert given("cited", reference="y") == [None, [f"[From: cat]\n{cat}", f"[From: dog]\n{dog}"], None]
+    assert given("closed") == [None, None]
+    assert engine.run_stage("more", "generate", {"query": "x"}).given is None
+    assert engine.run_stage("more", "generate", {"query": "x", "documents": []}).given == []
+
+
+@pytest.mark.parametrize(
+    ("pipeline", "step", "known"),
+    [
+        ("query", None, False),
+        ("full", "generate", True),
+        ("cited", "cited", True),
+        ("closed", "closed", False),
+        ("early", "generate", False),  # no document step has run by then
+        ("twice", "generate", True),
+        ("undone", "closed", False),  # the last one gives the answer
+    ],
+)
+def test_a_plan_knows_whether_its_answers_can_be_judged(
+    home: Path, pipeline: str, step: str | None, known: bool
+) -> None:
+    with answering(home)[0].trial("more") as trial:
+        plan = trial.plan(pipeline)
+    assert (plan.answer_step.name if plan.answer_step else None, plan.says_what_was_given) == (step, known)
+
+
+def reordered(query: str, search_results: Any, how: str = "") -> Any:
+    """Passes the documents on, changed in one way."""
+    first, *others = [{**found, "score": 0.5} for found in search_results]
+    changes: dict[str, Any] = {
+        "order": [*others, first],
+        "score": [{**first, "score": 0.6}, *others],
+        "metadata": [{**first, "metadata": {"page": 2}}, *others],
+        "text": [{**first, "content": "Cats."}, *others],
+        "id": [{**first, "id": "cat-2"}, *others],
+        "fewer": [first],
+    }
+    return changes.get(how, [first, *others])
+
+
+@pytest.mark.parametrize(
+    ("variant", "asked_again"),
+    [
+        (Variant(), False),
+        (Variant(args={"rerank": {"how": "nothing"}}), False),
+        (Variant(args={"evaluate": {"strict": True}}), False),
+        *((Variant(args={"rerank": {"how": how}}), True) for how in ("order", "score", "metadata", "text", "id")),
+        (Variant(args={"rerank": {"how": "fewer"}}), True),
+        (Variant(args={"generate": {"style": "plain"}}), True),  # it was not set before
+        (OTHER_ENV, True),
+    ],
+    ids=str,
+)
+def test_an_answer_is_taken_over_only_if_nothing_its_stage_gets_has_changed(
+    home: Path, variant: Variant, asked_again: bool
+) -> None:
+    def judge(answer: str, reference: str, contexts: Any, strict: bool = False) -> Any:
+        return {"overlap": 0.5}
+
+    engine, fakes = answering(home, rerank=reordered, evaluate=judge)
+    ask = {"query": "x", "reference": "y"}
+    with engine.trial("more") as trial:
+        first = trial.run(trial.plan("full"), ask)
+        known = {step.inputs: step.output for step in first.steps}
+        fakes.functions["generate"] = lambda query, documents, style="": {"answer": "They bark."}
+        second = trial.run(trial.plan("full", variant), ask, known)
+        third = trial.run(trial.plan("full", variant), {**ask, "query": "other"}, known)
+    assert [step.reused for step in first.steps] == [False] * 4
+    assert [step.reused for step in second.steps] == [False, False, not asked_again, False]
+    assert second.steps[2].output.answer == ("They bark." if asked_again else "They purr.")
+    assert not any(step.reused for step in third.steps)
+    names = [name for name, _ in fakes.calls]
+    assert names.count("evaluate") == 3 and names.count("generate") == 2 + asked_again
+
+
+def test_an_answer_that_is_taken_over_is_as_good_as_a_new_one(home: Path) -> None:
+    engine, _ = answering(home)
+    ask = {"query": "x", "reference": "y"}
+    with engine.trial("more") as trial:
+        plan = trial.plan("cited")
+        first = trial.run(plan, ask)
+        assert not trial.run(plan, ask).steps[1].reused  # nothing is remembered behind the caller's back
+        known = {step.inputs: step.output for step in first.steps if step.stage == "cited"}
+        second = trial.run(plan, ask, known)
+    old, new = first.steps[1], second.steps[1]
+    assert (new.output, new.given, new.args, new.documents_in) == (old.output, old.given, old.args, old.documents_in)
+    assert new.inputs == old.inputs and new.definition == old.definition
+    assert second.steps[2].output.scores == first.steps[2].output.scores

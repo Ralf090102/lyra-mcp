@@ -16,11 +16,11 @@ from typing import Any
 import pytest
 
 from lyra.engine import Engine
-from lyra.manifest import load_manifest
+from lyra.manifest import Variant, load_manifest
 from lyra.measure import Case, Comparison, Row, measure
 from lyra.questions import Question
 from lyra.results import Saved, load, save
-from tests.toy import TOY_ROOT, events, make_home
+from tests.toy import TOY_ROOT, add_citing, events, make_home
 from tests.unit.test_engine import edit
 
 MORE = """
@@ -162,6 +162,67 @@ def test_a_comparison_gives_what_the_toys_own_functions_give(engine: Engine, hom
     assert list(rows["answers"].found_after) == ["retrieve", "rerank"]
     assert set(rows["answers"].scores) == {"overlap", "context_chars"}
     assert rows["baseline"].seconds is not None and rows["picky"].seconds is not None
+
+
+# --- answers --------------------------------------------------------------------------------------------------
+
+MOVING = """
+[stages.move]
+kind = "rerank"
+call = "hooks:move"
+input = { query = "query", documents = "documents" }
+
+[pipelines.asked]
+steps = ["retrieve", "move", "cite", "evaluate"]
+"""
+MOVE = """
+
+def move(query, documents, more=0, about=()):
+    moved = [{**document, "score": document["score"] + more} for document in documents]
+    extra = {"id": "extra", "content": "Nothing.", "score": 0.0, "metadata": {"source": "extra.txt"}}
+    return moved + [extra] * any(word in query for word in about)
+"""
+DOG_FILE = "[From: dog.txt]\nDogs bark at strangers. A dog learns its name within days."
+
+
+@pytest.fixture
+def asked(engine: Engine, home: Path) -> Engine:
+    add_citing(home)
+    for name, more in (("toy.toml", MOVING), ("toy_hooks.py", MOVE)):
+        file = home / "projects" / name
+        file.write_text(file.read_text(encoding="utf-8") + more, encoding="utf-8")
+    return engine
+
+
+def test_what_the_toys_model_was_given_reaches_lyra_as_it_was(asked: Engine) -> None:
+    run = asked.run_pipeline("toy", "cited", {"query": "Who barks at strangers?", "reference": "Dogs"})
+    answer = run.steps[2]
+    assert answer.given == answer.output.given == [DOG_FILE]
+    assert answer.output.answer == DOG_FILE  # the toy's model says the first passage it is given
+    asked.run_pipeline("toy", "full", {"query": "Who barks at strangers?", "reference": "Dogs"})
+    plain = asked.run_pipeline("toy", "full", {"query": "Who barks at strangers?", "reference": "Dogs"}).steps[2]
+    assert (plain.given, plain.output.given) == ([DOG_FILE.partition("\n")[2]], None)
+
+
+@pytest.mark.parametrize(
+    ("variant", "again"),
+    [
+        (Variant(args={"move": {"about": ["owls", "whales", "moon"]}}), 3),
+        (Variant(args={"move": {"more": 0}}), 0),
+        (Variant(args={"move": {"more": 0.25}}), 10),  # the same texts with other scores; two questions find none
+        (Variant(args={"cite": {"style": "plain"}}), 12),
+        (Variant(env={"TOY_CUTOFF": "0.45"}), 12),
+    ],
+    ids=["three questions", "none", "scores", "an argument", "an environment"],
+)
+def test_the_model_is_asked_only_where_something_has_changed_for_it(
+    asked: Engine, home: Path, variant: Variant, again: int
+) -> None:
+    done = measure(asked, "toy", "asked", {"v": variant}, QUESTIONS)
+    seen = events(home)
+    assert (seen.count("generate"), seen.count("evaluate"), seen.count("query")) == (12 + again, 24, 24)
+    assert [row.failed for row in done.rows] == [0, 0] and done.rows[1].scores["overlap"].of == 12
+    assert not any("judged" in note for note in done.notes)
 
 
 # --- saved results ------------------------------------------------------------------------------------------

@@ -1,0 +1,37 @@
+schema = 1
+name = "toy"
+root = '{root}'
+python = '{python}'
+hooks = "toy_hooks.py"
+
+[stages.retrieve]
+kind = "retrieve"
+call = "toy.search:Retriever().query"
+input = { query = "query_text" }
+args = { k = 3 }
+
+[stages.rerank]
+kind = "rerank"
+call = "toy.search:Reranker().rerank"
+input = { query = "query", documents = "search_results" }
+
+[stages.generate]
+kind = "generate"
+call = "hooks:generate"
+input = { query = "query", documents = "documents" }
+
+[stages.evaluate]
+kind = "evaluate"
+call = "toy.answer:evaluate"
+input = { answer = "answer", reference = "reference", documents = "contexts" }
+output = { scores = "." }
+
+[pipelines.query]
+steps = ["retrieve", "rerank"]
+
+[pipelines.full]
+steps = ["retrieve", "rerank", "generate", "evaluate"]
+
+[check]
+query = "Do cats purr or do dogs bark?"
+reference = "Cats purr when they are happy"

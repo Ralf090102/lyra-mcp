@@ -10,10 +10,10 @@ from typing import Any
 import pydantic_core
 import pytest
 
-from lyra.engine import StageRun
+from lyra.engine import PipelineRun, StageRun
 from lyra.errors import StageFailed
 from lyra.manifest import Variant
-from lyra.mcp_models import Compared, DocumentText, StageResult
+from lyra.mcp_models import Compared, DocumentText, PipelineResult, StageResult
 from lyra.measure import Comparison, Difference, Mean
 from lyra.models import Document, StageOutput
 from lyra.questions import Question
@@ -88,6 +88,23 @@ def test_an_answer_is_cut_like_a_document(max_chars: int, answer: str, expected:
     run = StageRun("r1", "p", "generate", output, {}, [], "d")
     told = {"run_id": "r1", "stage": "generate", "seconds": 1.235, "cold": False}
     assert StageResult.of(run, max_chars).model_dump() == told | expected
+
+
+def test_what_the_model_was_given_is_cut_like_a_document() -> None:
+    def shown(given: list[str] | None, max_chars: int = 5) -> dict[str, Any]:
+        output = StageOutput(answer="a", given=given, seconds=1, cold=False)
+        run = StageRun("r1", "p", "generate", output, {}, [], "d", given=["the content of a document"])
+        steps = [run, StageRun("r2", "p", "judge", StageOutput(scores={"n": 1}, seconds=1, cold=False), {}, [], "d")]
+        last = StageResult.of(run, max_chars).model_dump()
+        earlier = PipelineResult.of(PipelineRun("p", "q", "ok", steps), max_chars).model_dump()["earlier_steps"][0]
+        both = [{key: value for key, value in one.items() if "given" in key} for one in (last, earlier)]
+        assert both[0] == both[1]
+        return both[0]
+
+    assert shown(["short", "longer"]) == {"given": ["short", "longe"], "given_lengths": [5, 6]}
+    assert shown(["short", ""]) == {"given": ["short", ""]} and shown([]) == {"given": []}
+    assert shown(["longer"], 0) == {"given": ["longer"]}
+    assert shown(None) == {}  # these are the documents of the step before, which are there already
 
 
 def hundred(home: Path, changes: dict[str, range], fails: range = range(0)) -> Comparison:

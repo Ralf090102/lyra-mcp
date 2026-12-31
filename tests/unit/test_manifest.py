@@ -110,6 +110,10 @@ steps = ["a", "nope", "a"]
         (EVALUATE + "lower_is_better = []\n", "evaluate.lower_is_better: names no score"),
         (EVALUATE + 'lower_is_better = ["a", "b", "a"]\n', "evaluate.lower_is_better: 'a' is listed twice"),
         (EVALUATE + 'lower_is_better = "errors"\n', "evaluate.lower_is_better: Input should be a valid list"),
+        (
+            EVALUATE + 'output = { given = "x" }\n',
+            "evaluate.output.given: only a generate stage has a model that is given something",
+        ),
         (RETRIEVE.replace('kind = "retrieve"', 'kind = "rerank"').replace("}", ', documents = "query_text" }'), "both"),
     ],
 )

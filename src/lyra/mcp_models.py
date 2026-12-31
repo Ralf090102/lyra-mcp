@@ -177,6 +177,12 @@ class _Step(_Model):
     answer: str | None = Field(default=None, exclude_if=_unset)
     truncated: bool = Field(default=False, exclude_if=_empty, description="`answer` was cut")
     length: int | None = Field(default=None, exclude_if=_unset, description="of the whole answer")
+    given: list[str] | None = Field(
+        default=None, exclude_if=_unset, description="the text the model had in front of it, where the manifest says so"
+    )
+    given_lengths: list[int] = Field(
+        default=[], exclude_if=_empty, description="of the whole texts in `given`, if one was cut"
+    )
     scores: dict[str, float | None] | None = Field(default=None, exclude_if=_unset)
     warnings: list[str] = Field(default=[], exclude_if=_empty)
 
@@ -191,8 +197,9 @@ def _brief(value: Any) -> Any:
 
 
 def _step(run: StageRun, max_chars: int) -> dict[str, Any]:
-    output, answer = run.output, run.output.answer
+    output, answer, given = run.output, run.output.answer, run.output.given
     cut = answer is not None and 0 < max_chars < len(answer)
+    given_cut = any(0 < max_chars < len(text) for text in given or [])
     return {
         "run_id": run.run_id,
         "stage": run.stage,
@@ -203,6 +210,8 @@ def _step(run: StageRun, max_chars: int) -> dict[str, Any]:
         "answer": answer[:max_chars] if answer and cut else answer,
         "truncated": cut,
         "length": len(answer) if answer and cut else None,
+        "given": [text[:max_chars] for text in given] if given and given_cut else given,
+        "given_lengths": [len(text) for text in given] if given and given_cut else [],
         "scores": output.scores,
         "warnings": run.warnings,
     }

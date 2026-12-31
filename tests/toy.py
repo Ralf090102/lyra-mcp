@@ -59,6 +59,26 @@ reference = "Cats purr when they are happy"
 """
 
 
+# A stage that changes the passages before its model sees them, as many a RAG does, and says so.
+CITING = """
+[stages.cite]
+kind = "generate"
+call = "hooks:cite"
+input = { query = "query", documents = "documents" }
+output = { given = "given" }
+
+[pipelines.cited]
+steps = ["retrieve", "rerank", "cite", "evaluate"]
+"""
+CITE = """
+
+def cite(query, documents=None, style="plain"):
+    given = [f"[From: {document['metadata']['source']}]\\n{document['content']}" for document in documents or []]
+    generator = _generators.setdefault("toy-1", Generator(Config("toy-1")))
+    return {"answer": generator.generate(query, given, style=style).answer, "given": given}
+"""
+
+
 def make_home(tmp_path: Path, root: Path = TOY_ROOT, python: str = sys.executable) -> Path:
     """Write the home and return it. Events the toy RAG records are read with `events`."""
     home = tmp_path / "lyra home"
@@ -75,3 +95,9 @@ def make_home(tmp_path: Path, root: Path = TOY_ROOT, python: str = sys.executabl
 def events(home: Path) -> list[str]:
     file = home / "events.txt"
     return file.read_text(encoding="utf-8").splitlines() if file.exists() else []
+
+
+def add_citing(home: Path) -> None:
+    for name, more in (("toy.toml", CITING), ("toy_hooks.py", CITE)):
+        file = home / "projects" / name
+        file.write_text(file.read_text(encoding="utf-8") + more, encoding="utf-8")

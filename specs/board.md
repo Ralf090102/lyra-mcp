@@ -5,7 +5,7 @@
 | Ticket | Status | Depends on | Wave | Account | Evidence |
 |---|---|---|---|---|---|
 | 01-small-fixes | done | none | 1 | any | Each of the five failed first on 0.3.0's code, the exit code among them (`overlap worse` and exit 0). Whole suite green here (1,410 tests), the worker tests on Python 3.9 and 3.12 too. All 19 deliberate breaks noticed, two of them after a test was added. inline · opus · 0 rounds · pass · 0 conflicts |
-| 02-what-the-model-was-given | ready | 01 | 2 | any | |
+| 02-what-the-model-was-given | done | 01 | 2 | any | Over a real worker, on Python 3.9 and 3.12, and over HTTP, the texts arrive as they were, line breaks, umlauts and 2 MB included. The toy counts its calls: 12 + 3 after a reranker that changed 3 of 12 questions, 12 + 0, 12 + 10 (other scores only), 12 + 12 and 12 + 12, and its evaluate step ran 24 times each time. A lock written by 0.3.0's own code still says `checked`. All 22 deliberate breaks noticed, the unbroken control passes. Whole suite 1,455 tests: one failed under load, since Windows had given a dead process's number to another program; the toy now compares the start time too. inline · opus · 0 rounds · pass · 0 conflicts |
 | 03-kept-answers | ready | none | 1 | any | |
 | 04-facts | ready | 01 | 2 | any | |
 | 05-judging | ready | 03 | 3 | any | |

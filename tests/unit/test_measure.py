@@ -442,6 +442,79 @@ def test_what_a_pipeline_needs_beyond_a_question_cant_be_given(home: Path) -> No
         compare(home, {}, [])
 
 
+# --- answers ------------------------------------------------------------------------------------------------
+
+ANSWERING = {"generate": lambda query, documents=None: "an answer", "evaluate": lambda answer, contexts: {"n": 1}}
+
+
+def answering(home: Path, more: str = "") -> None:
+    """Without `reference`, so that every question can be asked."""
+    manifest = home / "projects" / "toy.toml"
+    text = manifest.read_text(encoding="utf-8").replace('reference = "reference", ', "")
+    manifest.write_text(text + more, encoding="utf-8")
+
+
+def test_an_answer_that_is_taken_over_took_no_time(home: Path) -> None:
+    """Of `open`, only n2 has the same documents as in the baseline: none. It would have been the slowest."""
+    answering(home)
+    fakes = Fakes(Timed, retrieve=retrieve, rerank=rerank, **ANSWERING)
+    done = compare(home, {"open": OPEN}, pipeline="full", fakes=fakes)
+    asked = [sent["query"] for name, sent in fakes.calls if name == "generate"]
+    assert asked == ["q1", "q2", "q3", "n1", "n2", "q1", "q2", "q3", "n1"]
+    assert [name for name, _ in fakes.calls].count("evaluate") == 10
+    assert done.rows[1].scores == {"n": Mean(1.0, 5)}
+    # Of 2, 3.5, 5 and 15.5, since the first question was cold; and of 90.5, 2, 3.5 and 5.
+    assert [row.seconds for row in done.rows] == [4.25, 4.25]
+
+
+def test_an_error_is_never_taken_over(home: Path) -> None:
+    def generate(query: str, documents: Any = None) -> Any:
+        asked.append(query)
+        if query == "q2" and asked.count("q2") == 1:
+            raise StageFailed("call", "RuntimeError", "CUDA out of memory")
+        return "an answer"
+
+    answering(home)
+    asked: list[str] = []
+    same = variant(rerank={"cut": 0.5})
+    done = compare(home, {"same": same}, pipeline="full", functions={**ANSWERING, "generate": generate})
+    assert [row.failed for row in done.rows] == [1, 0]
+    assert asked == ["q1", "q2", "q3", "n1", "n2", "q2"]
+
+
+def test_answers_that_nobody_could_judge_are_told_before_it_is_too_late(home: Path) -> None:
+    own = """
+[stages.own]
+kind = "generate"
+call = "hooks:own"
+input = { query = "query" }
+
+[pipelines.own]
+steps = ["retrieve", "own"]
+
+[pipelines.alone]
+steps = ["generate"]
+"""
+    answering(home, own)
+
+    def notes(pipeline: str, **variants: Variant) -> list[str]:
+        functions = {**ANSWERING, "own": lambda query: {"answer": "a", "context": "alpha"}}
+        done = compare(home, variants, pipeline=pipeline, functions=functions)
+        return [note for note in done.notes if "judged" in note]
+
+    def note(pipeline: str, step: str) -> str:
+        return (
+            f"the answers of {pipeline} can't be judged, since nothing says what the model was given: map documents in "
+            f"the input of {step}, or output.given"
+        )
+
+    assert notes("query") == notes("full", other=variant("query")) == []
+    assert notes("full", own=variant("own"), again=variant("own")) == [note("own", "own")]
+    assert notes("own", alone=variant("alone")) == [note("own", "own"), note("alone", "generate")]
+    edit(home / "projects" / "toy.toml", 'call = "hooks:own"', 'call = "hooks:own"\noutput = { given = "context" }')
+    assert notes("own") == []
+
+
 # --- scores -------------------------------------------------------------------------------------------------
 
 

@@ -19,7 +19,7 @@ import uuid
 from collections.abc import Iterator
 from typing import Any, Optional
 
-FIELDS = ("documents", "id", "content", "score", "metadata", "answer", "scores")
+FIELDS = ("documents", "id", "content", "score", "metadata", "answer", "scores", "given")
 RETURNS = {"retrieve": "documents", "rerank": "documents", "generate": "answer", "evaluate": "scores"}
 
 CONTENT = ("content", "page_content", "text", "chunk", "body")
@@ -239,10 +239,11 @@ def _has_scores(value: Any) -> bool:
 
 
 def detect(
-    kind: str, result: Any, given: Optional[dict[str, Optional[str]]] = None
+    kind: str, result: Any, told: Optional[dict[str, Optional[str]]] = None
 ) -> tuple[dict[str, Optional[str]], list[str]]:
-    """The mapping for a result: what is given, and the rest found by looking."""
-    mapping: dict[str, Optional[str]] = {field: (given or {}).get(field) for field in FIELDS}
+    """The mapping for a result: what the manifest tells, and the rest found by looking. But not `given`: with the
+    wrong text there, right answers would be judged as made up."""
+    mapping: dict[str, Optional[str]] = {field: (told or {}).get(field) for field in FIELDS}
     warnings: list[str] = []
     if kind == "generate" and mapping["answer"] is None:
         if isinstance(result, str):
@@ -330,6 +331,22 @@ def _documents(result: Any, mapping: dict[str, Optional[str]], warnings: list[st
     return documents
 
 
+def _given(result: Any, path: str) -> list[str]:
+    """What the model had in front of it: one text, or one for each passage. Empty if that was nothing."""
+    value = _get(result, path)
+    if isinstance(value, str):
+        return [_utf8(value)] if value else []
+    problem = "is missing" if value is _MISSING else f"is of type {type(value).__name__}"
+    if isinstance(value, (list, tuple)):
+        place = next((place for place, text in enumerate(value) if not isinstance(text, str)), None)
+        if place is None:
+            return [_utf8(text) for text in value]
+        problem = f"holds an item of type {type(value[place]).__name__}, at place {place}"
+    found = result if value is _MISSING else value
+    message = f"output.given at {path!r} {problem}, and must be a text or a list of texts: {_excerpt(found)}"
+    raise ShapeMismatch(message, "given", path, _names(found))
+
+
 def apply(kind: str, result: Any, mapping: dict[str, Optional[str]]) -> tuple[dict[str, Any], list[str]]:
     """The canonical fields as JSON-safe data."""
     warnings: list[str] = []
@@ -347,6 +364,9 @@ def apply(kind: str, result: Any, mapping: dict[str, Optional[str]]) -> tuple[di
             data["documents"] = _documents(result, mapping, warnings)
         except ShapeMismatch as problem:
             warnings.append(f"the answer's sources could not be read: {problem}")
+    given = mapping.get("given")
+    if given is not None:
+        data["given"] = _given(result, given)
     return data, warnings
 
 
