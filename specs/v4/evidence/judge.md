@@ -11,7 +11,7 @@ Two runs of ticket 10, both on 2026-12-31 with `claude-opus-5-6`, each in seven 
 | right or not as the person said, of 60 | at least 54 | 55 (82-96%) | 54 (80-95%) |
 | the trap, of 2 | at least 2 | 2 | 2 |
 
-In brackets: the 95% interval. In bold: the bar is missed. **Each run missed one, so the build stopped after the second, and the user decides.**
+In brackets: the 95% interval. In bold: the bar is missed. **Each run missed one, so the build stopped after the second.** The user accepted the judge as measured the same day, with this table and the readings below. The bar that the second run missed is about any addition; a verdict of `compare` uses the serious ones only. Lyra's note on how far to trust the judge has the second run's numbers.
 
 Without a bar:
 

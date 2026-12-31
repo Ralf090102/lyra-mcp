@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 
 from lyra.judging import Addition, Label
+from lyra.measure import WORTH
 
 REPO = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location("judge_check", REPO / "scripts" / "judge_check.py")
@@ -133,3 +134,23 @@ def test_a_number_is_planted_wherever_it_stands(seed: int) -> None:
     assert check.plant("1. Bake it.\n2. See passage 1 in 1997.", given, random.Random(seed)) is None
     year = check.plant("It was in 1998.", given, random.Random(seed))
     assert year and re.fullmatch(r"It was in 1\d{3}\.", year[0]) and year[1] != "1998"
+    most = " ".join(str(number) for number in range(10, 100) if number != 73)
+    assert check.plant("It takes 45 minutes.", most, random.Random(seed)) == ("It takes 73 minutes.", "73")
+
+
+def test_the_note_in_a_comparison_has_the_numbers_of_the_last_run() -> None:
+    file = (REPO / "specs/v4/evidence/judge.md").read_text(encoding="utf-8")
+    rows = [[cell.strip(" *") for cell in line.split("|")[1:-1]] for line in file.splitlines() if line.startswith("|")]
+    last = {row[0]: row[-1].split(" ")[0] for row in rows}
+    marked = last["serious, of 30 marked"]
+    unmarked = last["serious, of 30 that people left unmarked"]
+    planted = last["planted wrong numbers called serious, of 30"]
+    right = last["right or not as the person said, of 60"]
+    assert re.findall(r"\d+ of \d+", WORTH) == [
+        f"{marked} of 30",
+        f"{unmarked} of 30",
+        f"{planted} of 30",
+        f"{right} of 60",
+    ]
+    model = re.search(r"`claude-(\w+)-(\d)-(\d)`", file)
+    assert model and f"Claude {model[1].title()} {model[2]}.{model[3]}" in WORTH

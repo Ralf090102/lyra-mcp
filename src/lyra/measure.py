@@ -32,10 +32,10 @@ NOW = "now"  # what the baseline is called beside a saved result, which is the r
 RIGHT, MADE_UP = "right", "made_up"  # what a judge's labels say, with a verdict
 MOST_RUNS = 10  # answers to a question in a row
 STEADY = 0.9  # of the answers that are judged twice, how many should get the same label
-# TODO(ticket 10): the numbers of the final rules.
-WORTH = (
-    "how far to trust the judge: against labels made by people, Claude Opus 5.6 called 14 of 30 answers with "
-    "unsupported words seriously made up, and 2 of 30 without any"
+WORTH = (  # the last run in specs/v4/evidence/judge.md, which a test compares with this
+    "how far to trust the judge: checked against labels made by people, Claude Opus 5.6 found something serious made "
+    "up in 19 of 30 answers with unsupported words, in 5 of 30 without any, and in 30 of 30 with a wrong number put "
+    "in; it called an answer right or not as the person did in 54 of 60"
 )
 SCORES = "scores."  # before the name of a score, where it stands beside `found` and the like
 LOWER = " (lower is better)"  # after the name of such a score, where it is shown
