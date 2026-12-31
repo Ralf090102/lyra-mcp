@@ -1,43 +1,48 @@
+# Orion's search, its reranker and its answers, with the settings of its chat page.
 schema = 1
 name = "orion"
 root = "C:/path/to/Orion"
 hooks = "orion_hooks.py"
+# Searching writes nothing into Orion's data, but the embedding of each new question into its `temp` folder. To keep all of
+# it out of Orion's folder, copy its `data` folder and set:
+# env = { ORION_DATA_DIR = "C:/copy", ORION_VECTORSTORE_PERSIST_DIRECTORY = "C:/copy/chroma-data", ORION_STORAGE_TEMP_DIRECTORY = "C:/copy/temp" }
 
 [stages.retrieve]
 kind = "retrieve"
 call = "src.retrieval.retriever:OrionRetriever().query"
 input = { query = "query_text" }
-args = { k = 5, enable_reranking = false }  # the next stage reranks
+args = { k = 20, enable_reranking = false }  # as many as Orion gives its reranker; the next stage reranks
 
 [stages.rerank]
 kind = "rerank"
-call = "src.retrieval.reranker:RerankerManager().rerank_search_results"
+call = "hooks:rerank"
 input = { query = "query", documents = "search_results" }
-args = { top_k = 3 }
+args = { top_k = 5, cutoff = -3.0 }
 
-# `rerank` with a cutoff below 0, which Orion's own config refuses.
-[stages.rerank_low_cutoff]
-kind = "rerank"
-call = "hooks:rerank_with_cutoff"
-input = { query = "query", documents = "search_results" }
-args = { top_k = 3, cutoff = -3.0 }
-
-# It retrieves by itself, so it takes no documents and is no step of `query`.
+# `prompt` is `chat` for the chat page, `api` for /api/ask, or `chat_says_so`. It needs Ollama.
 [stages.generate]
 kind = "generate"
-call = "hooks:generate"
-input = { query = "query" }
+call = "hooks:answer"
+input = { query = "query", documents = "documents" }
+output = { answer = "answer", given = "given" }
+args = { prompt = "chat" }
+timeout_s = 180
 
 [pipelines.query]
 steps = ["retrieve", "rerank"]
 
-[pipelines.query_low_cutoff]
-steps = ["retrieve", "rerank_low_cutoff"]
+[pipelines.answer]
+steps = ["retrieve", "rerank", "generate"]
 
 [check]
 query = "What is Drylab 3.0 and when will it launch?"
 
-# lyra compare orion query --with wider
-[variants.wider]
-pipeline = "query_low_cutoff"
-args = { retrieve = { k = 20, enable_mmr = false } }  # more candidates, and none dropped for variety
+# lyra compare orion answer --with minus_5 --with minus_8 --with says_so
+[variants.minus_5]
+args = { rerank = { cutoff = -5.0 } }
+
+[variants.minus_8]
+args = { rerank = { cutoff = -8.0 } }
+
+[variants.says_so]
+args = { generate = { prompt = "chat_says_so" } }
