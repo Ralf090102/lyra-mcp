@@ -4,7 +4,7 @@
 
 | Ticket | Status | Depends on | Wave | Account | Evidence |
 |---|---|---|---|---|---|
-| 01-small-fixes | ready | none | 1 | any | |
+| 01-small-fixes | done | none | 1 | any | Each of the five failed first on 0.3.0's code, the exit code among them (`overlap worse` and exit 0). Whole suite green here (1,410 tests), the worker tests on Python 3.9 and 3.12 too. All 19 deliberate breaks noticed, two of them after a test was added. inline · opus · 0 rounds · pass · 0 conflicts |
 | 02-what-the-model-was-given | ready | 01 | 2 | any | |
 | 03-kept-answers | ready | none | 1 | any | |
 | 04-facts | ready | 01 | 2 | any | |

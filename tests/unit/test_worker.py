@@ -904,3 +904,10 @@ def test_a_target_may_patch_json(start: Start) -> None:
     worker = start()
     for query in ("one", "two"):
         assert contents(worker.good("call", "patched_json:search", input={"query": query})) == [query]
+
+
+def test_a_yes_or_no_arrives_as_a_number(start: Start) -> None:
+    worker = start()
+    for answer, correct in (("right", 1), ("another", 0)):
+        scores = worker.good("call", "results:judged", kind="evaluate", input={"answer": answer})["scores"]
+        assert scores == {"correct": correct, "clear": None} and type(scores["correct"]) is int

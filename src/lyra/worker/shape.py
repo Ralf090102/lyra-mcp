@@ -222,15 +222,20 @@ def _find_documents(
 
 
 def _numbers(value: Any) -> dict[str, Any]:
-    """The number and null fields of a dict or object."""
+    """The number, yes/no and null fields of a dict or object. Yes is 1, no is 0."""
     if isinstance(value, (list, tuple, str)) or value is None:
         return {}
     fields = {name: _plain_number(_one(value, name)) for name in _names(value)}
+    fields = {name: int(number) if isinstance(number, bool) else number for name, number in fields.items()}
     return {name: number for name, number in fields.items() if number is None or _is_number(number)}
 
 
 def _has_scores(value: Any) -> bool:
-    return any(number is not None for number in _numbers(value).values())
+    """Not if it has nothing but flags, and numbers a level below: then `ok` stands beside the scores."""
+    present = [name for name, number in _numbers(value).items() if number is not None]
+    if any(not isinstance(_plain_number(_one(value, name)), bool) for name in present):
+        return True
+    return bool(present) and not any(_numbers(_one(value, name)) for name in _names(value) if name not in present)
 
 
 def detect(

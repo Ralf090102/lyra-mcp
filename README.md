@@ -306,6 +306,7 @@ One TOML file per project, `~/.lyra/projects/<name>.toml`. A running server sees
 | `timeout_s` | How long a call may run. Default 60. |
 | `cold_timeout_s` | The same for the first call, which loads the models. Default 300. |
 | `output` | Where the fields are in the result, for those that Lyra gets wrong. |
+| `lower_is_better` | Only with `evaluate`: its scores of which less is better, `["error_rate"]`. `lyra compare` turns its verdicts around for them. |
 
 What each kind takes and returns; the inputs in brackets are optional:
 

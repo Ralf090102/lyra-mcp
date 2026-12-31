@@ -40,6 +40,7 @@ class Stage(BaseModel):
     timeout_s: Seconds = 60
     cold_timeout_s: Seconds = 300
     output: Mapping = Field(default_factory=Mapping)
+    lower_is_better: list[str] = Field(default_factory=list)  # of its scores
 
     @property
     def uses_hooks(self) -> bool:
@@ -202,10 +203,21 @@ class _Reader:
             for argument in data.get("args", {}) if isinstance(data.get("args"), dict) else {}:
                 if argument in targets:
                     self.say(f"{key}.args.{argument}", "already filled by `input`")
+        self.lower_is_better(f"{key}.lower_is_better", data)
         read = {**data, "name": name}
         if isinstance(data.get("args"), dict):
             read["args"] = to_json_safe(data["args"])
         return self.parse(Stage, read, key)
+
+    def lower_is_better(self, key: str, data: dict[str, Any]) -> None:
+        names = data.get("lower_is_better")
+        if names is not None and data.get("kind") in KIND_INPUTS and data["kind"] != "evaluate":
+            self.say(key, "only an evaluate stage has scores")
+        elif names == []:
+            self.say(key, "names no score")
+        elif isinstance(names, list):
+            for name in dict.fromkeys(name for name in names if isinstance(name, str) and names.count(name) > 1):
+                self.say(key, f"{name!r} is listed twice")
 
     def location(self, file: _File, needed: bool) -> tuple[Path | None, Path | None, Path | None]:
         """root, python and hooks. Checked only when some stage runs Python."""

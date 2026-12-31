@@ -12,11 +12,10 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from lyra.engine import PipelineRun, ProjectStatus, StageRun, StageView
 from lyra.lock import LockStatus
-from lyra.measure import SCORES, Case, Comparison, Difference, Row, Share
+from lyra.measure import LOWER, SCORES, Case, Comparison, Difference, Row, Share
 from lyra.models import Document, StageKind
 from lyra.questions import QuestionError, questions_path, read_questions
 from lyra.runtime.connector import State
-
 
 ARG_CHARS = 200  # of a text in `args`; the rest is cut
 QUERY_CHARS = 100  # of a question in a list
@@ -273,7 +272,9 @@ class RowInfo(_Model):
     )
     documents: float | None = Field(default=None, exclude_if=_unset, description="per question")
     characters: int | None = Field(default=None, exclude_if=_unset, description="in them: what an answer has to read")
-    scores: dict[str, float] = Field(default={}, exclude_if=_empty, description="the means; higher is read as better")
+    scores: dict[str, float] = Field(
+        default={}, exclude_if=_empty, description="the means; higher is read as better unless it says otherwise"
+    )
     scored: dict[str, int] = Field(
         default={}, exclude_if=_empty, description="how many questions have a score that not all of them have"
     )
@@ -292,8 +293,11 @@ class RowInfo(_Model):
     notes: list[str] = Field(default=[], exclude_if=_empty)
 
     @classmethod
-    def of(cls, row: Row, first: Row, missed: Sequence[Case], listed: int, chars: int) -> RowInfo:
+    def of(
+        cls, row: Row, first: Row, missed: Sequence[Case], lower_is_better: Sequence[str], listed: int, chars: int
+    ) -> RowInfo:
         lists = {"won": row.won, "lost": row.lost, "missed": missed}
+        called = {name: name + LOWER * (name in lower_is_better) for name in row.scores}
         return cls(
             name=row.name,
             pipeline=row.pipeline if row.pipeline != first.pipeline else None,
@@ -304,12 +308,15 @@ class RowInfo(_Model):
             rank=_short(row.rank),
             documents=_short(row.documents),
             characters=None if row.characters is None else round(row.characters),
-            scores={name: _short(mean.value) for name, mean in row.scores.items()},
-            scored={name: mean.of for name, mean in row.scores.items() if mean.of < len(row.results)},
+            scores={called[name]: _short(mean.value) for name, mean in row.scores.items()},
+            scored={called[name]: mean.of for name, mean in row.scores.items() if mean.of < len(row.results)},
             seconds=_short(row.seconds),
             failed=row.failed,
             error=_cut(row.error, max(chars, 2 * QUERY_CHARS)) if row.error else None,  # it begins with the question
-            verdicts={name.removeprefix(SCORES): _verdict(name, one) for name, one in row.against.items()},
+            verdicts={
+                called[name.removeprefix(SCORES)] if name.startswith(SCORES) else name: _verdict(name, one)
+                for name, one in row.against.items()
+            },
             won=[_cut(case.query, QUERY_CHARS) for case in row.won[:listed]],
             lost=_by_reason(row.lost[:listed]),
             missed=_by_reason(missed[:listed]),
@@ -344,7 +351,14 @@ class Compared(_Model):
                 questions=done.answerable + done.unanswerable,
                 without_an_answer=done.unanswerable,
                 rows=[
-                    RowInfo.of(row, first, row.missed if alone and row is done.baseline else [], listed, chars)
+                    RowInfo.of(
+                        row,
+                        first,
+                        row.missed if alone and row is done.baseline else [],
+                        done.lower_is_better,
+                        listed,
+                        chars,
+                    )
                     for row in done.rows
                 ],
                 unfinished=done.unfinished,

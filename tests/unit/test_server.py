@@ -14,7 +14,7 @@ from lyra.engine import StageRun
 from lyra.errors import StageFailed
 from lyra.manifest import Variant
 from lyra.mcp_models import Compared, DocumentText, StageResult
-from lyra.measure import Comparison, Mean
+from lyra.measure import Comparison, Difference, Mean
 from lyra.models import Document, StageOutput
 from lyra.questions import Question
 from tests.unit import test_measure
@@ -157,3 +157,17 @@ def test_a_row_with_another_pipeline_scores_of_some_and_one_unfinished(tmp_path:
     assert "pipeline" not in first and "scores" not in first and "missed" not in first
     assert second["pipeline"] == "full" and second["scores"] == {"overlap": 0.4381, "length": 1235}
     assert second["scored"] == {"overlap": 7}
+
+
+def test_a_score_of_which_lower_is_better_is_marked(tmp_path: Path) -> None:
+    done = hundred(test_measure.make_home(tmp_path), {"wide": range(4)})
+    baseline, wide = done.rows
+    wide = replace(
+        wide,
+        scores={"errors": Mean(0.1, 100), "exact": Mean(0.5, 100)},
+        against={"scores.errors": Difference(-0.3, 100, 90, 0, 0.001, "better")},
+    )
+    result = Compared.of(replace(done, rows=[baseline, wide], lower_is_better=["errors"]))
+    row = result.rows[1].model_dump()
+    assert row["scores"] == {"errors (lower is better)": 0.1, "exact": 0.5}
+    assert row["verdicts"] == {"errors (lower is better)": "better: -0.3, p = 0.001"}

@@ -275,9 +275,28 @@ class RagasResult:
 
 def test_scores_are_the_same_from_an_object_and_a_dict() -> None:
     result = RagasResult("q", None, 0.697, 0.697)
-    expected = {"scores": {"faithfulness": None, "answer_similarity": 0.697, "overall_score": 0.697}}
+    expected = {"scores": {"faithfulness": None, "answer_similarity": 0.697, "overall_score": 0.697, "passed": 1}}
     assert read("evaluate", result) == read("evaluate", asdict(result)) == expected
     assert read("evaluate", {"scores": {"hit": 1}, "elapsed": 2.5}) == {"scores": {"hit": 1}}
+
+
+def test_yes_and_no_are_scores() -> None:
+    assert read("evaluate", {"correct": True, "cited": False, "clear": None, "judge": "x"}) == {
+        "scores": {"correct": 1, "cited": 0, "clear": None}
+    }
+    numpy_like = SimpleNamespace(item=lambda: True)
+    assert read("evaluate", {"correct": numpy_like}) == {"scores": {"correct": 1}}
+    assert read("evaluate", {"scores": {"correct": False}}) == {"scores": {"correct": 0}}
+    data, _ = apply("evaluate", {"deep": {"correct": True}}, {"scores": "deep"})
+    assert data == {"scores": {"correct": 1}}
+
+
+def test_a_flag_beside_the_numbers_isnt_taken_for_the_score() -> None:
+    """`ok` alone would hide that the real ones are a level below, which `output.scores` has to say."""
+    for result in ({"ok": True, "metrics": {"exact": 0.5}}, {"ok": True, "metrics": SimpleNamespace(exact=0.5)}):
+        with pytest.raises(ShapeMismatch, match="no scores found"):
+            read("evaluate", result)
+    assert read("evaluate", {"ok": True, "metrics": {"judge": "x"}}) == {"scores": {"ok": 1}}
 
 
 def test_json_safe_never_raises_and_always_dumps() -> None:

@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 from lyra.questions import read_questions
-from tests.integration.test_measure_toy import SET
+from tests.integration.test_measure_toy import CAT, SET
 from tests.toy import TOY_ROOT, events, make_home
 from tests.unit.test_cli import INTERRUPT, LYRA, edit, environment, lyra, start
 from tests.unit.test_process import exists, wait_for
@@ -181,6 +181,58 @@ def test_scores_that_get_clearly_worse_fail(home: Path) -> None:
     edit(source(home, "answer.py"), ("I don't know.", "No idea."))
     worse = lyra(home, "compare", "toy", "judge", "--against", "before")
     assert worse.returncode == 1 and re.search(r"overlap +worse +p = 0\.002", worse.stdout), worse.stdout
+
+
+def test_scores_count_beside_documents_too(home: Path) -> None:
+    """With the same documents, a worse or a missing score has to end with 1 as well."""
+    judged = [(f"Do cats purr or do dogs bark? {n}", (CAT,), "Dogs bark at strangers") for n in range(10)]
+    ask(home, judged)
+    assert lyra(home, "compare", "toy", "full", "--save", "before").returncode == 0
+    same = lyra(home, "compare", "toy", "full", "--against", "before")
+    assert same.returncode == 0, same.stdout
+    answers = source(home, "answer.py")
+    original = answers.read_text(encoding="utf-8")
+    edit(answers, ("answer = passages[0] if", 'answer = "No idea." if'))
+    worse = lyra(home, "compare", "toy", "full", "--against", "before")
+    assert re.search(r"found +can't tell +0 won, 0 lost", worse.stdout), worse.stdout
+    assert re.search(r"overlap +worse", worse.stdout) and worse.returncode == 1, worse.stdout
+    answers.write_text(original, encoding="utf-8")
+    edit(answers, ('"overlap": len', '"overlap": None if once() else len'))
+    edit(
+        answers,
+        ("def evaluate(", "def once(seen=[]):\n    seen.append(1)\n    return len(seen) == 1\n\n\ndef evaluate("),
+    )
+    gone = lyra(home, "compare", "toy", "full", "--against", "before")
+    assert "overlap: 1 question is left out" in gone.stdout and gone.returncode == 1, gone.stdout
+    assert lyra(home, "compare", "toy", "full", "--against", "before", "--allow-lost", "1").returncode == 0
+
+
+def test_a_right_document_further_down_is_no_failure(home: Path) -> None:
+    ask(home, [(f"Do cats purr or do dogs bark? {n}", (CAT,), "x") for n in range(10)])
+    shorter_first = 'key=lambda result: len(result["content"]))'
+    edit(source(home), (shorter_first, 'key=lambda result: -len(result["content"]))'))
+    assert lyra(home, "compare", "toy", "query", "--save", "before").returncode == 0
+    edit(source(home), ('key=lambda result: -len(result["content"]))', shorter_first))
+    done = lyra(home, "compare", "toy", "query", "--against", "before")
+    assert re.search(r"rank +worse", done.stdout) and done.returncode == 0, done.stdout
+
+
+def test_a_variant_that_changes_nothing_and_a_score_of_which_lower_is_better(home: Path) -> None:
+    manifest = home / "projects" / "toy.toml"
+    edit(manifest, ("args = { retrieve = { k = 1 }, rerank = { top_k = 1 } }", "args = { retrieve = { k = 3 } }"))
+    same = lyra(home, "compare", "toy", "query", "--with", "wide")
+    assert "it gave the same result as baseline for all 12 questions" in same.stdout, same.stdout
+    assert lyra(home, "compare", "toy", "query", "--save", "old").returncode == 0
+    assert "the same result" not in lyra(home, "compare", "toy", "query", "--against", "old").stdout
+    edit(
+        manifest, ('call = "toy.answer:evaluate"', 'call = "toy.answer:evaluate"\nlower_is_better = ["context_chars"]')
+    )
+    edit(manifest, ("args = { retrieve = { k = 3 } }", "args = { rerank = { top_k = 1 } }"))
+    done = lyra(home, "compare", "toy", "full", "--with", "wide")
+    head, *_ = done.stdout.splitlines()[2:]
+    assert "  overlap  context_chars (lower is better)  seconds" in head, done.stdout
+    assert re.search(r"\n  context_chars \(lower is better\) +(better|can't tell) ", done.stdout), done.stdout
+    assert json.loads(lyra(home, "compare", "toy", "full", "--json").stdout)["lower_is_better"] == ["context_chars"]
 
 
 def test_a_score_that_is_gone_fails(home: Path) -> None:

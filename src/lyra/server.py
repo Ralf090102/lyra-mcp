@@ -197,8 +197,8 @@ def build(engine: Engine) -> MCPServer:
         can't be told. Without variants: how good it is now, and which questions it misses.
 
         One question is an anecdote, so run this before you call a setting better. Put every variant you consider into
-        one call: calling again and again finds a "better" by chance. Report each verdict as it is, `can't tell`
-        included.
+        one call: calling again and again finds a "better" by chance. p is already corrected for the number of variants
+        in the call. Report each verdict as it is, `can't tell` included.
 
         It takes the time of one run per question and row, and has the project to itself meanwhile.
         """

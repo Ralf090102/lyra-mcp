@@ -25,8 +25,10 @@ from lyra.stats import SIGNIFICANT, holm, interval, paired_p, wins_needed
 BASELINE = "baseline"
 BEFORE, NOW = "before", "now"  # a saved result, and what the baseline is called beside it
 SCORES = "scores."  # before the name of a score, where it stands beside `found` and the like
+LOWER = " (lower is better)"  # after the name of such a score, where it is shown
 MANY_WARNINGS = 10  # different ones; a target can put a number into each
 MUCH_MORE = 2  # times the text that an answer has to read
+FEW = 5  # questions, below which the same result says little
 NAMED = 5  # questions in a note
 SHOWN = 100  # characters of each
 
@@ -63,7 +65,7 @@ class Case:
 class Difference:
     """One measure of a row against the first row, over the questions that both have."""
 
-    change: float  # the mean of the differences; more is better
+    change: float  # the mean of the differences; more is better, unless it is a score of which lower is
     pairs: int
     won: int
     lost: int
@@ -116,6 +118,7 @@ class Comparison:
     unfinished: list[str]  # rows that the time or a stop left incomplete
     never_found: list[str]  # questions without a right document after any step of any row
     notes: list[str]
+    lower_is_better: list[str] = field(default_factory=list)  # scores
 
     @property
     def baseline(self) -> Row:
@@ -181,6 +184,12 @@ def measure(
     never_found = _never_found(rows, asked)
     notes += _about_the_set(rows, asked, never_found)
     notes += _each_once([warning for one in running for warning in one.warnings])
+    lower, more = _lower_is_better(plans, rows)
+    notes += more
+    judged = _judged(rows[0], rows[1:], asked, len(variants) + (before is not None), lower)
+    if before is None:
+        answering = {name for name, plan in plans.items() if any(stage.kind == "generate" for stage in plan.steps)}
+        judged = [row if row.name in answering else _unchanged(rows[0], row) for row in judged]
     return Comparison(
         project=project,
         pipeline=running[0].plan.pipeline,
@@ -190,10 +199,11 @@ def measure(
         answerable=sum(question.answerable for question in asked),
         unanswerable=sum(not question.answerable for question in asked),
         skipped=len(questions) - len(asked),
-        rows=[rows[0], *_judged(rows[0], rows[1:], asked, len(variants) + (before is not None))],
+        rows=[rows[0], *judged],
         unfinished=unfinished,
         never_found=never_found,
         notes=notes,
+        lower_is_better=lower,
     )
 
 
@@ -220,6 +230,15 @@ def _only_pipeline(manifest: Manifest) -> str:
             f"{manifest.name} has no pipeline with a retrieve or rerank step. There are: {names}. Name one"
         )
     raise InputError(f"{manifest.name} needs a pipeline to compare, and there are none in its manifest")
+
+
+def _lower_is_better(plans: Mapping[str, Plan], rows: Sequence[Row]) -> tuple[list[str], list[str]]:
+    """The scores of which lower is better, and a note about names that no result has."""
+    named = dict.fromkeys(name for plan in plans.values() for stage in plan.steps for name in stage.lower_is_better)
+    had = {name for row in rows for result in row.results.values() for name in result.scores}
+    missing = [f"`{name}`" for name in named if name not in had]
+    notes = [f"`lower_is_better` names {', '.join(missing)}, and no result has such a score"] if missing else []
+    return [name for name in named if name in had], notes
 
 
 def _finds(kind: str) -> bool:
@@ -413,7 +432,8 @@ def _saved_row(before: Saved, questions: list[Question]) -> Row:
 
 
 def _values(results: dict[str, Result], questions: Iterable[Question]) -> dict[str, dict[str, float]]:
-    """By measure, the value of each question that has one, by its key. More is better."""
+    """By measure, the value of each question that has one, by its key. More is better, unless it is a score of which
+    lower is."""
     values: dict[str, dict[str, float]] = {"found": {}, "silent": {}, "rank": {}}
     for question in questions:
         result = results.get(question.key)
@@ -458,7 +478,9 @@ def _missed(question: Question, result: Result) -> Case | None:
 # --- against the first row ----------------------------------------------------------------------------------
 
 
-def _judged(first: Row, others: list[Row], questions: list[Question], tests: int) -> list[Row]:
+def _judged(
+    first: Row, others: list[Row], questions: list[Question], tests: int, lower_is_better: Sequence[str]
+) -> list[Row]:
     """The other rows with their verdicts. `tests` is how many were asked for, those that failed included."""
     base = _values(first.results, questions)
     values = {row.name: _values(row.results, questions) for row in others}
@@ -471,14 +493,16 @@ def _judged(first: Row, others: list[Row], questions: list[Question], tests: int
         }
         ps = holm([paired_p(one) for one in differences.values()], tests) if differences else []
         for (name, one), p in zip(differences.items(), ps, strict=True):
-            against[name][measured] = _difference(one, p)
+            lower = measured.removeprefix(SCORES) in lower_is_better and measured.startswith(SCORES)
+            against[name][measured] = _difference(one, p, lower)
     return [_against(first, row, against[row.name], questions, tests) for row in others]
 
 
-def _difference(differences: list[float], p: float) -> Difference:
+def _difference(differences: list[float], p: float, lower_is_better: bool) -> Difference:
     change = fmean(differences) if differences else 0.0
-    verdict: Verdict = "can't tell" if p > SIGNIFICANT else "better" if change > 0 else "worse"
-    won, lost = sum(one > 0 for one in differences), sum(one < 0 for one in differences)
+    verdict: Verdict = "can't tell" if p > SIGNIFICANT else "better" if (change > 0) != lower_is_better else "worse"
+    more, less = sum(one > 0 for one in differences), sum(one < 0 for one in differences)
+    won, lost = (less, more) if lower_is_better else (more, less)
     return Difference(change, len(differences), won, lost, p, verdict)
 
 
@@ -573,6 +597,20 @@ def _too_few(against: dict[str, Difference], tests: int) -> list[str]:
             )
             notes.append(f"{measured}: {_questions(changed)} changed, {how}; it takes {needed} for a verdict{only}")
     return notes
+
+
+def _unchanged(first: Row, row: Row) -> Row:
+    """With a note if the setting made no difference at all, which is most likely a mistake."""
+
+    def seen(result: Result) -> Any:  # a step may have another name
+        return list(result.ranks.values()), result.documents, result.characters, result.scores
+
+    if len(row.results) < FEW or row.results.keys() != first.results.keys():
+        return row  # with other keys, one of them failed where the other didn't
+    if any(seen(first.results[key]) != seen(result) for key, result in row.results.items()):
+        return row
+    same = f"it gave the same result as {first.name} for all {len(row.results)} questions"
+    return replace(row, notes=[*row.notes, f"{same}. Its settings may be the project's own by now"])
 
 
 def _left_out(first: Row, row: Row, against: dict[str, Difference], questions: list[Question]) -> list[str]:

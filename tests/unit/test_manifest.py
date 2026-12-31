@@ -36,6 +36,14 @@ input = { query = "query_text" }
 """
 
 
+EVALUATE = """
+[stages.evaluate]
+kind = "evaluate"
+call = "toy.answer:evaluate"
+input = { answer = "answer" }
+"""
+
+
 def test_a_full_manifest_loads_with_its_defaults(tmp_path: Path) -> None:
     manifest = load_manifest(make_home(tmp_path) / "projects" / "toy.toml")
     stage = manifest.stages["retrieve"]
@@ -98,6 +106,10 @@ steps = ["a", "nope", "a"]
         (RETRIEVE + "[pipelines.p]\nsteps = []\n", "pipelines.p.steps"),
         ("", "stages"),
         (RETRIEVE + 'output = { document = "0" }\n', "document"),
+        (RETRIEVE + 'lower_is_better = ["errors"]\n', "retrieve.lower_is_better: only an evaluate stage has scores"),
+        (EVALUATE + "lower_is_better = []\n", "evaluate.lower_is_better: names no score"),
+        (EVALUATE + 'lower_is_better = ["a", "b", "a"]\n', "evaluate.lower_is_better: 'a' is listed twice"),
+        (EVALUATE + 'lower_is_better = "errors"\n', "evaluate.lower_is_better: Input should be a valid list"),
         (RETRIEVE.replace('kind = "retrieve"', 'kind = "rerank"').replace("}", ', documents = "query_text" }'), "both"),
     ],
 )

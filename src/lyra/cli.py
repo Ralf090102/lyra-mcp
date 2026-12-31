@@ -17,7 +17,7 @@ import sys
 import textwrap
 import threading
 from collections import Counter
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -481,13 +481,12 @@ def _outcome(done: Comparison, allowed: int) -> int:
     had = had or [SCORES + name for name in before.scores]
     if not had or not all(name in now.against and now.against[name].pairs for name in had):
         return FAILED  # nothing was judged, which is no pass
-    if "found" in now.against or "silent" in now.against:
-        return FAILED if len(now.lost) > allowed else OK
     lost = 0  # questions without a score that they had
     for key, then in before.results.items():
         scores = now.results[key].scores
         lost += any(score is not None and scores.get(name) is None for name, score in then.scores.items())
-    return FAILED if lost > allowed or any(one.verdict == "worse" for one in now.against.values()) else OK
+    worse = any(one.verdict == "worse" for name, one in now.against.items() if name.startswith(SCORES))
+    return FAILED if worse or max(len(now.lost), lost) > allowed else OK
 
 
 def _report(done: Comparison, missed: bool) -> Iterator[str]:
@@ -500,12 +499,12 @@ def _report(done: Comparison, missed: bool) -> Iterator[str]:
     if done.against:
         yield f"before: the saved result {done.against}"
     yield ""
-    yield from _table(done.rows)
+    yield from _table(done.rows, done.lower_is_better)
     for row in others:
         yield f"\n{row.name} against {first.name}"
         if not row.results:
             yield "  it failed at the first question"
-        yield from _verdicts(row)
+        yield from _verdicts(row, done.lower_is_better)
         if row.won or row.lost:
             yield ""
         yield from _listed("  won   ", row.won)
@@ -525,7 +524,9 @@ def _report(done: Comparison, missed: bool) -> Iterator[str]:
     yield from (f"  {note}" for note in notes)
 
 
-def _table(rows: list[Row]) -> Iterator[str]:
+def _table(rows: list[Row], lower_is_better: Collection[str]) -> Iterator[str]:
+    from lyra.measure import LOWER
+
     def share(share: Any) -> str:
         return f"{share.count} of {share.of}" if share else "-"
 
@@ -552,7 +553,10 @@ def _table(rows: list[Row]) -> Iterator[str]:
             for row, mean in zip(rows, means, strict=True)
         ]
         columns.append(
-            (name, [_number(mean.value if mean else None, 3) + of for mean, of in zip(means, some, strict=True)])
+            (
+                name + LOWER * (name in lower_is_better),
+                [_number(mean.value if mean else None, 3) + of for mean, of in zip(means, some, strict=True)],
+            )
         )
     columns.append(("seconds", [_number(row.seconds, 2) for row in rows]))
     if any(row.failed for row in rows):
@@ -572,13 +576,14 @@ def _number(value: float | None, digits: int) -> str:
     return f"{value:.0f}" if "e+" in text else text
 
 
-def _verdicts(row: Row) -> Iterator[str]:
-    from lyra.measure import SCORES
+def _verdicts(row: Row, lower_is_better: Collection[str]) -> Iterator[str]:
+    from lyra.measure import LOWER, SCORES
 
     lines = []
     for measured, one in row.against.items():
         counts = f"{one.won} won, {one.lost} lost" if measured in ("found", "silent") else ""
-        lines.append((measured.removeprefix(SCORES), one.verdict, counts, _p(one.p)))
+        name = measured.removeprefix(SCORES)
+        lines.append((name + LOWER * (measured != name and name in lower_is_better), one.verdict, counts, _p(one.p)))
     widths = [max(map(len, column)) for column in zip(*lines, strict=True)]
     for line in lines:
         yield "  " + "  ".join(cell.ljust(width) for cell, width in zip(line, widths, strict=True)).rstrip()

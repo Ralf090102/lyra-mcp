@@ -229,8 +229,32 @@ def at(k: int) -> Variant:
 
 def test_a_variant_equal_to_the_baseline(home: Path) -> None:
     row = rows(compare(home, {"same": variant(retrieve={"k": 2})}))["same"]
-    assert (row.won, row.lost, row.notes) == ([], [], [])
+    same = "it gave the same result as baseline for all 5 questions. Its settings may be the project's own by now"
+    assert (row.won, row.lost, row.notes) == ([], [], [same])
     assert {(one.p, one.verdict, one.change) for one in row.against.values()} == {(1.0, "can't tell", 0.0)}
+
+
+def test_only_a_variant_that_changes_nothing_at_all_is_said_to(home: Path) -> None:
+    """`at(3)` finds the same in the first five questions, and in the sixth only more text."""
+
+    def longer(query_text: str, k: int = 2) -> Any:
+        return [{"id": "a", "content": "alpha " + query_text[1:] + "." * (k == 3 and query_text == "q5")}]
+
+    target = {"retrieve": longer, "rerank": lambda query, search_results: search_results}
+    for asked, told in ((4, False), (5, True), (6, False)):
+        row = rows(compare(home, {"v": at(3)}, questions(asked), functions=target))["v"]
+        assert any("the same result" in note for note in row.notes) == told, asked
+    # Under another name the step is another one, and the result is still the same.
+    more = '[stages.again]\nkind = "rerank"\ncall = "toy.search:Reranker().rerank"\n'
+    more += (
+        'input = { query = "query", documents = "search_results" }\n[pipelines.other]\nsteps = ["retrieve", "again"]\n'
+    )
+    manifest = home / "projects" / "toy.toml"
+    manifest.write_text(manifest.read_text("utf-8") + more, "utf-8")
+    row = rows(compare(home, {"v": variant("other")}, questions(5), functions={**target, "again": target["rerank"]}))[
+        "v"
+    ]
+    assert any("the same result" in note for note in row.notes)
 
 
 def test_a_verdict_needs_enough_changed_questions(home: Path) -> None:
@@ -452,6 +476,35 @@ def test_scores_are_compared_too(home: Path) -> None:
     assert loud.against["scores.same"].verdict == "can't tell"
     # The generator returns previews of its sources, which never count as what was found.
     assert loud.found and loud.found.count == 10 and loud.found_after == {"retrieve": 10, "rerank": 10}
+
+
+def test_an_answer_may_differ_where_all_numbers_are_the_same(home: Path) -> None:
+    target = judge(lambda n, style: {"exact": 0.5})
+    loud = compare(home, {"loud": LOUD}, with_references(5), pipeline="full", functions=target).rows[1]
+    assert loud.notes == []
+
+
+def test_a_score_of_which_lower_is_better(home: Path) -> None:
+    def values(n: int, style: str) -> dict[str, Any]:
+        return {"errors": 0.1 if style == "loud" else 0.4, "exact": 0.5}
+
+    def loud(more: str) -> tuple[Comparison, Row]:
+        manifest = home / "projects" / "toy.toml"
+        manifest.write_text(plain.replace('kind = "evaluate"\n', f'kind = "evaluate"\n{more}'), "utf-8")
+        done = compare(home, {"loud": LOUD}, with_references(10), pipeline="full", functions=judge(values))
+        return done, done.rows[1]
+
+    plain = (home / "projects" / "toy.toml").read_text(encoding="utf-8")
+    as_it_is, turned = loud(""), loud('lower_is_better = ["errors", "typo"]\n')
+    for (done, row), verdict, won, lost in ((as_it_is, "worse", 0, 10), (turned, "better", 10, 0)):
+        one = row.against["scores.errors"]
+        assert (one.verdict, one.won, one.lost) == (verdict, won, lost)
+        assert one.change == pytest.approx(-0.3) and one.p == pytest.approx(2 / 2**10)
+        assert row.scores["errors"] == Mean(pytest.approx(0.1), 10) and done.rows[0].scores["errors"].value == 0.4
+        assert row.against["scores.exact"].verdict == "can't tell"
+    assert (as_it_is[0].lower_is_better, turned[0].lower_is_better) == ([], ["errors"])
+    assert not any("lower_is_better" in note for note in as_it_is[0].notes)
+    assert "`lower_is_better` names `typo`, and no result has such a score" in turned[0].notes
 
 
 def test_a_score_that_is_missing_now_and_then(home: Path) -> None:
