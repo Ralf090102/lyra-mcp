@@ -39,20 +39,22 @@ Ask a project's own questions under several settings, and be told under which on
 - **Claude judges, and isn't told which setting an answer comes from** (user). Beat: `gemma2:9b`, which flagged 8 of 9 answers that rightly said "it isn't there", and a paid API.
 - **Made up means a serious addition:** one that could change what somebody does or believes about the thing they asked (user). Small ones are counted and never decide. Beat: counting every addition, which made up half of the flags among answers that were fine.
 - **Right is checked against the question's quote** (user), and additions against what the model was given. So an answer can be right and made up at once: the model knew it, and the documents it got didn't say it.
-- **The judge names the added words, and Lyra looks for them in the answer.** A label without evidence isn't taken.
+- **The judge names the words, and Lyra looks for them in the answer** (user): for each addition, for `right` and for `not_there`. Only `wrong` can't be shown by words.
+- **A judge's labels don't move to another run; the user's do.** The answers of a saved result are judged again among the new ones, not marked as old. Beat: keeping their labels, which saves half of the judging, but a judge that is a little stricter than the last one then makes every change look worse.
 - **Verdicts on the answers for right and made up only** (user). Each further measure has its own chance of a false one.
 - **No verdict on the answers until all are judged.** Otherwise a judge that stops when the result looks good would decide.
 - **One answer per question by default** (user). With several, a question still counts once, by its mean.
 - **An answer isn't asked for again if nothing that its stage gets has changed.** It is taken over from the baseline. Beat: asking anyway, which adds chance and time.
 - **Kept answers hold texts**, unlike v3's saved results, which still don't. They lie in `~/.lyra/answers` only.
-- **Asking the same again goes on, or shows what is there** (user). A new start takes `fresh`.
+- **Asking the same again goes on** (user). If nothing is left to ask, the kept run is shown, and a line above the table says so and from when it is. A new start takes `--fresh`.
+- **Asking always starts the target anew,** so that no answer of old code is kept as one of the new.
 - **One in ten answers is judged twice** without saying so (user), and an agreement under 90% is told.
 - **The user's label counts more than Claude's** (user), and is marked as theirs.
 
 ## Outside checks
-- **The judge (10):** 60 answers that people labelled, none of them used to write the rules.
-- **Statistics (06):** 2,000 comparisons of a setting that changes nothing, with answers as uneven as in the experiment, give a verdict in at most 5% for each measure.
-- **What the model was given (11):** for all 108 questions, the text in the hook equals the text that Orion's own generator sends to its model.
+- **The judge (10):** 120 answers that people labelled and 30 with a planted mistake, none of them used to write the rules.
+- **Statistics (06):** 2,000 comparisons of a setting that changes nothing, with answers as uneven as in the experiment, give a verdict in at most 5% for each measure. A second simulation shows that counting each answer as a question would fail this.
+- **What the model was given (11):** for all 108 questions, the text in the hook equals the text that Orion's own generator sends to its model, and what the judge gets is all of it but the instructions and the question.
 - **Use (13):** a new Claude session, asked whether a setting gives better answers, runs the comparison, judges, and claims no more than the verdict says. The user reads the page and says whether they agree.
 
 ## Terms

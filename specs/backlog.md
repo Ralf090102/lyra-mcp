@@ -2,6 +2,7 @@
 
 ## Deferred from v4
 - **Taking the first row's answers into another comparison.** Two comparisons of the same project ask the project as it is twice. Why: a run is taken up only if everything is the same, which is simple to explain; build it if the time hurts.
+- Tests that count a repeated comparison: asking many comparisons until one says `better` is told in the docs, and Lyra doesn't count them. Why: it would need a history.
 - Several questions at the same time. Why: a local model gains a third at best, and a target would have to be safe for it.
 - A judge of Lyra's own, local or paid. Why: `gemma2:9b` punished 8 of 9 answers that rightly said "it isn't there"; look again when a small model does better on the check of ticket 10.
 - Judging in the terminal, by hand. Why: the page and Claude cover it.
