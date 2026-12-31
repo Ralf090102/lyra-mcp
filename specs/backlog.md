@@ -1,5 +1,11 @@
 # Backlog
 
+## Found in the user's trial of v3 (2026-12-31)
+- **Measuring answers.** Whether a looser cutoff is worth it depends on what the model does with a weak passage, and `compare` stops at the passages. It takes three things: a variant that reaches the retrieval inside a `generate` stage; several runs per question, since the same question got different answers; and a check of whether an answer declines, is right, or adds something that no passage says. Orion's next version waits for this. It takes in two points deferred from v3 below: judging answers, and repeated runs.
+- **A note when a variant changed nothing.** If every question has the same ranks, documents and characters as under the baseline, `compare` should say so, and that the variant may equal the project's own settings. Now it shows two equal rows without a note.
+- **Say in the description of the tool `compare` that p is corrected** for the number of variants. Only the output schema says it, and Claude discounted a verdict a second time.
+- **`examples/orion/`, `scripts/oracle.py` and the live tests** still have Orion's settings from before 2026-12-28: `k = 5`, and `wider` with its hook, which equals Orion's defaults now. For the owner's account, since the live tests have to pass.
+
 ## Deferred from v3
 - Questions that need several passages, and nDCG. Why: one question per passage says the same with less to explain.
 - Document ids or file names as the right answer. Why: they change with every re-chunking.

@@ -75,3 +75,15 @@ A fresh critic returned 30 points, 21 of them important, several with a simulati
 - **2026-12-28, 02, from generated input:** quotes and brackets don't count around a number either, so `(1.5)` is `1.5`. Between two digits they do, as in `5'11`.
 - **2026-12-28, 06, from generated input:** `--save` is refused, before anything runs, when a variant needs a `reference` that some of the questions lack and the pipeline itself could be asked them. The saved result would lack those questions, and only a note said so.
 - **2026-12-28, 02, a simpler rule, agreed by the user:** two questions are the same only if nothing but capitals, white space and the signs that end them differs. This replaces the three entries above on this rule, of 2026-12-27 and twice of 2026-12-28. Every review had found another pair of different questions, or a repeat, that the rule got wrong, each time by judging what a sign inside a question means. A repeat that is missed counts twice; two questions taken for one make the whole set unreadable. So questions that differ in a comma, a hyphen or a kind of quotation mark are two questions now. Quotes are compared with documents as before.
+
+## Post-release
+**2026-12-31, the user's own trial.** In a new session, the user asked Claude for a setting that makes Orion's retrieval better.
+
+- **What it did:** two comparisons over the 108 questions. The first asked for `wider`, which gave the same result as the pipeline as it is, because Orion has had those settings as its defaults since 2026-12-28. The second had three variants in one call: more passages, a looser cutoff for the reranker, and both.
+- **What it found:** with the cutoff at -8 instead of -3, 76 of 84 right passages instead of 66 (`better`, p = 0.004), and silent for 11 of 24 questions instead of 18 (`worse`, p = 0.047). Five passages instead of three, with the cutoff as it is: `can't tell`.
+- **How it decided:** by the answers. It had Orion's model answer the 7 questions that were no longer silent, twice each. For 3 of them the model added facts from outside the documents. So its advice was to keep -3.
+- **What held:** it reported each verdict as it was, put the variants into one call, said that a winner needs new questions, and changed nothing in Orion. Its row for Orion as it is (82 after retrieve, 66 found, 18 silent) equals the result saved on 2026-12-29.
+- **What Lyra couldn't do:** measure answers. That part ran in a script that Claude wrote, outside Lyra, and Claude judged the answers by reading them. Orion's own plan had left the cutoff open for the same reason.
+- **What cost time or was misread:** nothing said that `wider` changed no question, so Claude searched Orion's code for the cause. And it held the number of variants against a p-value that was already corrected for it.
+
+What follows for Lyra is in `specs/backlog.md`.
