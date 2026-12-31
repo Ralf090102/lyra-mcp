@@ -19,6 +19,7 @@ import pytest
 from lyra.answers import Line, Run, clear_up, kept_runs, newest_complete, open_run, plan_run, read_run
 from lyra.engine import Engine
 from lyra.errors import InputError
+from lyra.judging import Judging, Label, close_run, open_judging
 from lyra.manifest import Variant, load_manifest
 from lyra.questions import Question
 from lyra.results import Result, Saved, load
@@ -48,6 +49,7 @@ def opened(
     runs: int = 1,
     fresh: bool = False,
     before: Saved | None = None,
+    judged: Callable[[Run], bool] = lambda run: True,
 ) -> tuple[Run, list[str]]:
     """What `measure` does before it asks, for the pipeline `full` and these variants of it."""
     manifest = load_manifest(home / "projects" / "toy.toml")
@@ -55,7 +57,7 @@ def opened(
     with Engine(home, Fakes()).trial("toy") as trial:
         plans = {name: trial.plan("full", variant) for name, variant in ({"baseline": Variant()} | variants).items()}
     planned = plan_run(home, manifest, manifest.hooks.read_bytes(), "full", plans, questions, runs, before)
-    return open_run(home, "toy", planned, before, fresh)
+    return open_run(home, "toy", planned, before, fresh, judged)
 
 
 def result(rank: int | None = 1) -> Result:
@@ -443,6 +445,112 @@ def test_a_run_that_cant_be_deleted_is_left_for_the_next_time(home: Path) -> Non
         assert clear_up(home, "toy", runs[2]) == []
     assert runs[1].id not in kept_runs(home, "toy")
     assert clear_up(home, "toy", runs[2]) == [] and not runs[1].folder.exists()
+
+
+def label_all(judging: Judging, does: str, by_user: bool = False, only: str = "") -> Judging:
+    """Label the items whose answer has these words, by default all that wait."""
+    ids = [
+        one.id
+        for number in judging.left
+        for shown in judging.show(number)
+        for one in shown.answers
+        if only in one.answer
+    ]
+    return judging.add([Label(id=id, does=does, words="says") for id in ids], by_user)[0]
+
+
+def says(judging: Judging, row: str) -> list[tuple[str, str] | None]:
+    """By question, whose label the row's answer has, and what it says."""
+    found = [judging.label(judging.run.lines[row, key, 1]) for key in KEYS]
+    return [one and (one.by, one.label.does) for one in found]
+
+
+def test_only_the_users_labels_go_over_to_a_new_run(home: Path) -> None:
+    """From a run that is deleted and from one that stays, the newest first, and only for the same texts."""
+    runs = [opened(home, fresh=True)[0] for _ in range(4)]
+    for run in runs:
+        fill(run)
+    runs[3].write(line("strict", KEYS[2]), [CAT])  # the same answer, but given something else
+    first, second, third, last = runs
+    saved(home, "main", first)
+    label_all(label_all(open_judging(first), "right", by_user=True, only=KEYS[0]), "wrong")
+    label_all(open_judging(second), "wrong", by_user=True, only=f"strict says {KEYS[0]}")
+    label_all(open_judging(second), "not_there", by_user=True, only=KEYS[2])
+    label_all(open_judging(third), "wrong")
+
+    judging, notes = close_run(home, "toy", last)
+    assert notes == [] and set(kept_runs(home, "toy")) == {first.id, last.id}
+    for now in (judging, open_judging(last)):
+        assert says(now, "baseline") == [("user", "right"), None, ("user", "not_there")]
+        assert says(now, "strict") == [("user", "wrong"), None, None]  # the newer label
+        assert (now.users, now.done, now.asked) == (3, 3, 6)
+    # The user has thought about it again. Closing it once more, as after a stop, changes nothing.
+    id = next(one.id for one in [judging.label(last.lines["baseline", KEYS[0], 1])] if one)
+    judging = judging.add([Label(id=id, does="wrong")], by_user=True)[0]
+    written = (last.folder / "labels.jsonl").read_bytes()
+    assert says(close_run(home, "toy", last)[0], "baseline")[0] == ("user", "wrong")
+    assert (last.folder / "labels.jsonl").read_bytes() == written
+
+
+def test_the_answers_of_a_saved_result_are_judged_again(home: Path) -> None:
+    """The judge of today may be stricter than the one of then, which would look like a change."""
+    old, _ = opened(home)
+    fill(old)
+    label_all(label_all(open_judging(old), "wrong", by_user=True, only=f"strict says {KEYS[1]}"), "right")
+    run, _ = opened(home, {}, before=saved(home, "old", old, "strict"))
+    fill(run, "baseline")
+    judging, _ = close_run(home, "toy", run)
+    assert says(judging, "before") == [None, ("user", "wrong"), None]
+    assert judging.asked == 6 and judging.done == 1
+
+
+@pytest.mark.parametrize("file", ["labels.jsonl", "batches.json", "results.jsonl"])
+def test_a_run_with_labels_of_the_user_that_cant_be_read_stays(home: Path, file: str) -> None:
+    broken, judges, last = [opened(home, fresh=True)[0] for _ in range(3)]
+    for run in (broken, judges, last):
+        fill(run)
+    label_all(open_judging(broken), "wrong", by_user=True)
+    label_all(open_judging(judges), "wrong")
+    for run in (broken, judges):
+        path = run.folder / file
+        path.write_bytes(b"{garbage\n" + path.read_bytes())
+    judging, notes = close_run(home, "toy", last)
+    assert judging.done == 0 and broken.id in kept_runs(home, "toy")
+    # Whose labels they are can't be seen either, if it is their file.
+    left = [judges, broken] if file == "labels.jsonl" else [broken]
+    assert len(notes) == len(left) and len(kept_runs(home, "toy")) == 1 + len(left)
+    for run, note in zip(left, notes, strict=True):
+        assert note.startswith(f"{run.folder} wasn't deleted, since it has labels") and file in note
+
+
+def test_a_run_that_wasnt_judged_to_its_end_is_named(home: Path) -> None:
+    run, _ = opened(home)
+    fill(run)
+
+    def judged(run: Run) -> bool:
+        return open_judging(run).all_judged
+
+    assert opened(home, judged=judged)[0].id == run.id
+    (note,) = opened(home, {"strict": Variant(args={"rerank": {"top_k": 2}})}, judged=judged)[1]
+    assert note.startswith("the run of ") and note.endswith(
+        " wasn't judged to its end, and this is a new one, since this has changed: `rerank.args` of `strict`"
+    )
+    label_all(open_judging(opened(home)[0]), "right")
+    shutil.rmtree(home / "answers" / "toy" / kept_runs(home, "toy")[0])
+    assert opened(home, {}, judged=judged)[1] == []
+
+
+def test_answers_are_judged_whose_questions_ended_well(home: Path) -> None:
+    """The others aren't compared. Asked again, they may get another answer, which comes in a further batch."""
+    run, _ = opened(home)
+    fill(run, but=(KEYS[1],))
+    for row in ("baseline", "strict"):
+        run.write(line(row, KEYS[1], result=None, error="evaluate failed"), [CAT])
+    assert open_judging(run).asked == 4
+    run.write(line("strict", KEYS[1], answer="another one says"), [CAT])
+    judging = open_judging(run)
+    assert judging.asked == 5 and judging.left == [1, 2, 3]
+    assert [one.answer for shown in judging.show(3) for one in shown.answers] == ["another one says"]
 
 
 def test_the_newest_complete_run_and_a_later_one_that_isnt(home: Path) -> None:

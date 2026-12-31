@@ -1,9 +1,10 @@
-"""Kept answers when processes are killed, and when two want to ask at once."""
+"""Kept answers and their labels when processes are killed, and when two want to write at once."""
 
 from __future__ import annotations
 
 import json
 import random
+import shutil
 import subprocess
 import sys
 import time
@@ -15,8 +16,9 @@ from pathlib import Path
 
 import pytest
 
-from lyra.answers import asking, kept_runs, read_run
+from lyra.answers import Run, asking, kept_runs, read_run
 from lyra.errors import InputError
+from lyra.judging import open_judging
 from tests.toy import make_home
 from tests.unit.test_process import wait_for
 
@@ -153,3 +155,108 @@ def test_a_run_can_be_read_while_it_is_written(tmp_path: Path) -> None:
             seen.append(len(read_run(home, "toy", ids[0]).lines))
     process.communicate()
     assert seen == sorted(seen) and len(set(seen)) > 3 and seen[0] < 40
+
+
+# Labels what waits in every second batch or in all, four answers at a time, and says so before each call.
+JUDGE = """
+import itertools, sys
+from pathlib import Path
+from lyra.answers import kept_runs, read_run
+from lyra.judging import Label, open_judging
+
+home, start, step = Path(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
+judging = open_judging(read_run(home, "toy", kept_runs(home, "toy")[0]))
+numbers = [number for number in judging.left if number % step == start]
+print("ready", flush=True)
+sys.stdin.readline()
+labels = []
+for shown in itertools.chain(*map(judging.show, numbers)):
+    for id, answer in [(one.id, one.answer) for one in shown.answers]:
+        codes = [judging.show_item(id, part).code for part in range(1, shown.parts + 1)]
+        labels.append(Label(id=id, does="not_there", words=answer, parts=codes))
+for call in itertools.batched(labels, 4):
+    print("adds", flush=True)
+    judging, _ = judging.add(call)
+print("done", flush=True)
+"""
+
+
+@pytest.fixture
+def answered(tmp_path: Path) -> Path:
+    """A home with a complete run of 40 answers, that nobody has judged."""
+    home = make_home(tmp_path)
+    out, _ = ask(home).communicate(timeout=60)
+    assert out == "done\n"
+    return home
+
+
+def judge(home: Path, start: int = 0, step: int = 1) -> subprocess.Popen[str]:
+    pipes = {"stdin": subprocess.PIPE, "stdout": subprocess.PIPE, "encoding": "utf-8"}
+    return subprocess.Popen([sys.executable, "-c", JUDGE, str(home), str(start), str(step)], **pipes)  # type: ignore[call-overload]
+
+
+def labelled(run: Run) -> list[str]:
+    """The ids of all labels in the file."""
+    lines = (run.folder / "labels.jsonl").read_text("utf-8").splitlines()
+    return sorted(label["id"] for line in lines for label in json.loads(line)["labels"])
+
+
+def begin(process: subprocess.Popen[str]) -> None:
+    assert process.stdin and process.stdout
+    assert process.stdout.readline() == "ready\n"
+    print("", file=process.stdin, flush=True)
+
+
+def test_the_labels_of_a_call_are_all_there_or_none(answered: Path) -> None:
+    chance, done = random.Random(4), [0]
+    run = read_run(answered, "toy", kept_runs(answered, "toy")[0])
+    batches = open_judging(run).batches
+    asked = sum(map(len, batches))
+    for _ in range(6):
+        process = judge(answered)
+        begin(process)
+        for _ in range(chance.randint(1, 2)):
+            process.stdout.readline()  # type: ignore[union-attr]
+        time.sleep(chance.random() * 0.006)
+        process.kill()
+        process.communicate()
+        now = open_judging(run)
+        assert now.batches == batches and now.done >= done[-1]
+        assert now.done % 4 == 0 or now.done == asked
+        done.append(now.done)
+    assert len(set(done)) > 2 and done[-1] < asked, done  # or the kills hit nothing
+    process = judge(answered)
+    begin(process)
+    assert process.communicate(timeout=60)[0].endswith("done\n")
+    end = open_judging(run)
+    assert end.all_judged and end.agreement == (4, 4)
+    ids = labelled(run)
+    assert len(ids) == len(set(ids)) == asked == 44
+
+
+def test_the_batches_are_the_same_after_a_stop(answered: Path) -> None:
+    run = read_run(answered, "toy", kept_runs(answered, "toy")[0])
+    assert not (run.folder / "batches.json").exists()  # the process has ended before
+    copy = answered / "answers" / "toy" / "20200101-120000-copy"
+    shutil.copytree(run.folder, copy)
+    process = judge(answered)
+    assert process.stdout and process.stdout.readline() == "ready\n"  # it has made them
+    process.kill()
+    process.communicate()
+    there = json.loads((run.folder / "batches.json").read_text("utf-8"))["batches"]
+    again = open_judging(read_run(answered, "toy", copy.name)).batches
+    assert [[item.model_dump() for item in batch] for batch in again] == there
+
+
+@pytest.mark.parametrize("step", [1, 2])
+def test_two_judges_at_once(answered: Path, step: int) -> None:
+    """Each with half of the batches, or both with all of them: then the first label counts, and each is kept once."""
+    both = [judge(answered, start % step, step) for start in range(2)]
+    for process in both:
+        begin(process)
+    for process in both:
+        assert process.communicate(timeout=60)[0].endswith("done\n")
+    judging = open_judging(read_run(answered, "toy", kept_runs(answered, "toy")[0]))
+    assert judging.all_judged and labelled(judging.run) == sorted(
+        item.id for batch in judging.batches for item in batch
+    )

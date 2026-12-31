@@ -3,14 +3,14 @@
 `src/lyra/judging.py`: what a judge gets, and what is taken from it. It knows neither MCP nor verdicts.
 
 ## What is judged
-1. **An item** is a question, an answer and what was given for it. The same three in several rows are one item, judged once. An answer that was taken over is the same item.
+1. **An item** is a question, an answer and what was given for it. The same three in several rows are one item, judged once. An answer that was taken over is the same item. Not judged are: one whose question ended in an error after it, since it isn't compared and will be asked again; and one of which nothing says what the model was given.
 2. An empty answer gets `wrong` from Lyra itself, without a judge.
-3. **Every other item is judged in its run,** also those of a row `before`. Labels that a judge gave in an older run aren't carried over: a new judge that is a little stricter would make every change look worse. In a simulation, false alarms of 7% then and 20% now gave a false `worse` in 31 of 100 comparisons of equal answers. Only the user's own labels come along (03, 12).
+3. **Every other item is judged in its run,** also those of a row `before`. Labels that a judge gave in an older run aren't carried over: a new judge that is a little stricter would make every change look worse. In a simulation, false alarms of 7% then and 20% now gave a false `worse` in 31 of 100 comparisons of equal answers. Only the user's own labels come along (03, 12), from every other run of the project, also one that stays because of a saved result; the newest counts. A run with labels of the user that can't be read isn't deleted, and a note says so.
 4. Judging starts when the run is complete. Items that come later, from questions that had failed, are added as further batches.
 
 ## Batches
-5. Made with the run's seed when the run becomes complete, or when they are first needed and aren't there, and written to `batches.json`. The items are shuffled. No batch has two different answers of two rows to one question. Several answers of one row to one question stay together, with what was given once; an item that several rows share goes with the first of them, and if that would put two rows together, the later answers go to another batch.
-6. A batch holds texts of about 20,000 characters, at least one item. A character outside of Latin script counts as four, since it costs a model that much more. **An item longer than that** comes in parts of this size: the item says how many, and the judge asks for the others by number. Each part ends with a code of four letters, and a label for such an item needs the codes of all its parts, so none is judged unread. Nothing is cut in silence.
+5. Made with the run's seed when the run becomes complete, or when they are first needed and aren't there, and written to `batches.json`. The items are shuffled. No batch has two different answers of two rows to one question. Several answers of one row to one question stay together, with what was given once; an item that several rows share goes with the first of them, and if that would put two rows together, the later answers go to another batch. If the answers of a row to one question don't fit into one batch together, only those that were given the same stay together.
+6. A batch holds texts of about 20,000 characters, at least one item. A character outside of Latin script counts as four, since it costs a model that much more. **An item longer than that**, with the other answers that share its given text, comes in parts of this size: the item says how many, and the judge asks for the others by number. Each part ends with a code of four letters, and a label for such an item needs the codes of all its parts, so none is judged unread. Nothing is cut in silence.
 7. **One item in ten**, rounded up, comes a second time under another id and in a later batch. From ten items on there are at least two batches; below ten nothing is repeated. The rules don't mention it.
 8. **An id** is six random letters and digits. A batch has no name of a row, no argument, no run, no rank and no score. **Known limits:** a judge that has seen the settings can guess from longer texts that a cutoff was looser, and one that reads all batches may remember a repeated answer. So fresh agents should judge, each a few batches (09).
 9. **All are judged** when every item and every repeat has a label.
@@ -21,7 +21,7 @@
     - `words`, for `right` and `not_there`, and required there: the words of the answer that say it. `wrong` has none, since what is missing can't be quoted.
     - Each addition's `words` are the words of the answer that add something.
     - `parts`: the codes of 6, for a long item only.
-11. **Lyra looks for all these words in the answer.** The characters themselves have to be there, `$` and `%` included. Only white space, Markdown's marks and the kind of quotation mark or dash don't matter. Where the words begin or end with a letter or a digit, the answer must have none right beside it, so half a word isn't found.
+11. **Lyra looks for all these words in the answer.** The characters themselves have to be there, `$` and `%` included. Only white space, Markdown's marks, the kind of quotation mark or dash and the way an ellipsis is written don't matter. A gap between two words or two numbers has to be there, so `1 5` isn't `15`. Where the words begin or end with a letter or a digit, the answer must have none right beside it, so half a word isn't found.
 12. Refused are: words that aren't there or empty, an unknown id, one that is in the call twice, an unknown `does`, missing words, and missing codes. One mistake refuses the whole call, and the error names all of them. The labels of one call are written in one go. A call needn't have all items of a batch.
 13. **The judge's first label counts.** If an item has one already, the new one is left out and the reply says so, which isn't an error: a call may be repeated after its reply was lost.
 14. **The user's label** counts more than any other. It takes the place of the judge's, which stays in the file, and it is marked. It can be given again. The id of a repeat means its item.
@@ -51,6 +51,6 @@
 > - "The documents don't say": `not_there`, although they do.
 > - "The documents don't say. Such plans usually cost 25.": `not_there`; "usually cost 25" is serious.
 
-**May touch:** `src/lyra/judging.py`, `src/lyra/answers.py`, `tests/unit/test_judging.py`, `tests/unit/test_answers.py`, `tests/unit/test_invariants.py`
+**May touch:** `src/lyra/judging.py`, `src/lyra/answers.py`, `tests/unit/test_judging.py`, `tests/unit/test_answers.py`, `tests/unit/test_invariants.py`, `tests/integration/test_answers_kept.py`
 
 **Must not touch:** `src/lyra/measure.py`, `src/lyra/server.py`, `src/lyra/cli.py`, `src/lyra/questions.py`

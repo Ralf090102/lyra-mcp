@@ -15,7 +15,7 @@ import re
 import secrets
 import shutil
 import string
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -178,8 +178,8 @@ class Run:
         new = {one: text for one, text in zip(hashes or [], given or [], strict=True) if one not in self._texts}
         line = line.model_copy(update={"given": hashes})
         try:  # the texts first, so that no line is without them
-            _append(self.folder / "given.jsonl", [{"id": one, "text": text} for one, text in new.items()])
-            _append(self.folder / "results.jsonl", [line.model_dump(mode="json")])
+            append_lines(self.folder / "given.jsonl", [{"id": one, "text": text} for one, text in new.items()])
+            append_lines(self.folder / "results.jsonl", [line.model_dump(mode="json")])
         except OSError as error:
             raise LyraError(f"the answer can't be kept in {self.folder}: {error}") from error
         self._texts |= new
@@ -276,21 +276,27 @@ def asking(home: Path, project: str) -> Iterator[None]:
 
 
 def open_run(
-    home: Path, project: str, about: About, before: Saved | None = None, fresh: bool = False
+    home: Path,
+    project: str,
+    about: About,
+    before: Saved | None = None,
+    fresh: bool = False,
+    judged: Callable[[Run], bool] = lambda run: True,
 ) -> tuple[Run, list[str]]:
     """The run that already has answers to all this, or a new one; and what the user should know about it.
 
     Needs `asking`. The newest run that depends on the same goes on, or is shown again if nothing is left to ask.
+    `judged` says of a complete one whether all its answers have their labels.
     """
     others = [(one, found) for one in kept_runs(home, project) if (found := _readable(home, project, one))]
     same = next((one for one, found in others if found.fingerprint == about.fingerprint), None)
     if same is None or fresh:
         run = _new(home, project, about)
-        notes = [] if fresh else _left_behind(home, project, others, about)
+        notes = [] if fresh else _left_behind(home, project, others, about, judged)
     else:
         run = read_run(home, project, same)
         for name in ("given.jsonl", "results.jsonl"):
-            _cut_torn_line(run.folder / name)
+            cut_torn_line(run.folder / name)
         notes = [_going_on(run)]
     if before and before.answers:
         notes += _copy_before(home, project, before, run)
@@ -309,18 +315,22 @@ def _going_on(run: Run) -> str:
     return f"{careful}went on with the run of {when(run.about.at)}: {done} of {of} answers were there{unseen}"
 
 
-def _left_behind(home: Path, project: str, others: list[tuple[str, About]], about: About) -> list[str]:
+def _left_behind(
+    home: Path, project: str, others: list[tuple[str, About]], about: About, judged: Callable[[Run], bool]
+) -> list[str]:
     """That the newest run isn't gone on with, if there was something left to do in it, and why."""
     if not others:
         return []
     newest, found = others[0]
     try:
-        if read_run(home, project, newest).complete:
+        run = read_run(home, project, newest)
+        if run.complete and judged(run):
             return []
     except InputError:
         return []
+    lacks = "judged to its end" if run.complete else "complete"
     differs = ", ".join(about.fingerprint.differs(found.fingerprint))
-    return [f"the run of {when(found.at)} wasn't complete, and this is a new one, since this has changed: {differs}"]
+    return [f"the run of {when(found.at)} wasn't {lacks}, and this is a new one, since this has changed: {differs}"]
 
 
 def _copy_before(home: Path, project: str, before: Saved, run: Run) -> list[str]:
@@ -342,10 +352,10 @@ def when(at: datetime) -> str:
     return f"{here:%H:%M}" if here.date() == now.date() else f"{here:%Y-%m-%d %H:%M}"
 
 
-def clear_up(home: Path, project: str, run: Run) -> list[str]:
-    """Delete the project's other runs, now that this one is complete, but for those behind a saved result. Needs
-    `asking`. The notes say what had to stay."""
-    kept = {run.id}
+def clear_up(home: Path, project: str, run: Run, spared: Collection[str] = ()) -> list[str]:
+    """Delete the project's other runs, now that this one is complete, but for those behind a saved result and the
+    `spared`. Needs `asking`. The notes say what had to stay. `judging.close_run` rescues the user's labels first."""
+    kept = {run.id, *spared}
     for name in saved_names(home, project):
         try:
             saved = load(home, project, name)
@@ -388,19 +398,19 @@ def read_run(home: Path, project: str, id: str) -> Run:
     about = _about(home, project, id)
     folder = _folder(home, project) / id
     # The answers first: while they are being written, the text of each is there before it.
-    answers, texts = list(_lines(folder / "results.jsonl")), {}
-    for number, data in _lines(folder / "given.jsonl"):
+    answers, texts = list(read_lines(folder / "results.jsonl")), {}
+    for number, data in read_lines(folder / "given.jsonl"):
         if not (isinstance(data.get("id"), str) and isinstance(data.get("text"), str)):
-            raise _broken(folder / "given.jsonl", number, "it has no `id` and `text`")
+            raise broken(folder / "given.jsonl", number, "it has no `id` and `text`")
         texts[data["id"]] = data["text"]
     lines: dict[tuple[str, str, int], Line] = {}
     for number, data in answers:
         try:
             line = Line.model_validate(data)
         except ValidationError as error:
-            raise _broken(folder / "results.jsonl", number, _first(error)) from error
+            raise broken(folder / "results.jsonl", number, first_mistake(error)) from error
         if any(one not in texts for one in line.given or []):
-            raise _broken(folder / "results.jsonl", number, "`given.jsonl` lacks what the model was given")
+            raise broken(folder / "results.jsonl", number, "`given.jsonl` lacks what the model was given")
         lines[line.row, line.question, line.number] = line
     return Run(folder, about, lines, texts)
 
@@ -421,7 +431,7 @@ def _about(home: Path, project: str, id: str) -> About:
     try:
         return About.model_validate(data)
     except ValidationError as error:
-        raise InputError(f"{path} can't be read: {_first(error)}. --fresh starts anew") from error
+        raise InputError(f"{path} can't be read: {first_mistake(error)}. --fresh starts anew") from error
 
 
 def _readable(home: Path, project: str, id: str) -> About | None:
@@ -458,7 +468,7 @@ def _private(home: Path, *names: str) -> Path:
     return folder
 
 
-def _lines(path: Path) -> Iterator[tuple[int, dict[str, Any]]]:
+def read_lines(path: Path) -> Iterator[tuple[int, dict[str, Any]]]:
     """Each line with its number. What a stop left behind the last line break is no line."""
     try:
         data = patiently(path.read_bytes, 0.3)
@@ -470,13 +480,13 @@ def _lines(path: Path) -> Iterator[tuple[int, dict[str, Any]]]:
         try:
             found = json.loads(line)
         except (ValueError, RecursionError) as error:
-            raise _broken(path, number, str(error)) from error
+            raise broken(path, number, str(error)) from error
         if not isinstance(found, dict):
-            raise _broken(path, number, "it is no table")
+            raise broken(path, number, "it is no table")
         yield number, found
 
 
-def _cut_torn_line(path: Path) -> None:
+def cut_torn_line(path: Path) -> None:
     """Without the piece of a line at the end, the next one would be a part of it."""
     try:
         data = path.read_bytes()
@@ -489,7 +499,7 @@ def _cut_torn_line(path: Path) -> None:
         raise LyraError(f"{path} can't be written: {error}") from error
 
 
-def _append(path: Path, lines: list[dict[str, Any]]) -> None:
+def append_lines(path: Path, lines: list[dict[str, Any]]) -> None:
     if lines:
         with path.open("ab") as file:
             file.write(b"".join(_json(line) + b"\n" for line in lines))
@@ -501,11 +511,11 @@ def _json(data: Any) -> bytes:
     return json.dumps(data, ensure_ascii=False).encode("utf-8", "replace")
 
 
-def _broken(path: Path, line: int, why: str) -> InputError:
+def broken(path: Path, line: int, why: str) -> InputError:
     return InputError(f"{path}, line {line}, can't be read: {why}. --fresh starts anew")
 
 
-def _first(error: ValidationError) -> str:
+def first_mistake(error: ValidationError) -> str:
     first = error.errors()[0]
     return f"{'.'.join(map(str, first['loc']))}: {first['msg']}"
 
