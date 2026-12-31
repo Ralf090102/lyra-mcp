@@ -28,7 +28,7 @@ from mcp_types import CallToolResult
 from lyra.engine import Engine
 from lyra.questions import read_questions
 from tests.integration.test_measure_toy import SET
-from tests.toy import TOY_ROOT, events, make_home
+from tests.toy import TOY_ROOT, events, label, make_home, with_answers
 from tests.unit.test_process import TARGETS, exists, lines, wait_for
 
 pytestmark = pytest.mark.timeout(180)  # a slow machine starts these processes several times as slowly
@@ -434,10 +434,43 @@ def test_the_readmes_examples_are_what_a_client_gets(connect: Connect, tmp_path:
 
     lyra, seen = connect(home), []
     for tool, request, answer in readme_examples():
-        assert steady(lyra.data(tool, **request)) == steady(answer), tool
+        if tool == "next_answers":
+            with_answers(readme, manifest)
+            asked = {"project": "toy", "pipeline": "answer", "variants": ["chatty"]}
+            assert json.dumps(asked) in readme and lyra.data("compare", **asked)["answers"]["waiting"] == 4
+            shown = judged_as_shown(lyra, request, answer)
+        elif tool == "judge_answers":
+            assert request["labels"] == [label(question, one["answer"]) | {"id": one["id"]} for question, one in shown]
+            assert lyra.data(tool, project="toy", labels=labels_of(lyra, 1)) == answer
+            done = lyra.data(tool, project="toy", labels=labels_of(lyra, 2))["comparison"]  # the last call
+            chatty = done["rows"][1]
+            assert chatty["right"].startswith("1 of 1") and chatty["made_up"].startswith("2 of 2")
+            assert {"right", "made_up"} <= chatty["verdicts"].keys() and Path(done["page"]).is_file()
+        else:
+            assert steady(lyra.data(tool, **request)) == steady(answer), tool
         seen.append(tool)
     runs = ["list_projects", "describe_stage", "run_stage", "run_pipeline"]
-    assert seen == [*runs, "add_questions", "compare", "stop_project"]
+    assert seen == [*runs, "add_questions", "compare", "next_answers", "judge_answers", "stop_project"]
+
+
+def judged_as_shown(lyra: Session, request: dict[str, Any], answer: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    """That the README's batch could be the first one, and what is judged in it. Chance decides on ids and places."""
+
+    def without_id(item: dict[str, Any]) -> dict[str, Any]:
+        return item | {"answers": [{"answer": one["answer"]} for one in item["answers"]]}
+
+    first, second = (lyra.data("next_answers", **request | {"batch": number}) for number in (1, 2))
+    assert first["rules"].startswith(answer["rules"].removesuffix("…")) and answer["rules"].endswith("…")
+    assert first | {"rules": "", "items": []} == answer | {"rules": "", "items": []}
+    there = [without_id(item) for item in first["items"] + second["items"]]
+    assert all(without_id(item) in there for item in answer["items"])
+    assert sorted(item["question"] for item in answer["items"]) == sorted(item["question"] for item in first["items"])
+    return [(item["question"], one) for item in answer["items"] for one in item["answers"]]
+
+
+def labels_of(lyra: Session, batch: int) -> list[dict[str, Any]]:
+    items = lyra.data("next_answers", project="toy", batch=batch)["items"]
+    return [label(item["question"], one["answer"]) | {"id": one["id"]} for item in items for one in item["answers"]]
 
 
 def test_lists_and_descriptions_are_short(connect: Connect, tmp_path: Path) -> None:

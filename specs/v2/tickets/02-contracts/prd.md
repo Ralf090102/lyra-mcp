@@ -60,8 +60,8 @@ class StageOutput(BaseModel):    # what a connector returns for one call
 ```toml
 schema = 1
 name   = "orion"                    # ^[a-z0-9][a-z0-9_-]*$, equal to the file name
-root   = "D:/GitHub/Orion"          # absolute; the worker's working directory
-python = "D:/GitHub/Orion/.venv/Scripts/python.exe"  # optional; default: the venv in root/.venv
+root   = "C:/path/to/Orion"          # absolute; the worker's working directory
+python = "C:/path/to/Orion/.venv/Scripts/python.exe"  # optional; default: the venv in root/.venv
 hooks  = "orion_hooks.py"           # optional; beside the manifest
 idle_timeout_s = 900                # optional; 0 = never stop an idle worker
 env = { TOKENIZERS_PARALLELISM = "false" }           # optional

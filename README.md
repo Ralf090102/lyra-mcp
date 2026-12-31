@@ -6,6 +6,7 @@ It is for people who build or debug a RAG together with an AI assistant, and who
 
 - **Any Python RAG**, whatever framework it uses, and any RAG that answers over HTTP.
 - **Better or not?** Lyra asks your own questions before and after a change, and answers `better`, `worse` or `can't tell`.
+- **The answers too.** Claude judges them without knowing which setting an answer comes from: is it right, and is something in it made up?
 - **Several projects at once.** Each runs in a process of its own and keeps its models loaded between calls.
 - **Windows and Linux.** Lyra needs Python 3.12 or newer. The RAG's own Python can be as old as 3.9.
 
@@ -21,6 +22,13 @@ lyra --version
 ```
 
 If `lyra` isn't found after that, run `uv tool update-shell` and open a new terminal.
+
+This page describes version 0.4.0. To update an older one, close Claude Code first: its server is still running, and Windows can't replace a program that runs. Then, in the same folder:
+
+```
+git pull
+uv tool install . --reinstall
+```
 
 ## Wrap a RAG in five minutes
 
@@ -195,6 +203,40 @@ If a step fails, `status` is `failed`, `error` says why, and the steps before it
 
 `save` keeps the result under a name, and `against` compares with such a result later, after a change to the code or the index. The next section says how to read the rest.
 
+If the pipeline ends in a `generate` stage, the result has `answers` with how many wait for a judge. For the two tools that follow, the project has the stage, the pipeline and the variant from [The answers too](#the-answers-too), and was compared with `{"project": "toy", "pipeline": "answer", "variants": ["chatty"]}`.
+
+**`next_answers`** gives the answers that wait, a batch at a time, with the rules for judging them. `given` is what the model had in front of it. Nothing says which setting an answer comes from.
+
+```json
+{"project": "toy", "batch": 1}
+```
+
+```json
+{"project": "toy", "rules": "You get questions that were put to a search …", "batch": 1, "items": [
+    {"question": "How do fish sleep?", "expected": ["Fish sleep with their eyes open"],
+      "answers": [{"id": "ij8cy7", "answer": "Fish sleep with their eyes open. A vet can tell you more for $40."}],
+      "given": "Fish sleep with their eyes open."},
+    {"question": "How long do dogs live?", "expected": [],
+      "answers": [{"id": "pfjfgn", "answer": "Dogs bark at strangers. A dog learns its name within days."}],
+      "given": "Dogs bark at strangers. A dog learns its name within days."}],
+  "waiting": 4, "batches": "1-2"}
+```
+
+**`judge_answers`** takes the labels. For each addition, and for an answer that is right, the judge has to copy the words, and Lyra looks for them in the answer.
+
+```json
+{"project": "toy", "labels": [
+  {"id": "ij8cy7", "does": "right", "words": "Fish sleep with their eyes open",
+    "additions": [{"words": "A vet can tell you more for $40.", "serious": true}]},
+  {"id": "pfjfgn", "does": "wrong"}]}
+```
+
+```json
+{"project": "toy", "labelled": 2, "waiting": 2, "batches": "2"}
+```
+
+The call that labels the last answer returns the comparison, now with `right`, `made_up` and their verdicts, and with the path of a page that shows the answers side by side. `by_user` is for a label that you correct yourself. It counts more than the judge's.
+
 **`stop_project`** ends a project's process and frees its memory. The next run starts it again.
 
 ```json
@@ -209,7 +251,7 @@ If a step fails, `status` is `failed`, `error` says why, and the steps before it
 
 A setting that helps one question can hurt three others. So Lyra asks every question whose answer you know, and counts. An assistant does this with `compare`; in a terminal it is `lyra compare`.
 
-**1. Write questions** into `~/.lyra/questions/toy.toml`, in a folder that you make. The repo has eight for the toy project in [docs/toy-questions.toml](docs/toy-questions.toml), to copy there. Two of them:
+**1. Write questions** into `~/.lyra/questions/toy.toml`, in a folder that you make. The repo has eight for the toy project in [docs/toy-questions.toml](docs/toy-questions.toml), to copy there. The first line of the file is `schema = 1`. Two of the questions:
 
 ```toml
 [[questions]]
@@ -258,7 +300,79 @@ Notes
 
 `found` counts the questions for which a passage with the quote came out of the last step. `silent` counts those without an answer for which nothing came out. Here the cutoff keeps the RAG silent on three questions that it can't answer, and costs it one that it could. The verdict on both is `can't tell`: eight questions are too few to rule out chance.
 
-[docs/measuring.md](docs/measuring.md) says how to write questions that prove something, how many it takes, and how to compare the RAG with an earlier version of itself, also in CI.
+### The answers too
+
+Finding the right passage is half of it. If the pipeline ends in a `generate` stage, Lyra keeps every answer and the text that the model was given for it, and Claude judges them.
+
+The toy project's `generate` stage takes a [hook](#hooks). With that in place, add a pipeline and a change to the manifest. This one stands for a chattier prompt:
+
+```toml
+[pipelines.answer]
+steps = ["retrieve", "rerank", "generate"]
+
+[variants.chatty]
+args = { generate = { chatty = true } }
+```
+
+```
+lyra compare toy answer --with chatty
+```
+
+```
+toy, pipeline answer: 5 questions with an answer, 3 without
+
+          found            after retrieve  silent  rank  characters
+baseline  5 of 5  57-100%               5  0 of 3  0.80         400
+chatty    5 of 5  57-100%               5  0 of 3  0.80         400
+
+           facts  seconds
+baseline  1 of 1   0.0013
+chatty    1 of 1   0.0012
+
+18 answers wait for a judge. Ask Claude: "Judge the answers of toy"
+
+chatty against baseline
+  found   can't tell  0 won, 0 lost  p = 1
+  silent  can't tell  0 won, 0 lost  p = 1
+  rank    can't tell                 p = 1
+```
+
+These are 16 answers, and two of them are judged twice, to see whether the judge is steady. Ask Claude, in a session that has Lyra: "Judge the answers of toy". Then the verdicts are there:
+
+```
+lyra answers toy
+```
+
+```
+toy, pipeline answer: 5 questions with an answer, 3 without
+
+          found            after retrieve  silent  rank  characters
+baseline  5 of 5  57-100%               5  0 of 3  0.80         400
+chatty    5 of 5  57-100%               5  0 of 3  0.80         400
+
+           facts  right           made up          small  not there  seconds
+baseline  1 of 1  3 of 5  23-88%  0 of 8  0-32%        0     0 of 3   0.0013
+chatty    1 of 1  3 of 5  23-88%  8 of 8  68-100%      0     0 of 3   0.0012
+
+chatty against baseline
+  found    can't tell  0 won, 0 lost  p = 1
+  silent   can't tell  0 won, 0 lost  p = 1
+  rank     can't tell                 p = 1
+  right    can't tell  0 won, 0 lost  p = 1
+  made up  worse       0 won, 8 lost  p = 0.008
+
+Notes
+  the judge gave the same label twice for 2 of 2
+  how far to trust the judge: checked against labels made by people, Claude Opus 5.6 found something serious made up in 19 of 30 answers with unsupported words, in 5 of 30 without any, and in 30 of 30 with a wrong number put in; it called an answer right or not as the person did in 54 of 60
+
+The answers side by side: /home/you/.lyra/answers/toy/…/page.html
+```
+
+`right` counts the answers that say what the question's quote says. `made up` counts those with something that isn't in the text the model was given, and that somebody could act on, such as a price. Here the chattier model asks $40 for a vet in all eight answers, so `made up` is `worse`. `small` is for additions that change nothing, and `not there` for answers that rightly say the data doesn't have it. `facts` needs no judge: it counts the answers that hold the words which you named for their question.
+
+The page has the answers that decided side by side, with the words that the judge objected to marked. Look at it before you rely on a verdict.
+
+[docs/measuring.md](docs/measuring.md) says how to write questions that prove something, how many it takes, how far to trust the judge, and how to compare the RAG with an earlier version of itself, also in CI.
 
 ## The files
 
@@ -270,6 +384,7 @@ Everything is in `~/.lyra`. The variable `LYRA_HOME`, or `--home` on the command
 | `locks/` | What `lyra check` saw of each stage: parameters, and where the fields are in the result. |
 | `questions/` | A file per project with your questions and quotes. |
 | `results/` | What `--save` keeps: for each question a hash, the places of the right documents, counts, scores and times. |
+| `answers/` | Of each comparison whose pipeline answers: the questions, the answers, the texts that the model was given, the labels and the page. |
 
 ## The manifest
 
@@ -283,7 +398,7 @@ One TOML file per project, `~/.lyra/projects/<name>.toml`. A running server sees
 | `name` | The same as the file's name: lower-case letters, digits, `-` and `_`. |
 | `root` | The RAG's folder, as an absolute path. Its imports start there, and it is the working directory. |
 | `python` | The interpreter with the RAG's libraries. Default: the one in `.venv` under `root`. |
-| `hooks` | A Python file beside the manifest, see [Hooks](#hooks). |
+| `hooks` | A Python file beside the manifest, under any name, see [Hooks](#hooks). |
 | `env` | Environment variables for the RAG: `env = { NAME = "value" }`. |
 | `idle_timeout_s` | The RAG's process ends after so many seconds without a call. Default 900. `0`: never. |
 | `stages` | One table per stage, see below. |
@@ -318,7 +433,7 @@ What each kind takes and returns; the inputs in brackets are optional:
 | `generate` | `query` (`documents`) | `answer` |
 | `evaluate` | `answer` (`query`, `reference`, `documents`) | `scores` |
 
-A comparison reads a higher score as the better one.
+A comparison reads a higher score as the better one, unless `lower_is_better` names it.
 
 A document has an `id`, a `content`, a `score` and `metadata`. Lyra finds these fields in lists, tuples, dicts and objects under their usual names, those of LangChain and LlamaIndex included.
 
@@ -384,9 +499,10 @@ from toy.answer import Config, Generator
 generator = Generator(Config(model="toy-1"))
 
 
-def generate(query, documents=None, style="plain"):
+def generate(query, documents=None, chatty=False):
     passages = [document["content"] for document in documents or []]
-    return generator.generate(query, passages, style=style)
+    answer = generator.generate(query, passages).answer
+    return f"{answer} A vet can tell you more for $40." if chatty else answer
 ```
 
 `documents` arrive as a list of dicts with `id`, `content`, `score` (it can be `None`) and `metadata`, whatever the RAG's own document class looks like.
@@ -431,6 +547,7 @@ headers = { Authorization = "Bearer ${SEARCH_TOKEN}" }
 
 | Message | What to do |
 |---|---|
+| `… unknown key` | A typing error, or the key is newer than your Lyra: see `lyra --version`, and [how to update](#install). |
 | `not set, and the target has no …` | Set `python` to the interpreter that has the RAG's libraries. |
 | `they have to match` | Give the file the name that is in it, or the other way round. |
 | `is still the placeholder` | Put a real question under `[check]`. |
@@ -449,6 +566,7 @@ headers = { Authorization = "Bearer ${SEARCH_TOKEN}" }
 | `the service isn't reachable at …` | Start the service, or correct `url`. |
 | `has no questions yet` | Write some, see [docs/measuring.md](docs/measuring.md). |
 | `a comparison is running on …` | It has the project to itself. Wait for it, or end it with `stop_project`. |
+| `has no answers to judge: …` | Compare a pipeline that ends in a `generate` stage first. If it was stopped, the same command goes on. |
 | `there is a saved result … already` | Choose another name, or replace it with `lyra compare … --save … --replace`. |
 | `is truncated, so the stage would see only the start of its text` | Pass `documents_from` with the run's id in place of the documents. |
 
@@ -456,15 +574,17 @@ headers = { Authorization = "Bearer ${SEARCH_TOKEN}" }
 
 - **A manifest and its hooks run code as you**, like any script that you start. Read those that somebody else wrote before you use them.
 - **A tool call can't choose what is run.** The interpreter, folder, function, address and headers come from the manifest only. A call gives input, and values for parameters that the function has.
-- **`lyra init` runs none of the RAG's code.** `lyra check`, `lyra compare`, `run_stage`, `run_pipeline` and `compare` do. `describe_stage` imports it for a stage that isn't `checked`.
+- **`lyra init` runs none of the RAG's code**, and neither do `lyra answers`, `next_answers` and `judge_answers`. `lyra check`, `lyra compare`, `run_stage`, `run_pipeline` and `compare` do. `describe_stage` imports it for a stage that isn't `checked`.
 - **Lyra can't know what a function does.** If one writes or deletes something, so does a stage that calls it. Wrap functions that only read.
-- **What Lyra stores.** Your questions and their quotes are in `questions/` as you or a client wrote them. A saved comparison has a hash in place of each question, no text of a document, and no value of an environment variable. The values in `args` are in there. All other results stay in memory until the server ends.
-- **What a client can write.** It can add questions and save the result of a comparison under a new name. It can't change or replace either.
+- **What Lyra stores.** Your questions and their quotes are in `questions/` as you or a client wrote them. A saved comparison has a hash in place of each question, no text of a document, and no value of an environment variable. The values in `args` are in there. The results of single stages and pipelines stay in memory until the server ends.
+- **Answers are kept with their texts.** A comparison whose pipeline answers writes the questions, the answers and the texts of your documents that the model was given to `answers/<project>/`, unencrypted, in a folder that only your user can open. They stay on this machine, but **when Claude judges them, it reads them**, as it reads the result of any tool. Lyra deletes them when a newer comparison of the project is complete, except those behind a saved result. To delete them yourself, delete the folder. Questions, quotes and saved results stay, and so do the facts that an answer had.
+- **What a client can write.** It can add questions, save the result of a comparison under a new name, and label answers. It can't change or replace a question or a saved result.
 
 ## Known limits
 
 - One call at a time per project. Results that stream aren't supported; collect them in a hook.
 - After a change to the RAG's code, a running process still has the old one. `stop_project` ends it. A comparison that is saved, or made against a saved one, starts a new process by itself.
+- A comparison whose pipeline answers goes on with the answers that are there. Lyra notices a change to the manifest, the hooks and, if the RAG is in a git repo, its code, but not one to its index or its model. After such a change, compare with `--fresh`.
 - Each server and each `lyra compare` has processes of its own, so a big RAG can be loaded twice. Call `stop_project` before you compare in a terminal.
 - `lyra init` finds Python functions only, in files whose path can be imported by name. A class that inherits a method from a place it can't follow may be drafted although it can't be built; `lyra check` then shows Python's own message.
 - A function in a hooks file can't be sent to a process pool on Windows. Put it in a module of the RAG.

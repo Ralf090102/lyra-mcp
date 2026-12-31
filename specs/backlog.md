@@ -9,6 +9,9 @@
 - Labels that people make on the page. Why: the page stays without scripts; telling Claude works.
 - Noticing a changed index or another model behind the same name, when a run goes on. Why: Lyra knows neither; `--fresh` is there, and the note says so.
 - Drafting `output.given` in `lyra init`. Why: a wrong guess would make every label wrong.
+- **A column for an honest "I don't know"** to a question that has an answer. Why: found by a new reader of the docs; such an answer is only "not right" now, and a stricter prompt gives more of them.
+- **More cases in the judge's rules:** an answer that is only the name of a page, one that contradicts itself, a placeholder such as "[phone number]". Why: new rules have to be measured on people's labels again.
+- `lyra init` saying which kinds of stages it didn't find, and drafting the hooks file. Why: see "What `lyra init` left to do by hand".
 - `lyra init` shows no docstring for a method that overrides a documented one without its own. Why: found in an old stash; small, and no target needs it.
 
 ## Deferred from v3
@@ -43,7 +46,7 @@ Found in ticket 10 on Orion and WiQAS. `retrieve` and `rerank` were right as dra
 - The arguments, the check's question and its reference: only the user knows them.
 
 Found in ticket 12 by an agent that wrapped a public RAG with only the README:
-- **No stage found.** That RAG builds its retriever and generator from parts, so `lyra init` only said "no stage was found". It could name the classes it saw and why each was left out, and draft the hooks file.
+- **No stage found.** (Again in v4, twice, on a RAG whose search is called `lookup`.) That RAG builds its retriever and generator from parts, so `lyra init` only said "no stage was found". It could name the classes it saw and why each was left out, and draft the hooks file.
 
 ## Dropped from the old project note (2026-12-25)
 - Re-measuring the worker speedup: it was for client claims that are no longer planned.

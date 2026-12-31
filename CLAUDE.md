@@ -7,11 +7,13 @@ An MCP server and a command line that run the stages of any RAG from one config 
 ```
 uv run ruff check . && uv run ruff format --check .
 uv run mypy && uv run mypy --platform linux
-uv run pytest -q                                # about 4 minutes; starts real processes
+uv run pytest -q                                # about 8 minutes; starts real processes
 uv run python scripts/smoke_wheel.py            # builds the wheel and starts the installed server
 uv run --group frameworks pytest -q -m frameworks
 LYRA_COMPAT_PYTHON="$(uv python find --no-project 3.9)" uv run pytest -q -m worker_compat
 ```
+
+Edit nothing in this repo while the tests run. The toy RAG lies in it, and a comparison starts anew when a file of its RAG's repo changes, so a test that goes on with one fails.
 
 To try something by hand, set `LYRA_HOME` to a temporary folder first. `~/.lyra` holds the user's own projects.
 
