@@ -8,8 +8,8 @@
 | File | Holds |
 |---|---|
 | `run.json` | written once, at the start: schema, id, start, Lyra's version, the target's commit, the fingerprint by part, the rows with their settings (of the environment only the names), the questions with their quotes, how many answers per question, the seed, the saved result compared with |
-| `given.jsonl` | each distinct given text once, by its hash |
-| `results.jsonl` | one line for each row, question and number of the answer: v3's `Result`, the answer, the hash of what was given, the hash of the inputs (02, 4), whether it was taken over, the warnings; or the error |
+| `given.jsonl` | each distinct text that a model was given once, by its hash: with passages, each passage |
+| `results.jsonl` | one line for each row, question and number of the answer: v3's `Result`, the answer, the hashes of the texts that were given, the hash of the inputs (02, 4), whether it was taken over, the warnings; or the error, with the answer if only a step after it failed |
 | `batches.json`, `labels.jsonl` | what is judged together, and the labels (05) |
 | `page.html` | the page (07) |
 
@@ -28,12 +28,12 @@ That is enough to show the comparison again without running anything. No environ
    - a new run was asked for: a new run.
 6. Any other fingerprint starts a new run. If a run that wasn't complete, or not yet judged, is left behind this way, the caller learns which part differs, for uncommitted changes with the names of the files.
 7. **Asking always starts the target's process anew,** also when a run goes on: a process that is already there may have code from before an edit, and its answers would be kept under the new code's fingerprint.
-8. **Without git,** the message of 5 starts with `careful:` and says that Lyra can't see whether the code has changed.
+8. **Without git,** the messages of 5 start with `careful:` and says that Lyra can't see whether the code has changed.
 9. **A line that broke** at the very end, as after a power cut, is dropped, and its question asked again. One that can't be read elsewhere is an `InputError` with file and line, which says that `--fresh` starts anew. Nothing is repaired in silence.
 10. A `run.json` of a newer Lyra is refused, as with saved results.
 
 ## Clearing up
-11. When a run becomes complete, the project's other runs go, except those that a saved result points to. Not earlier: until then the last complete one is still good. **While any saved result can't be read, nothing is deleted,** and a note says why.
+11. When a run becomes complete, the project's other runs go, except those that a saved result points to. Not earlier: until then the last complete one is still good. One that can't be deleted now, since a file of it is open, goes the next time. **While any saved result can't be read, nothing is deleted,** and a note says why.
 12. Before that, the user's labels in those runs are taken over for the same question, answer and given text (05).
 13. **A saved result** (`results.py`) gets `answers`: the id of its run and the name of the row. Files of 0.3.0 have none and stay readable, and 0.3.0 can read those of 0.4.0. If the run is gone, the result still works for what it holds itself, with a note.
 14. **Compared with a saved result**, the new run starts with a copy of that row's result lines, as row `before`. Its labels aren't copied (05, 3).

@@ -1,0 +1,63 @@
+{
+  "schema": 1,
+  "at": "2026-12-31T05:38:15+00:00",
+  "lyra": "0.3.0",
+  "commit": null,
+  "pipeline": "full",
+  "steps": [
+    "retrieve",
+    "rerank",
+    "generate",
+    "evaluate"
+  ],
+  "args": {
+    "retrieve": {
+      "k": 3
+    },
+    "rerank": {},
+    "generate": {},
+    "evaluate": {}
+  },
+  "env": [],
+  "results": {
+    "dac1531fcc01": {
+      "ranks": {
+        "retrieve": 1,
+        "rerank": 2
+      },
+      "documents": 2,
+      "characters": 970,
+      "scores": {
+        "overlap": 0.0,
+        "context_chars": 970.0
+      },
+      "seconds": null
+    },
+    "8f48d03da1df": {
+      "ranks": {
+        "retrieve": 1,
+        "rerank": 1
+      },
+      "documents": 2,
+      "characters": 970,
+      "scores": {
+        "overlap": 1.0,
+        "context_chars": 970.0
+      },
+      "seconds": 0.00130880000142497
+    },
+    "d69b67005756": {
+      "ranks": {
+        "retrieve": null,
+        "rerank": null
+      },
+      "documents": 0,
+      "characters": 0,
+      "scores": {
+        "overlap": 0.5,
+        "context_chars": 0.0
+      },
+      "seconds": 0.0011861999992106576
+    }
+  }
+}

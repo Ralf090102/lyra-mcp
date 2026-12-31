@@ -6,6 +6,7 @@ The comparisons come from the engine with a fake target; `tests/integration/test
 from __future__ import annotations
 
 import json
+import shutil
 from importlib.metadata import version
 from pathlib import Path
 from typing import Any
@@ -18,9 +19,10 @@ from lyra.errors import InputError, LyraError, NotFoundError, StageFailed
 from lyra.manifest import Variant
 from lyra.measure import Comparison, measure
 from lyra.questions import Question
-from lyra.results import load, may_save, save, saved_names
+from lyra.results import Kept, load, may_save, save, saved_names
 from tests.toy import make_home
 from tests.unit.test_engine import Fakes
+from tests.unit.test_lock import HOME_OF_0_3
 from tests.unit.test_measure import FIVE, OPEN, rerank, retrieve
 
 
@@ -162,6 +164,35 @@ def test_a_result_that_cant_be_written(home: Path) -> None:
 def test_the_file_is_plain_json(home: Path) -> None:
     save(home, "toy", "main", compared(home))
     data = json.loads((home / "results" / "toy" / "main.json").read_text(encoding="utf-8"))
-    assert list(data) == ["schema", "at", "lyra", "commit", "pipeline", "steps", "args", "env", "results"]
+    assert list(data) == ["schema", "at", "lyra", "commit", "pipeline", "steps", "args", "env", "results", "answers"]
     first = data["results"][FIVE[1].key]
     assert (first["ranks"], first["documents"], first["characters"]) == ({"retrieve": 2, "rerank": 2}, 2, 24)
+
+
+# --- the answers behind a result --------------------------------------------------------------------------------
+
+
+def test_a_result_says_where_its_answers_are(home: Path) -> None:
+    done = compared(home)
+    save(home, "toy", "main", done, answers=Kept(run="20261231-120000-abcd", row="baseline"))
+    kept = load(home, "toy", "main").answers
+    assert kept and (kept.run, kept.row) == ("20261231-120000-abcd", "baseline")
+    save(home, "toy", "other", done)
+    assert load(home, "toy", "other").answers is None
+
+
+def test_a_result_of_lyra_0_3_can_be_read(tmp_path: Path) -> None:
+    """The fixture was written by 0.3.0 itself."""
+    shutil.copytree(HOME_OF_0_3, tmp_path, dirs_exist_ok=True)
+    old = load(tmp_path, "toy", "old")
+    assert (old.lyra, old.answers, old.pipeline, len(old.results)) == ("0.3.0", None, "full", 3)
+
+
+@pytest.mark.parametrize("run", ["../x", "..\\x", "C:/x", "", "20261231-120000-abcd/../../x"])
+def test_a_result_that_points_to_no_run_is_refused(home: Path, run: str) -> None:
+    save(home, "toy", "main", compared(home))
+    file = home / "results" / "toy" / "main.json"
+    data = json.loads(file.read_text(encoding="utf-8")) | {"answers": {"run": run, "row": "baseline"}}
+    file.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(InputError, match=r"'main' can't be read: answers\.run"):
+        load(home, "toy", "main")

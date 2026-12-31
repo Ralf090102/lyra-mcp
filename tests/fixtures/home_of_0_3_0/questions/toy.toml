@@ -1,0 +1,16 @@
+schema = 1
+
+[[questions]]
+query = "Do cats purr or do dogs bark?"
+expect = ["a purr can also calm a cat"]
+reference = "Cats purr when they are happy"
+
+[[questions]]
+query = "When does a dog learn its name?"
+expect = ["A dog learns its name within days."]
+reference = "Within days"
+
+[[questions]]
+query = "How do whales breathe?"
+expect = []
+reference = "Nobody knows"

@@ -11,9 +11,9 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 from importlib.metadata import version
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Annotated, Any
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from lyra.errors import InputError, LyraError, NotFoundError
 from lyra.lock import patiently, replace_file
@@ -24,6 +24,8 @@ if TYPE_CHECKING:
     from lyra.questions import Question
 
 SCHEMA = 1
+# How the runs in `lyra.answers` are called: when one began, in UTC, and four letters. No other name becomes a path.
+RUN_ID = r"^[0-9]{8}-[0-9]{6}-[a-z]{4}$"
 
 
 @dataclass(frozen=True)
@@ -35,6 +37,15 @@ class Result:
     characters: int | None  # in them
     scores: dict[str, float | None]
     seconds: float | None  # None if a stage had to load something first
+
+
+class Kept(BaseModel):
+    """Where the answers behind a saved result are: a run in `lyra.answers`, and a row of it."""
+
+    model_config = ConfigDict(frozen=True)
+
+    run: Annotated[str, Field(pattern=RUN_ID)]
+    row: str
 
 
 class Saved(BaseModel):
@@ -51,6 +62,7 @@ class Saved(BaseModel):
     args: dict[str, dict[str, Any]]  # by step
     env: list[str]  # the names of the variables that the manifest set
     results: dict[str, Result]  # by the question's key
+    answers: Kept | None = None  # None if none were kept, as before Lyra 0.4
 
 
 def saved_names(home: Path, project: str) -> list[str]:
@@ -78,7 +90,9 @@ def refuse_partial(before: Saved, name: str, questions: Sequence[Question]) -> N
         )
 
 
-def save(home: Path, project: str, name: str, comparison: Comparison, replace: bool = False) -> None:
+def save(
+    home: Path, project: str, name: str, comparison: Comparison, replace: bool = False, answers: Kept | None = None
+) -> None:
     """Keep the project as it was in this comparison: its baseline, without the variants."""
     may_save(home, project, name, replace, comparison.against)
     row = comparison.baseline
@@ -95,6 +109,7 @@ def save(home: Path, project: str, name: str, comparison: Comparison, replace: b
         "args": row.args,
         "env": row.env,
         "results": {key: asdict(result) for key, result in row.results.items()},
+        "answers": answers and answers.model_dump(),
     }
     path = _path(home, project, name)
     try:

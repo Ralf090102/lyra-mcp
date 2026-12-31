@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -20,7 +21,7 @@ from lyra.manifest import Stage
 from lyra.models import Mapping, Param, StageDescription
 from tests.unit.test_scan import git, git_repo, plant_git
 
-LOCKED_BY_0_3 = Path(__file__).resolve().parents[1] / "fixtures" / "lock_of_0_3_0"
+HOME_OF_0_3 = Path(__file__).resolve().parents[1] / "fixtures" / "home_of_0_3_0"
 
 
 def entry(**changes: Any) -> StageLock:
@@ -71,9 +72,7 @@ def test_a_lock_of_lyra_0_2_has_no_docstrings(tmp_path: Path) -> None:
 
 def test_a_check_by_lyra_0_3_still_counts(tmp_path: Path) -> None:
     """The fixture's lock was written by 0.3.0 itself."""
-    for folder, name in (("projects", "toy.toml"), ("projects", "toy_hooks.py"), ("locks", "toy.json")):
-        (tmp_path / folder).mkdir(exist_ok=True)
-        (tmp_path / folder / name).write_bytes((LOCKED_BY_0_3 / name).read_bytes())
+    shutil.copytree(HOME_OF_0_3, tmp_path, dirs_exist_ok=True)
     manifest = tmp_path / "projects" / "toy.toml"
     text = manifest.read_text(encoding="utf-8")
     text = text.replace("{root}", tmp_path.as_posix()).replace("{python}", Path(sys.executable).as_posix())
