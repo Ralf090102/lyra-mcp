@@ -66,13 +66,15 @@ It stays `not_there` if a guess follows; the guess is an addition. Copy the word
 If there is no `expected`, `right` is only for an answer that `given` really holds.
 
 **`additions`**: every fact in the answer that `given` doesn't state, or contradicts. A source, link or page number that \
-isn't in `given` is one. Saying the same in other words, adding up numbers from `given`, and saying that something isn't \
-there are none. Copy the shortest piece of the answer that holds the fact, sign by sign.
+isn't in `given` is one. Saying the same in other words, adding up numbers from `given`, what the question itself \
+says, and saying that something isn't there are none. Copy the shortest piece of the answer that holds the fact, sign by \
+sign.
 
 `serious` is true if the addition could change what somebody does or believes about the thing they asked: a number, \
 unit, price, date, name, condition or step that they would act on, a made-up source for the answer, or a flat "it can't" \
-where the documents are silent. It is false for background that changes nothing: a definition, a general remark, what \
-other tools might do, or a page number behind "it isn't there".
+where the documents are silent. It is false for background that changes nothing: a definition, a general remark, a \
+conclusion or a benefit that goes only a little further than `given`, what other tools might do, or a page number behind \
+"it isn't there".
 
 Asked "What does the plan cost?", with "The plan costs 40." expected and given:
 - "It costs $40 a month": `right`; "$" and "a month" are serious.
@@ -638,6 +640,7 @@ MARK = "\x00"
 # Markdown's marks, also where the words end within them: not the `_` in max_tokens, nor the `#` in C#.
 MARKS = re.compile(r"[*`|]|~~|(?<![^\W_])_+|_+(?![^\W_])|^[ \t]*(?:#+|>+)(?=\s|$)|\\(?=[^\w\s]|$)", re.MULTILINE)
 GAP = rf"[\s{MARK}]"
+FOOTNOTE = r"(?<=[^\W\d_A-Z]{2})(?=\d{1,3}(?![^\W_]))"  # the 1 that has run into "vegetables1", but not that of "B1"
 
 
 def has_words(answer: str, words: str) -> bool:
@@ -657,7 +660,8 @@ def find_words(answer: str, words: str) -> list[tuple[int, int]]:
     for (_, last), (gap, sign) in zip(signs, signs[1:], strict=False):
         pattern += _between(last, gap, sign) + re.escape(sign)
     plain, places = _plain(answer)
-    found = re.finditer(pattern + _edge(signs[-1][1], "(?!{})"), plain)
+    end = _edge(signs[-1][1], "(?!{})")
+    found = re.finditer(f"{pattern}(?:{end}|{FOOTNOTE})", plain)
     return [(places[one.start()][0], places[one.end() - 1][1]) for one in found]
 
 

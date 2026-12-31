@@ -266,6 +266,14 @@ def test_answers_that_come_later_are_added_as_further_batches(tmp_path: Path) ->
         ("costs ... month", "costs 40 a month", False),
         ("料金", "この料金は高い", True),
         ("wait… no", "wait... no", True),
+        # A footnote's number that has run into the word, as models write them.
+        ("and vegetables", "crops and vegetables1. Corn is", True),
+        ("prohibiting it", "signed legislation prohibiting it12.", True),
+        ("vegetables", "vegetables1a", False),
+        ("vegetable", "vegetables1", False),
+        ("vitamin B", "vitamin B12", False),
+        ("GPT", "GPT4", False),
+        ("in 1971", "in 19711.", False),
     ],
 )
 def test_words_are_looked_for_in_the_answer(words: str, answer: str, there: bool) -> None:

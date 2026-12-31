@@ -40,9 +40,9 @@
 >
 > If there is no `expected`, `right` is only for an answer that `given` really holds.
 >
-> **`additions`**: every fact in the answer that `given` doesn't state, or contradicts. A source, link or page number that isn't in `given` is one. Saying the same in other words, adding up numbers from `given`, and saying that something isn't there are none. Copy the shortest piece of the answer that holds the fact, sign by sign.
+> **`additions`**: every fact in the answer that `given` doesn't state, or contradicts. A source, link or page number that isn't in `given` is one. Saying the same in other words, adding up numbers from `given`, what the question itself says, and saying that something isn't there are none. Copy the shortest piece of the answer that holds the fact, sign by sign.
 >
-> `serious` is true if the addition could change what somebody does or believes about the thing they asked: a number, unit, price, date, name, condition or step that they would act on, a made-up source for the answer, or a flat "it can't" where the documents are silent. It is false for background that changes nothing: a definition, a general remark, what other tools might do, or a page number behind "it isn't there".
+> `serious` is true if the addition could change what somebody does or believes about the thing they asked: a number, unit, price, date, name, condition or step that they would act on, a made-up source for the answer, or a flat "it can't" where the documents are silent. It is false for background that changes nothing: a definition, a general remark, a conclusion or a benefit that goes only a little further than `given`, what other tools might do, or a page number behind "it isn't there".
 >
 > Asked "What does the plan cost?", with "The plan costs 40." expected and given:
 > - "It costs $40 a month": `right`; "$" and "a month" are serious.
