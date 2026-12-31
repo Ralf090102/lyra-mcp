@@ -26,6 +26,7 @@ from mcp.client.stdio import stdio_client
 from mcp_types import CallToolResult
 
 from lyra.engine import Engine
+from lyra.questions import read_questions
 from tests.integration.test_measure_toy import SET
 from tests.toy import TOY_ROOT, events, make_home
 from tests.unit.test_process import TARGETS, exists, lines, wait_for
@@ -750,7 +751,12 @@ def test_questions_are_added_all_or_none(connect: Connect, tmp_path: Path) -> No
     new = {"query": "Is this new?", "expect": ["words from a passage"]}
     for wrong, expected in [
         ({"query": "Who?", "expect": ["cat"]}, "fewer than 8 letters"),
-        ({"query": "do CATS purr or do dogs  bark", "expect": []}, "question 1 asks the same"),
+        (
+            {"query": "do CATS purr or do dogs  bark", "expect": []},
+            "question 1 asks the same. To change that one, edit",
+        ),
+        ({"query": "Who?", "expect": [], "facts": ["Jane"]}, "`facts` are of an answer"),
+        ({**new, "query": "Who?", "facts": ["--"]}, "the fact '--' has no letter or digit"),
         ({"query": "Who?"}, "expect"),
         ({"query": "Who?", "expect": [], "quote": "x"}, "quote"),
     ]:
@@ -758,6 +764,8 @@ def test_questions_are_added_all_or_none(connect: Connect, tmp_path: Path) -> No
     assert "unknown project 'toi'. Known: toy" in lyra.error("add_questions", project="toi", questions=[new])
     assert "unknown project" in lyra.error("add_questions", project="../projects/toy", questions=[new])
     assert contents(home) == files
+    lyra.data("add_questions", project="toy", questions=[new | {"facts": ["49", "month"]}])
+    assert read_questions(home / "questions" / "toy.toml")[-1].facts == ("49", "month")
 
 
 def test_the_list_of_projects_tells_of_questions_and_variants(connect: Connect, tmp_path: Path) -> None:

@@ -22,6 +22,16 @@ MIN_QUOTE = 8  # letters and digits; anything shorter is in too many passages
 KEPT_CONTROLS = "\t\n\r"
 END = re.compile(r"(?<=[^\s.?!])[.?!]+$")  # after a word; a sign that stands alone is part of the question
 
+# A number with its signs, and the ways to group its thousands. The spaces are those that keep a line from breaking.
+NUMBER = re.compile(r"\d+(?:[.,]\d+)*")
+GROUPED = re.compile(r"\d{1,3}(?:([.,])\d{3}(?!\d))(?:\1\d{3}(?!\d))*")
+SPACED = re.compile(r"(?<!\d)\d{1,3}(?:[\u00a0\u2009\u202f]\d{3})+(?!\d)")
+POINT, BREAK = "\x00", "\x01"  # in a spelling: a number's decimal point, and what stood between two numbers
+# Thai to Khmer, Japanese, Chinese and Korean, where a word ends without a space, or with a particle stuck to it.
+UNSPACED = re.compile(
+    "[\u0e00-\u109f\u1780-\u17ff\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af\uf900-\ufaff\U00020000-\U0003ffff]"
+)
+
 _adding = threading.Lock()
 
 
@@ -42,15 +52,45 @@ def _essence(text: str) -> str:
     return "".join(filter(str.isalnum, folded))
 
 
+def _spelling(text: str) -> tuple[str, list[bool]]:
+    """The letters and digits that facts are compared by, and for each whether it belongs to the one before it.
+
+    Unlike in `_essence`, a number keeps its decimal point, and two numbers stay apart: 4.90 isn't 490, and 2-3 isn't 23.
+    """
+
+    def plain(number: re.Match[str]) -> str:
+        grouped = GROUPED.match(number[0])
+        whole = re.sub("[.,]", "", grouped[0]) if grouped else ""
+        return whole + re.sub("[.,]", POINT, number[0][grouped.end() if grouped else 0 :])
+
+    text = SPACED.sub(lambda number: re.sub(r"\s", "", number[0]), text.replace(POINT, " "))
+    folded = unicodedata.normalize("NFKC", unicodedata.normalize("NFKC", text).casefold())
+    signs, stuck = [], []
+    last, near = "", False  # the last one that was kept, and whether nothing has been left out since
+    for char in NUMBER.sub(plain, folded):
+        if not char.isalnum() and char != POINT:
+            near = False
+            continue
+        if not near and last.isdigit() and char.isdigit():
+            signs.append(BREAK)
+            stuck.append(False)
+        signs.append(char)
+        stuck.append(near and not UNSPACED.match(last) and not UNSPACED.match(char))
+        last, near = char, True
+    return "".join(signs), stuck
+
+
 @dataclass(frozen=True)
 class Question:
     query: str
     expect: tuple[str, ...]  # quotes, of which one is enough; empty: nothing in the data answers it
     reference: str | None = None
+    facts: tuple[str, ...] = ()  # words or numbers that a right answer has, each of them
 
     @property
     def key(self) -> str:
-        """Stands for the question in saved results, which hold no text of it."""
+        """Stands for the question in saved results, which hold no text of it. Facts may be added later, so they don't
+        count."""
         return hashlib.sha256(json.dumps([self.query, self.expect, self.reference]).encode("utf-8")).hexdigest()[:12]
 
     @property
@@ -61,6 +101,21 @@ class Question:
         """Whether a document holds one of the quotes."""
         found = _essence(content)
         return any(quote in found for quote in self._quotes)
+
+    def has_facts(self, answer: str) -> bool:
+        """Whether an answer has each of the facts, and none of them only as a part of another word or number."""
+        text, stuck = _spelling(answer)
+
+        def has(fact: str) -> bool:
+            start = text.find(fact)
+            while start >= 0:
+                end = start + len(fact)
+                if not stuck[start] and (end == len(text) or not stuck[end]):
+                    return True
+                start = text.find(fact, start + 1)
+            return False
+
+        return all(has(_spelling(fact)[0]) for fact in self.facts)
 
     @cached_property
     def _quotes(self) -> list[str]:
@@ -134,12 +189,16 @@ def _parse(path: Path, data: bytes) -> list[Question]:
         problems.append("each question needs a table of its own, under [[questions]] with two brackets")
     if problems:
         raise QuestionError([f"{path.name}: {problem}" for problem in problems])
-    return [Question(table["query"], tuple(table["expect"]), table.get("reference")) for table in tables]
+    return [
+        Question(table["query"], tuple(table["expect"]), table.get("reference"), tuple(table.get("facts", [])))
+        for table in tables
+    ]
 
 
 def _table(question: Question) -> dict[str, Any]:
     """The question as the file has it."""
     table = {"query": question.query, "expect": list(question.expect), "reference": question.reference}
+    table["facts"] = list(question.facts) or None
     return {name: value for name, value in table.items() if value is not None}
 
 
@@ -159,7 +218,8 @@ def _problems(tables: list[Any], old: list[Question] | None = None) -> list[str]
         if isinstance(query, str) and query.strip():
             first = asked.setdefault(_topic(query), f"{word} {number}")
             if first != f"{word} {number}":
-                found.append(f"{first} asks the same")
+                there = first.startswith("question") and old is not None
+                found.append(f"{first} asks the same" + (". To change that one, edit the file" if there else ""))
         problems += [f"{word} {number}{_start(query)}: {mistake}" for mistake in found]
     return problems
 
@@ -184,7 +244,7 @@ def _start(query: Any) -> str:
 def _mistakes(table: Any) -> list[str]:
     if not isinstance(table, dict):
         return ["must be a table"]
-    found = [f"`{key}`: unknown key" for key in table if key not in ("query", "expect", "reference")]
+    found = [f"`{key}`: unknown key" for key in table if key not in ("query", "expect", "reference", "facts")]
     query, expect = table.get("query"), table.get("expect")
     if "query" not in table:
         found.append("`query` is missing")
@@ -204,6 +264,13 @@ def _mistakes(table: Any) -> list[str]:
         ]
     if not isinstance(table.get("reference", ""), str):
         found.append("`reference` must be text")
+    facts = table.get("facts", [])
+    if not isinstance(facts, list) or not all(isinstance(fact, str) for fact in facts):
+        found.append("`facts` must be a list of texts")
+    elif facts and expect == []:
+        found.append("`facts` are of an answer, and `expect` says that there is none")
+    else:
+        found += [f"the fact {fact[:40]!r} has no letter or digit" for fact in facts if not _spelling(fact)[0]]
     return found
 
 

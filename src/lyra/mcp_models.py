@@ -421,6 +421,11 @@ class NewQuestion(_Model):
         "Empty: nothing in the data answers it"
     )
     reference: str | None = Field(default=None, description="the right answer, for an evaluate stage that takes one")
+    facts: list[str] = Field(
+        default=[],
+        description="words or numbers that every right answer has, whatever its wording, so that answers can be checked "
+        "without a judge. As short as they can be: `49`, not `49 euros a month`",
+    )
 
 
 class QuestionSet(_Model):

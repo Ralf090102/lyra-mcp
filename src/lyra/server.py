@@ -225,7 +225,8 @@ def build(engine: Engine) -> MCPServer:
             if project not in known:
                 raise NotFoundError("project", project, known)
             path = questions_path(engine.home, project)
-            add_questions(path, [Question(one.query, tuple(one.expect), one.reference) for one in questions])
+            new = [Question(one.query, tuple(one.expect), one.reference, tuple(one.facts)) for one in questions]
+            add_questions(path, new)
             now = read_questions(path)
             without = sum(not question.answerable for question in now)
             return QuestionSet(project=project, questions=len(now), without_an_answer=without)
