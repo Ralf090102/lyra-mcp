@@ -747,3 +747,20 @@ def test_p_is_printed_on_its_side_of_the_limit(p: float, text: str) -> None:
 )
 def test_a_number_in_a_table_has_no_exponent(value: float | None, digits: int, text: str) -> None:
     assert number(value, digits) == text
+
+
+def test_progress_says_what_was_there(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    from lyra.cli import _Progress
+
+    monkeypatch.setattr("sys.stderr.isatty", lambda: True)
+    progress = _Progress()
+    for row, done in [("baseline", 5), ("baseline", 6), ("baseline", 7), ("wide", 1), ("wide", 7)]:
+        progress(row, done, 7)
+    said = [text.strip() for text in capsys.readouterr().err.split("\r") if text]
+    assert said == [
+        "baseline 5 of 7, 4 were there already",
+        "baseline 6 of 7, 4 were there already",
+        "baseline 7 of 7",
+        "wide 1 of 7",
+        "wide 7 of 7",
+    ]

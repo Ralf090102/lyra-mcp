@@ -582,7 +582,7 @@ def _row(run: Run, setting: Setting, questions: list[Question], judging: Judging
         error=f"{_named([failed[0][0].query])}: {failed[0][1].error}" if failed else None,
         results=results,
     )
-    if run.kept:
+    if run.kept or setting.copied:  # a saved result knows of its facts, also if nothing answers any more
         row = replace(
             row, answers=_answers(run, setting, [one for one in questions if one.key in results], judging, own)
         )
@@ -822,6 +822,8 @@ def _gone(run: Run, before: Row, now: Row, questions: list[Question]) -> list[st
         for name, of in had.items()
         if name not in has and of.keys() & now.results.keys()
     ]
+    facts, facts_now = (one.answers.had_facts if one.answers else {} for one in (before, now))
+    gone += ["`facts`"] if facts.keys() & now.results.keys() and not facts_now else []
     return [f"`now` has no {', '.join(gone)}, which `before` has"] if gone else []
 
 

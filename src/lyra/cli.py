@@ -34,6 +34,7 @@ from lyra.errors import (
 )
 
 if TYPE_CHECKING:
+    from lyra.answers import Run
     from lyra.engine import Engine, StageRun
     from lyra.manifest import Manifest, Stage
     from lyra.measure import Case, Comparison, Row
@@ -44,6 +45,7 @@ FINISH_WITHIN_S = 2.0
 SHOWN = 80  # characters of a text in the output
 GIVEN_SHOWN = 200  # of what a model was given, enough to see how it starts and how the first two texts are joined
 LISTED = 20  # questions in one list
+WIDTH = 80  # of a terminal, for the table
 NOTHING = {
     "retrieve": "the check query found nothing; choose one your data answers",
     "rerank": "it kept none of the documents it was given, so the shape of its result can't be seen",
@@ -58,6 +60,10 @@ expect = ["words from the passage that answers it"]
 query = "What does a cat cost per month?"
 expect = []  # nothing in the data answers it
 """
+KEPT = (
+    "Answers, and the texts of your documents that the model was given for them, are kept on this computer, in "
+    "~/.lyra/answers/<project>, until a newer comparison is complete."
+)
 # The kind of stage whose result is an input of others.
 SUPPLIERS = {"documents": "retrieve", "answer": "generate"}
 
@@ -111,6 +117,20 @@ class _Console:
 
                 traceback.print_exception(error)
             print(_printable(f"lyra: {text}"), file=sys.stderr, flush=True)
+
+    def warn(self, text: str) -> None:
+        self.go_on()
+        self._mention(text)
+
+    def last_words(self, text: str) -> None:
+        """Say this if the user has interrupted the command, and end the work then."""
+        if self.exit_code in (INTERRUPTED, TERMINATED):
+            self._mention(text)
+        self.go_on()
+
+    def _mention(self, text: str) -> None:
+        with contextlib.suppress(OSError):
+            print(f"lyra: {text}", file=sys.stderr, flush=True)
 
 
 def _supervise(console: _Console, work: Callable[[], int], close: Callable[[], None]) -> int:
@@ -402,10 +422,12 @@ class _Progress:
 
     def __init__(self) -> None:
         self.width = 0
+        self.there: dict[str, int] = {}  # by row, how many answers it had when it began
         self.shown = sys.stderr is not None and sys.stderr.isatty()
 
     def __call__(self, row: str, done: int, total: int) -> None:
-        self.show(f"{row} {done} of {total}")
+        there = self.there.setdefault(row, done - 1)
+        self.show(f"{row} {done} of {total}" + (f", {there} were there already" if there and done < total else ""))
 
     def show(self, text: str) -> None:
         if self.shown:
@@ -414,9 +436,17 @@ class _Progress:
             self.width = len(text)
 
 
-def _compare(engine: Engine, args: argparse.Namespace, console: _Console) -> int:
-    from dataclasses import asdict
+def _manifest(engine: Engine, name: str) -> Manifest:
+    projects = {project.name: project for project in engine.projects()}
+    if name not in projects:
+        raise NotFoundError("project", name, projects)
+    manifest = projects[name].manifest
+    if manifest is None:
+        raise ManifestError(projects[name].problems)
+    return manifest
 
+
+def _compare(engine: Engine, args: argparse.Namespace, console: _Console) -> int:
     from lyra.measure import measure
     from lyra.questions import questions_path, read_questions
     from lyra.results import load, may_save, save
@@ -426,12 +456,7 @@ def _compare(engine: Engine, args: argparse.Namespace, console: _Console) -> int
     if args.allow_lost is not None and not args.against:
         raise InputError("--allow-lost goes with --against")
     name, home = args.project, engine.home
-    projects = {project.name: project for project in engine.projects()}
-    if name not in projects:
-        raise NotFoundError("project", name, projects)
-    manifest = projects[name].manifest
-    if manifest is None:
-        raise ManifestError(projects[name].problems)
+    manifest = _manifest(engine, name)
     for variant in args.variants:
         if variant not in manifest.variants:
             raise NotFoundError("variant", variant, manifest.variants)
@@ -448,7 +473,16 @@ def _compare(engine: Engine, args: argparse.Namespace, console: _Console) -> int
     progress.show(f"{name}: loading")
     try:
         done = measure(
-            engine, name, args.pipeline, variants, questions, before=before, save_as=args.save, progress=progress
+            engine,
+            name,
+            args.pipeline,
+            variants,
+            questions,
+            before=before,
+            save_as=args.save,
+            runs=args.runs,
+            fresh=args.fresh,
+            progress=progress,
         )
     except (ContractError, ShapeError, StageFailed, StageTimeout, WorkerError) as error:  # it was run, and it failed
         progress.show("")
@@ -456,12 +490,10 @@ def _compare(engine: Engine, args: argparse.Namespace, console: _Console) -> int
         return FAILED
     finally:
         progress.show("")
-    if args.json:
-        console.say(json.dumps(asdict(done), default=lambda at: at.isoformat(), indent=2))
-    else:
-        for line in _report(done, missed=not variants):
-            console.say(line)
-    code = _outcome(done, args.allow_lost or 0)
+    if done.run and done.run.asked:
+        again = "the same command without --fresh" if args.fresh else "the same command"
+        console.last_words(f"{done.run.asked} of {done.run.of} answers are there, and {again} goes on from there")
+    code = _told(done, args, console, missed=not variants)
     if args.save:
         try:
             save(home, name, args.save, done, args.replace)
@@ -473,8 +505,55 @@ def _compare(engine: Engine, args: argparse.Namespace, console: _Console) -> int
     return code
 
 
+def _answers(engine: Engine, args: argparse.Namespace, console: _Console) -> int:
+    """What `compare` shows of a run that is complete, without asking anything."""
+    from lyra.answers import newest_complete, read_run, when
+    from lyra.judging import open_judging
+    from lyra.measure import show
+    from lyra.questions import questions_path, read_questions
+    from lyra.results import load
+
+    name, home, above = args.project, engine.home, []
+    manifest = _manifest(engine, name)
+
+    def far(run: Run) -> str:
+        done, of = run.there
+        return f"isn't complete: it has {done} of {of} answers. The same `lyra compare` goes on with it"
+
+    if args.name:
+        kept = load(home, name, args.name).answers
+        if kept is None:
+            raise InputError(f"{args.name!r} has no answers, since its pipeline has no step that answers")
+        run = read_run(home, name, kept.run)
+    else:
+        complete, later = newest_complete(home, name)
+        if complete is None:
+            why = f"the run of {when(later.about.at)} {far(later)}" if later else f"`lyra compare {name}` asks for them"
+            raise InputError(f"there are no answers of {name} to show: {why}")
+        run = complete
+        above = [f"a newer run, of {when(later.about.at)}, {far(later)}"] if later else []
+    if args.allow_lost is not None and not run.about.against:
+        raise InputError("--allow-lost is for a run that was compared with a saved result, by --against")
+    done = show(run, open_judging(run), manifest, read_questions(questions_path(home, name)), above)
+    return _told(done, args, console, missed=len(done.rows) == (2 if done.against else 1))
+
+
+def _told(done: Comparison, args: argparse.Namespace, console: _Console, missed: bool) -> int:
+    """Say the comparison, and return the exit code that goes with it."""
+    from dataclasses import asdict
+
+    if args.json:
+        console.say(json.dumps(asdict(done), default=lambda at: at.isoformat(), indent=2))
+    else:
+        for line in _report(done, missed):
+            console.say(line)
+    if done.against and done.run and done.run.waiting:
+        console.warn("not all answers are judged yet, so right and made up don't count")
+    return _outcome(done, args.allow_lost or 0)
+
+
 def _outcome(done: Comparison, allowed: int) -> int:
-    from lyra.measure import SCORES
+    from lyra.measure import MADE_UP, RIGHT, SCORES
 
     if done.unfinished or any(row.failed for row in done.rows):
         return FAILED
@@ -483,14 +562,22 @@ def _outcome(done: Comparison, allowed: int) -> int:
     before, now = done.rows[0], done.baseline
     had = [name for name, share in (("found", before.found), ("silent", before.silent)) if share]
     had = had or [SCORES + name for name in before.scores]
-    if not had or not all(name in now.against and now.against[name].pairs for name in had):
+    compared = {name for name, one in now.against.items() if one.pairs}
+    facts, facts_now = (one.answers.had_facts if one.answers else {} for one in (before, now))
+    if not had and (facts.keys() & facts_now.keys() or compared & {RIGHT, MADE_UP}):
+        pass  # neither documents nor scores, but answers
+    elif not had or not compared.issuperset(had):
         return FAILED  # nothing was judged, which is no pass
-    lost = 0  # questions without a score that they had
+    # Questions that are worse off, by their documents or facts, and those without a score that they had.
+    keys = {case.query for case in now.lost}
+    lost = 0
     for key, then in before.results.items():
         scores = now.results[key].scores
         lost += any(score is not None and scores.get(name) is None for name, score in then.scores.items())
-    worse = any(one.verdict == "worse" for name, one in now.against.items() if name.startswith(SCORES))
-    return FAILED if worse or max(len(now.lost), lost) > allowed else OK
+    gone = sum(one.had and key not in facts_now for key, one in facts.items())  # nobody knows any more
+    counting = [name for name in now.against if name.startswith(SCORES) or name in (RIGHT, MADE_UP)]
+    worse = any(now.against[name].verdict == "worse" for name in counting)
+    return FAILED if worse or max(len(keys) + gone, lost) > allowed else OK
 
 
 def _report(done: Comparison, missed: bool) -> Iterator[str]:
@@ -504,8 +591,12 @@ def _report(done: Comparison, missed: bool) -> Iterator[str]:
     )
     if done.against:
         yield f"before: the saved result {done.against}"
+    yield from done.run.notes if done.run else []
     yield ""
     yield from _table(done.rows, done.lower_is_better)
+    if done.run and (waiting := done.run.to_judge - done.run.judged):
+        many = "1 answer waits" if waiting == 1 else f"{waiting} answers wait"
+        yield f'\n{many} for a judge. Ask Claude: "Judge the answers of {done.project}"'
     for row in others:
         yield f"\n{row.name} against {first.name}"
         if not row.results:
@@ -524,25 +615,43 @@ def _report(done: Comparison, missed: bool) -> Iterator[str]:
     if said := notes(done):
         yield "\nNotes"
     yield from (f"  {note}" for note in said)
+    if done.run and done.run.page:
+        yield f"\nThe answers side by side: {done.run.page}"
 
 
 def _table(rows: list[Row], lower_is_better: Collection[str]) -> Iterator[str]:
-    from lyra.report import columns
+    """The numbers of each row in one line. If that is too long for a terminal, in several tables, of which one begins
+    with what there is to say of the answers."""
+    from dataclasses import replace
 
-    table: list[tuple[str, list[str]]] = []
+    from lyra.report import Column, columns
+
+    def width(column: Column) -> int:
+        return max(map(len, [column.name, *column.cells]))
+
+    found = []
     for column in columns(rows, lower_is_better):
         if any(column.between):
             widths = max(map(len, column.cells)), max(map(len, column.between))
             cells = [f"{a:>{widths[0]}}  {b:<{widths[1]}}" for a, b in zip(column.cells, column.between, strict=True)]
-            table.append((column.name.ljust(len(cells[0])), cells))
-        else:
-            table.append((column.name, column.cells))
-    names = max(len(row.name) for row in rows)
-    for name, line in zip(
-        ["", *(row.name for row in rows)], zip(*([head, *cells] for head, cells in table), strict=True), strict=True
-    ):
-        cells = [cell.rjust(max(len(head), *map(len, of))) for cell, (head, of) in zip(line, table, strict=True)]
-        yield "  ".join([name.ljust(names), *cells]).rstrip()
+            column = replace(column, name=column.name.ljust(len(cells[0])), cells=cells)
+        found.append(column)
+    names = ["", *(row.name for row in rows)]
+    first = max(map(len, names))
+    tables: list[list[Column]] = [[]]
+    fits = first + sum(2 + width(column) for column in found) <= WIDTH
+    for before, column in zip([None, *found], found, strict=False):
+        wide = first + sum(2 + width(one) for one in [*tables[-1], column])
+        answers = before and column.of_answers and not before.of_answers
+        if not fits and tables[-1] and (wide > WIDTH or answers):
+            tables.append([])
+        tables[-1].append(column)
+    for number, table in enumerate(tables):
+        if number:
+            yield ""
+        for name, line in zip(names, zip(*([one.name, *one.cells] for one in table), strict=True), strict=True):
+            cells = [cell.rjust(width(one)) for cell, one in zip(line, table, strict=True)]
+            yield "  ".join([name.ljust(first), *cells]).rstrip()
 
 
 def _verdicts(row: Row, lower_is_better: Collection[str]) -> Iterator[str]:
@@ -633,7 +742,7 @@ def _parser() -> argparse.ArgumentParser:
     check.add_argument("--signatures", action="store_true", help=signatures)
 
     says = "ask the project's own questions, and say what a variant or a change makes better or worse"
-    compare = commands.add_parser("compare", parents=[common], help=says)
+    compare = commands.add_parser("compare", parents=[common], help=says, description=f"{says}. {KEPT}")
     compare.add_argument("project", help="whose questions are asked")
     compare.add_argument("pipeline", nargs="?", help="can be left out if only one has a retrieve or rerank step")
     variant = "a variant of the manifest to compare with the project as it is; can be given more than once"
@@ -644,6 +753,19 @@ def _parser() -> argparse.ArgumentParser:
     allow = "with --against: how many questions may be lost (default: 0)"
     compare.add_argument("--allow-lost", type=_count, metavar="N", help=allow)
     compare.add_argument("--json", action="store_true", help="print everything as one JSON object")
+    runs = "how often each question is asked in each row, 1 to 10 (default: 1)"
+    compare.add_argument("--runs", type=int, default=1, metavar="N", help=runs)
+    compare.add_argument(
+        "--fresh", action="store_true", help="ask anew, instead of going on with the answers there are"
+    )
+
+    says = "show the answers that `compare` has kept, and what was judged of them, without running anything"
+    answers = commands.add_parser("answers", parents=[common], help=says, description=f"{says}. {KEPT}")
+    answers.add_argument("project", help="whose answers are shown")
+    answers.add_argument("name", nargs="?", help="of a saved result (default: the newest comparison that is complete)")
+    allow = "if it was against a saved result: how many questions may be lost (default: 0)"
+    answers.add_argument("--allow-lost", type=_count, metavar="N", help=allow)
+    answers.add_argument("--json", action="store_true", help="print everything as one JSON object")
     commands.add_parser("serve", parents=[common], help="run the MCP server over stdin and stdout")
     return parser
 
@@ -668,5 +790,5 @@ def main() -> int:
     from lyra.engine import Engine
 
     engine = Engine(args.home)
-    work = _check if args.command == "check" else _compare
+    work = {"check": _check, "compare": _compare, "answers": _answers}[args.command]
     return _supervise(console, lambda: work(engine, args, console), engine.close)

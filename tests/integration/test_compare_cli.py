@@ -234,8 +234,7 @@ def test_a_variant_that_changes_nothing_and_a_score_of_which_lower_is_better(hom
     )
     edit(manifest, ("args = { retrieve = { k = 3 } }", "args = { rerank = { top_k = 1 } }"))
     done = lyra(home, "compare", "toy", "full", "--with", "wide")
-    head, *_ = done.stdout.splitlines()[2:]
-    assert "  overlap  context_chars (lower is better)  seconds" in head, done.stdout
+    assert "  overlap\n" in done.stdout and "  context_chars (lower is better)  seconds\n" in done.stdout
     assert re.search(r"\n  context_chars \(lower is better\) +(better|can't tell) ", done.stdout), done.stdout
     assert json.loads(lyra(home, "compare", "toy", "full", "--json").stdout)["lower_is_better"] == ["context_chars"]
 

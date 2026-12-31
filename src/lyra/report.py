@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Collection, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from lyra.measure import LOWER, MADE_UP, RIGHT, SCORES, Comparison, Difference, Mean, Row, Share
 from lyra.stats import SIGNIFICANT
@@ -17,35 +17,38 @@ class Column:
     cells: list[str]
     between: list[str] = field(default_factory=list)  # for a share, where the true one lies, or nothing
     measured: str = ""  # as in `Row.against`, if rows are judged by it
+    of_answers: bool = False
 
 
 def columns(rows: Sequence[Row], lower_is_better: Collection[str]) -> list[Column]:
     """Those that a row has a number for."""
     found: list[Column] = []
 
-    def add(name: str, of: Callable[[Row], Share | Mean | None], between: bool = False, measured: str = "") -> None:
-        shares = [of(row) for row in rows]
+    def add(name: str, shares: list[Share | Mean | None], between: bool = False, measured: str = "") -> None:
         if any(shares):
             spans = [_between(one) for one in shares] if between else []
             found.append(Column(name, [_share(one) for one in shares], spans, measured))
 
-    def count(name: str, of: Callable[[Row], float | None], text: Callable[[float], str], measured: str = "") -> None:
-        values = [of(row) for row in rows]
+    def count(name: str, values: Sequence[float | None], text: Callable[[float], str], measured: str = "") -> None:
         if any(value is not None for value in values):
             found.append(Column(name, ["-" if one is None else text(one) for one in values], measured=measured))
 
-    add("found", lambda row: row.found, True, "found")
+    add("found", [row.found for row in rows], True, "found")
     # After the last step it is `found`.
     for step in dict.fromkeys(step for row in rows for step in list(row.found_after)[:-1]):
         found.append(Column(f"after {step}", [str(row.found_after.get(step, "-")) for row in rows]))
-    add("silent", lambda row: row.silent, measured="silent")
-    count("rank", lambda row: row.rank, "{:.2f}".format, "rank")
-    count("characters", lambda row: row.characters, "{:.0f}".format)
-    add("facts", lambda row: row.answers.facts if row.answers else None)
-    add("right", lambda row: row.answers.right if row.answers else None, True, RIGHT)
-    add("made up", lambda row: row.answers.made_up if row.answers else None, True, MADE_UP)
-    count("small", lambda row: row.answers.small if row.answers else None, str)
-    add("not there", lambda row: row.answers.not_there if row.answers else None)
+    add("silent", [row.silent for row in rows], measured="silent")
+    count("rank", [row.rank for row in rows], "{:.2f}".format, "rank")
+    count("characters", [row.characters for row in rows], "{:.0f}".format)
+
+    documents, answers = len(found), [row.answers for row in rows]
+    add("facts", [one.facts if one else None for one in answers])
+    add("right", [one.right if one else None for one in answers], True, RIGHT)
+    add("made up", [one.made_up if one else None for one in answers], True, MADE_UP)
+    count("small", [one.small if one else None for one in answers], str)
+    add("not there", [one.not_there if one else None for one in answers])
+    found[documents:] = [replace(column, of_answers=True) for column in found[documents:]]
+
     for name in dict.fromkeys(name for row in rows for name in row.scores):
         cells = []
         for row in rows:

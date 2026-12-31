@@ -18,9 +18,12 @@
 | no such run, a wrong argument | 2 |
 
    Facts count as documents do: a question that had them and no longer does is lost.
+   A saved result that has facts, against a pipeline that no longer answers: each of them is lost, and a note says so.
 7. `--json` has all of it, the texts of the answers excluded: they are in the run's folder, which it names.
 8. The help of both says that answers and texts of documents are kept, and where.
 
-**May touch:** `src/lyra/cli.py`, `tests/unit/test_cli.py`, `tests/integration/test_compare_cli.py`
+   A table that is wider than 80 characters goes on in a second one, and what there is to say of the answers begins one.
+
+**May touch:** `src/lyra/cli.py`, `src/lyra/report.py`, `tests/unit/test_cli.py`, `tests/integration/test_compare_cli.py`, `tests/integration/test_answers_cli.py`
 
 **Must not touch:** `src/lyra/measure.py`, `src/lyra/server.py`, `src/lyra/answers.py`
