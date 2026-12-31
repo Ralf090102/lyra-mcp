@@ -21,7 +21,7 @@
 
 **Generated input** (`tests/unit/test_invariants.py`): five files were fixed more than twice in v3, so the rules behind those fixes are now attacked with generated input: which questions are the same, a written file is the old one or the new one, a trial keeps the hooks it began with, what `--allow-lost` counts, and what a saved result holds. Three held. Two had a counterexample. `--save` left out questions without a `reference` if a variant needed one; it now refuses. And a number in quotes made another question, the third fault in the same rule, so the user agreed to a simpler one: only capitals, white space and the signs at the end don't count (`plan.md`, Amendments). All 17 deliberate breaks of the five rules as they are now are noticed.
 
-**The User-checks of ticket 10:** Claude read the ten random questions at the user's request on 2026-12-28. Nine are ones that somebody with these documents could ask, one is vague. The user's own trial was on 2026-12-31 (`plan.md`, Post-release). Open: whether its answer helped, which is for the user to say.
+**The User-checks of ticket 10:** Claude read the ten random questions at the user's request on 2026-12-28. Nine are ones that somebody with these documents could ask, one is vague. The user's own trial was on 2026-12-31 (`plan.md`, Post-release), and the user says that its answer helped.
 
 ## v2: done (orchestrated)
 
