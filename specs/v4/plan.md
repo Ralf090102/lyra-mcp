@@ -1,6 +1,6 @@
 ---
 version: 4
-status: building
+status: done
 build: sequential
 ---
 
