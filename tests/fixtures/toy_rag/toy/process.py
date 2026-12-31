@@ -30,14 +30,31 @@ def alive(pid: int) -> bool:
     return True
 
 
-def earlier() -> list[int]:
-    """The processes that have imported this module, as far as the events tell."""
+def born(pid: int) -> int | None:
+    """When it started, in a unit of the system's own. A busy Windows gives a number to another process at once."""
+    if sys.platform == "win32":
+        import ctypes
+
+        times = [ctypes.c_uint64() for _ in range(4)]
+        handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)
+        ctypes.windll.kernel32.GetProcessTimes(handle, *map(ctypes.byref, times))
+        ctypes.windll.kernel32.CloseHandle(handle)
+        return times[0].value
+    try:
+        return int(Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[19])
+    except OSError:
+        return None
+
+
+def earlier() -> list[tuple[int, str]]:
+    """The processes that have imported this module, as far as the events tell, and when they started."""
     file = Path(os.environ["TOY_COUNTER"])
     lines = file.read_text(encoding="utf-8").splitlines() if file.exists() else []
-    return [int(line.split()[1]) for line in lines if line.startswith("process ")]
+    return [(int(line.split()[1]), line.split()[2]) for line in lines if line.startswith("process ")]
 
 
-count(f"process {os.getpid()} beside {[pid for pid in earlier() if alive(pid)]}")
+beside = [pid for pid, start in earlier() if alive(pid) and str(born(pid)) == start]
+count(f"process {os.getpid()} {born(os.getpid())} beside {beside}")
 
 
 def find(query: str, wait_for: str | None = None, die: bool = False) -> list[dict[str, Any]]:

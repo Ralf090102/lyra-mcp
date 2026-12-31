@@ -88,7 +88,7 @@ def seen(run: PipelineRun) -> tuple[str, int]:
 
 def processes(home: Path) -> list[int]:
     """All there have been. Fails if one of them wasn't the only one when it started."""
-    started = [event.split(maxsplit=3) for event in events(home) if event.startswith("process ")]
+    started = [event.split(maxsplit=4) for event in events(home) if event.startswith("process ")]
     assert [beside for *_, beside in started] == ["[]"] * len(started)
     return [int(pid) for _, pid, *_ in started]
 
