@@ -16,9 +16,9 @@ from typing import Any
 
 import pytest
 
-from lyra.cli import _number, _p
 from lyra.engine import KEPT_RUNS, Engine
 from lyra.manifest import load_manifest
+from lyra.report import number, p_value
 from lyra.scan import PLACEHOLDER_QUERY
 from tests.toy import TOY_ROOT, add_citing, events, make_home
 from tests.unit.test_process import exists, wait_for
@@ -638,8 +638,8 @@ if sys.platform != "win32":
 @pytest.mark.parametrize("signals, code", ENDINGS)
 def test_an_interrupted_check_leaves_no_worker(waiting: Waiting, signals: list[int], code: int) -> None:
     process = waiting.start("check")
-    for number in signals:
-        process.send_signal(number)
+    for signum in signals:
+        process.send_signal(signum)
     out, err = process.communicate(timeout=50)
     assert (process.returncode, out.split(), err) == (code, ["demo.find"], "")
     assert not any(map(exists, waiting.workers()))
@@ -730,7 +730,7 @@ def test_an_interrupted_server_cleans_up_and_ends(tmp_path: Path, hangs: bool) -
     ],
 )
 def test_p_is_printed_on_its_side_of_the_limit(p: float, text: str) -> None:
-    assert _p(p) == text
+    assert p_value(p) == text
 
 
 @pytest.mark.parametrize(
@@ -746,4 +746,4 @@ def test_p_is_printed_on_its_side_of_the_limit(p: float, text: str) -> None:
     ],
 )
 def test_a_number_in_a_table_has_no_exponent(value: float | None, digits: int, text: str) -> None:
-    assert _number(value, digits) == text
+    assert number(value, digits) == text

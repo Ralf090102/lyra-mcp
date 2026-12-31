@@ -69,3 +69,4 @@ Those of v3, and:
 
 ## Amendments
 - **2026-12-31, ticket 06:** `engine.py` was to be left alone there. `Trial` got two properties, the manifest and the hooks file as they were when it opened, and `start_anew()`. Without them the fingerprint could be of another state of the files than the one that was run.
+- **2026-12-31, ticket 07:** two files that were to be left alone changed, so that nothing is written twice. `judging.py` says where the judge's words are in an answer, as it already looked for them, and which answers got two labels. What the terminal's table and the page have in common moved from `cli.py` to a new `report.py`.

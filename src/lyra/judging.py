@@ -207,12 +207,22 @@ class Judging:
     @property
     def agreement(self) -> tuple[int, int]:
         """Of so many answers that the judge labelled twice, how many got the same: (the same, twice)."""
-        twice = [
-            (self._judges[item.again], self._judges[item.id])
+        return len(self._twice) - len(self.disagreed), len(self._twice)
+
+    @property
+    def disagreed(self) -> list[tuple[Item, Label, Label]]:
+        """The answers that the judge labelled twice and not the same, with its first and its second label."""
+        return [
+            (item, one, two) for item, one, two in self._twice if (one.does, one.serious) != (two.does, two.serious)
+        ]
+
+    @property
+    def _twice(self) -> list[tuple[Item, Label, Label]]:
+        return [
+            (self._items[item.again], self._judges[item.again], self._judges[item.id])
             for item in self._items.values()
             if item.again in self._judges and item.id in self._judges
         ]
-        return sum((one.does, one.serious) == (two.does, two.serious) for one, two in twice), len(twice)
 
     def doubts(self) -> list[str]:
         """What speaks for a judge that didn't read, for the user."""
@@ -631,22 +641,56 @@ GAP = rf"[\s{MARK}]"
 
 
 def has_words(answer: str, words: str) -> bool:
-    """Whether the answer has these words, sign by sign, and not only as a part of longer ones.
+    return bool(find_words(answer, words))
+
+
+def find_words(answer: str, words: str) -> list[tuple[int, int]]:
+    """Where the answer has these words, sign by sign, and not only as a part of longer ones: from where to where.
 
     White space, Markdown's marks and the kind of quotation mark or dash don't matter. What the words mean does: a judge
     that adds a `$` of its own, or takes `4` from `40`, has made it up.
     """
-    signs = re.findall(rf"({GAP}*)([^\s{MARK}])", _plain(words))
+    signs = re.findall(rf"({GAP}*)([^\s{MARK}])", _plain(words)[0])
     if not signs:
-        return False
+        return []
     pattern = _edge(signs[0][1], "(?<!{})") + re.escape(signs[0][1])
     for (_, last), (gap, sign) in zip(signs, signs[1:], strict=False):
         pattern += _between(last, gap, sign) + re.escape(sign)
-    return re.search(pattern + _edge(signs[-1][1], "(?!{})"), _plain(answer)) is not None
+    plain, places = _plain(answer)
+    found = re.finditer(pattern + _edge(signs[-1][1], "(?!{})"), plain)
+    return [(places[one.start()][0], places[one.end() - 1][1]) for one in found]
 
 
-def _plain(text: str) -> str:
-    return MARKS.sub(MARK, unicodedata.normalize("NFC", text).translate(SAME))
+def _plain(text: str) -> tuple[str, list[tuple[int, int]]]:
+    """The text as words are looked for in it, and for each of its signs from where to where it is in `text`."""
+    signs, places = [], []
+    for start, end in _composed(text):
+        for sign in unicodedata.normalize("NFC", text[start:end]).translate(SAME):
+            signs.append(sign)
+            places.append((start, end))
+    whole = "".join(signs)
+    pieces, kept, last = [], [], 0
+    for mark in MARKS.finditer(whole):
+        pieces += [whole[last : mark.start()], MARK]
+        kept += [*places[last : mark.start()], places[mark.start()]]
+        last = mark.end()
+    return "".join([*pieces, whole[last:]]), kept + places[last:]
+
+
+def _composed(text: str) -> Iterator[tuple[int, int]]:
+    """From where to where the signs go that are one in the normal form, as an `o` and the two dots after it."""
+    if unicodedata.is_normalized("NFC", text):
+        yield from zip(range(len(text)), range(1, len(text) + 1), strict=True)
+        return
+    start = 0
+    for at in range(1, len(text) + 1):
+        if at < len(text):
+            before, sign = text[start:at], text[at]
+            apart = "".join(unicodedata.normalize("NFC", one) for one in (before, sign))
+            if unicodedata.combining(sign) or unicodedata.normalize("NFC", before + sign) != apart:
+                continue
+        yield start, at
+        start = at
 
 
 def _between(last: str, gap: str, sign: str) -> str:

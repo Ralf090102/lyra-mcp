@@ -28,6 +28,7 @@ from lyra.judging import (
     Label,
     Shown,
     cost,
+    find_words,
     has_words,
     make_batches,
     open_judging,
@@ -303,10 +304,31 @@ def test_what_is_copied_from_an_answer_is_found_and_what_is_changed_isnt(seed: i
         in_a_word = any(0 < cut < len(answer) and answer[cut - 1 : cut + 1].isalnum() for cut in (start, end))
         if not any(char.isalnum() or char in "$%" for char in words) or in_a_word or "~" in words:
             continue
-        assert has_words(answer, words), (answer, words)
+        assert any(answer[one:two].strip() in words for one, two in find_words(answer, words)), (answer, words)
         assert not has_words(answer, words + " Z") and not has_words(answer, "€" + words)
         place = chance.choice([n for n, char in enumerate(words) if char.isalnum() or char in "$%"])
         assert not has_words(answer, words[:place] + "Z" + words[place + 1 :])
+
+
+@pytest.mark.parametrize(
+    ("words", "answer", "found"),
+    [
+        ("40 euros", "It is **40** euros.", ["40** euros"]),
+        ("**40** euros", "It is 40 euros.", ["40 euros"]),
+        ("a month", "40 a\r\n  month", ["a\r\n  month"]),
+        ("40", "40 now, 140 then, **40** later", ["40", "40"]),
+        ("wait... no", "so wait… no more", ["wait… no"]),
+        ("die Größe", "e\u0301 die Gro\u0308ße", ["die Gro\u0308ße"]),
+        ("x\u0327\u0308", "ax x\u0308\u0327.", ["x\u0308\u0327"]),
+        ("각 2", "\u1100\u1161\u11a8 2", ["\u1100\u1161\u11a8 2"]),
+        ("Lang\u00adsam", "sehr Lang\u00adsam.", ["Lang\u00adsam"]),
+        ("料金", "**この**料金は", ["料金"]),
+        ("50", "40", []),
+        ("", "40", []),
+    ],
+)
+def test_where_the_words_are(words: str, answer: str, found: list[str]) -> None:
+    assert [answer[start:end] for start, end in find_words(answer, words)] == found
 
 
 # --- labels ------------------------------------------------------------------------------------------------------

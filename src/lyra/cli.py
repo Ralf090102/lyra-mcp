@@ -495,6 +495,8 @@ def _outcome(done: Comparison, allowed: int) -> int:
 
 def _report(done: Comparison, missed: bool) -> Iterator[str]:
     """The comparison as text. `missed` lists the questions that the project misses as it is."""
+    from lyra.report import errors, notes
+
     first, *others = done.rows
     yield (
         f"{done.project}, pipeline {done.pipeline}: {done.answerable} questions with an answer, "
@@ -516,91 +518,43 @@ def _report(done: Comparison, missed: bool) -> Iterator[str]:
     if missed and done.baseline.missed:
         yield f"\nmissed by {done.baseline.name}"
         yield from _listed("  ", done.baseline.missed)
-    if any(row.failed for row in done.rows):
+    if failed := errors(done):
         yield "\nErrors"
-    for row in done.rows:
-        if row.failed:
-            many = f"{row.failed} question{'s' * (row.failed != 1)} failed" + ", the first" * (row.failed > 1)
-            yield textwrap.indent(f"{row.name}: {many}: {row.error}", "  ")
-    notes = [f"{row.name}: {note}" if len(others) > 1 else note for row in others for note in row.notes] + done.notes
-    if notes:
+    yield from (textwrap.indent(one, "  ") for one in failed)
+    if said := notes(done):
         yield "\nNotes"
-    yield from (f"  {note}" for note in notes)
+    yield from (f"  {note}" for note in said)
 
 
 def _table(rows: list[Row], lower_is_better: Collection[str]) -> Iterator[str]:
-    from lyra.measure import LOWER
+    from lyra.report import columns
 
-    def share(share: Any) -> str:
-        return f"{share.count} of {share.of}" if share else "-"
-
-    columns: list[tuple[str, list[str]]] = []
-    if any(row.found for row in rows):
-        found = [share(row.found) for row in rows]
-        between = [f"{row.found.low * 100:.0f}-{row.found.high * 100:.0f}%" if row.found else "" for row in rows]
-        widths = max(map(len, found)), max(map(len, between))
-        cells = [f"{a:>{widths[0]}}  {b:<{widths[1]}}" for a, b in zip(found, between, strict=True)]
-        columns.append(("found".ljust(len(cells[0])), cells))
-        # After the last step it is `found`.
-        for step in dict.fromkeys(step for row in rows for step in list(row.found_after)[:-1]):
-            columns.append((f"after {step}", [str(row.found_after.get(step, "-")) for row in rows]))
-    if any(row.silent for row in rows):
-        columns.append(("silent", [share(row.silent) for row in rows]))
-    if any(row.rank is not None for row in rows):
-        columns.append(("rank", ["-" if row.rank is None else f"{row.rank:.2f}" for row in rows]))
-    if any(row.characters is not None for row in rows):
-        columns.append(("characters", ["-" if row.characters is None else f"{row.characters:.0f}" for row in rows]))
-    for name in dict.fromkeys(name for row in rows for name in row.scores):
-        means = [row.scores.get(name) for row in rows]
-        some = [
-            "" if mean is None or mean.of == len(row.results) else f" of {mean.of}"
-            for row, mean in zip(rows, means, strict=True)
-        ]
-        columns.append(
-            (
-                name + LOWER * (name in lower_is_better),
-                [_number(mean.value if mean else None, 3) + of for mean, of in zip(means, some, strict=True)],
-            )
-        )
-    columns.append(("seconds", [_number(row.seconds, 2) for row in rows]))
-    if any(row.failed for row in rows):
-        columns.append(("failed", [str(row.failed) for row in rows]))
+    table: list[tuple[str, list[str]]] = []
+    for column in columns(rows, lower_is_better):
+        if any(column.between):
+            widths = max(map(len, column.cells)), max(map(len, column.between))
+            cells = [f"{a:>{widths[0]}}  {b:<{widths[1]}}" for a, b in zip(column.cells, column.between, strict=True)]
+            table.append((column.name.ljust(len(cells[0])), cells))
+        else:
+            table.append((column.name, column.cells))
     names = max(len(row.name) for row in rows)
     for name, line in zip(
-        ["", *(row.name for row in rows)], zip(*([head, *cells] for head, cells in columns), strict=True), strict=True
+        ["", *(row.name for row in rows)], zip(*([head, *cells] for head, cells in table), strict=True), strict=True
     ):
-        cells = [cell.rjust(max(len(head), *map(len, of))) for cell, (head, of) in zip(line, columns, strict=True)]
+        cells = [cell.rjust(max(len(head), *map(len, of))) for cell, (head, of) in zip(line, table, strict=True)]
         yield "  ".join([name.ljust(names), *cells]).rstrip()
 
 
-def _number(value: float | None, digits: int) -> str:
-    if value is None:
-        return "-"
-    text = f"{value:.{digits}g}"
-    return f"{value:.0f}" if "e+" in text else text
-
-
 def _verdicts(row: Row, lower_is_better: Collection[str]) -> Iterator[str]:
-    from lyra.measure import LOWER, SCORES
+    from lyra.report import counts, p_value, title
 
-    lines = []
-    for measured, one in row.against.items():
-        counts = f"{one.won} won, {one.lost} lost" if measured in ("found", "silent") else ""
-        name = measured.removeprefix(SCORES)
-        lines.append((name + LOWER * (measured != name and name in lower_is_better), one.verdict, counts, _p(one.p)))
+    lines = [
+        (title(measured, lower_is_better), one.verdict, counts(measured, one), p_value(one.p))
+        for measured, one in row.against.items()
+    ]
     widths = [max(map(len, column)) for column in zip(*lines, strict=True)]
     for line in lines:
         yield "  " + "  ".join(cell.ljust(width) for cell, width in zip(line, widths, strict=True)).rstrip()
-
-
-def _p(p: float) -> str:
-    """With as many digits as it takes to see on which side of the limit it is."""
-    from lyra.stats import SIGNIFICANT
-
-    if p < 0.001:
-        return "p < 0.001"
-    texts = (f"{p:.{digits}f}".rstrip("0").rstrip(".") for digits in range(3, 9))
-    return "p = " + next((text for text in texts if (float(text) <= SIGNIFICANT) == (p <= SIGNIFICANT)), str(p))
 
 
 def _listed(label: str, cases: list[Case]) -> Iterator[str]:

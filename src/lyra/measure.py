@@ -8,7 +8,7 @@ from what there is, just asked or from the disk.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
@@ -147,6 +147,7 @@ class KeptRun:
     to_judge: int
     waiting: list[int]  # the batches in which some still wait
     users: int  # answers with a label by the user
+    page: str | None = None  # the file with the answers that decided, once all are judged
 
 
 @dataclass(frozen=True)
@@ -264,7 +265,7 @@ def show(
 ) -> Comparison:
     """The comparison that a run holds, as far as it is asked and judged. `manifest` and `questions` are those of now:
     which scores are better low, whether the model may answer without a source, and the questions' facts may have been
-    changed since the run without a need to ask again."""
+    changed since the run without a need to ask again. The run's page is written anew, or deleted if answers wait."""
     about, before = run.about, run.about.before
     now = {question.key: question for question in questions}
     asked = [now.get(question.key, question) for question in run.questions]
@@ -292,7 +293,7 @@ def show(
     if rows:
         notes += _about_the_set(rows, asked, never_found)
         notes += _each_once([one for line in run.lines.values() if line.row != BEFORE for one in line.warnings]) + more
-    return Comparison(
+    done = Comparison(
         project=manifest.name,
         pipeline=baseline.pipeline,
         against=about.against,
@@ -308,6 +309,21 @@ def show(
         lower_is_better=lower,
         run=_kept_run(run, judging, above, took) if run.kept else None,
     )
+    return _with_page(done, run, judging) if run.kept else done
+
+
+def _with_page(done: Comparison, run: Run, judging: Judging | None) -> Comparison:
+    from lyra.page import write_page  # which needs this module
+
+    assert done.run
+    if judging and any(row.answers and row.answers.values for row in done.rows):
+        try:
+            return replace(done, run=replace(done.run, page=str(write_page(done, run, judging))))
+        except LyraError as error:
+            return replace(done, run=replace(done.run, notes=[*done.run.notes, str(error)]))
+    with suppress(OSError):  # somebody has it open, say
+        (run.folder / "page.html").unlink()
+    return done
 
 
 def _kept_run(run: Run, judging: Judging | None, above: Sequence[str], took: Sequence[float]) -> KeptRun:
