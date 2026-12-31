@@ -114,6 +114,8 @@ steps = ["a", "nope", "a"]
             EVALUATE + 'output = { given = "x" }\n',
             "evaluate.output.given: only a generate stage has a model that is given something",
         ),
+        (EVALUATE.replace('kind = "evaluate"', 'kind = ["evaluate"]') + 'output = { given = "x" }\n', "evaluate.kind"),
+        (EVALUATE.replace('kind = "evaluate"', "kind = {}") + 'lower_is_better = ["a"]\n', "evaluate.kind"),
         (RETRIEVE.replace('kind = "retrieve"', 'kind = "rerank"').replace("}", ', documents = "query_text" }'), "both"),
     ],
 )

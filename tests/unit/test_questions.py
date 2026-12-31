@@ -114,6 +114,8 @@ def test_the_key_stands_for_all_three_texts_in_every_process() -> None:
         ("\u7d5d", "\u7d5d\u3067\u3059"),
         ("\u6771\u4eac", "\u5834\u6240\u306f\u6771\u4eac\u99c5\u3067\u3059"),
         ("C", "C++ and C"),
+        ("\u0930\u093e\u092e", "\u0936\u094d\u0930\u0940 \u0930\u093e\u092e, \u0939\u0948"),
+        ("\u0915\u0940\u092e\u0924 40", "\u0915\u0940\u092e\u0924: 40 \u0930\u0941\u092a\u092f\u0947"),
     ],
 )
 def test_a_fact_that_an_answer_has(fact: str, answer: str) -> None:
@@ -152,6 +154,11 @@ def test_a_fact_that_an_answer_has(fact: str, answer: str) -> None:
         ("Jane Doe", "Mary-Jane Does"),
         ("no", "None of them know."),
         ("yes", ""),
+        (
+            "\u0930\u093e\u092e",
+            "\u0930\u093e\u092e\u093e\u092f\u0923 \u0939\u0948",
+        ),  # R\u0101ma in R\u0101m\u0101ya\u1e47a: a vowel's sign follows
+        ("\u092f\u0923", "\u0930\u093e\u092e\u093e\u092f\u0923"),
     ],
 )
 def test_a_fact_that_an_answer_only_seems_to_have(fact: str, answer: str) -> None:

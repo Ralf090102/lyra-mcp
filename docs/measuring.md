@@ -152,7 +152,7 @@ The page lists the questions that were won and lost on right and made up. The li
 
 **How far to trust the judge.** Claude Opus 5.6 was checked against answers that people had labelled ([the numbers](../specs/v4/evidence/judge.md)). It found something serious in 30 of 30 answers with a wrong number put in, in 19 of 30 in which people had marked unsupported words, and in 5 of 30 without any marks. It called an answer right or not as the person did in 54 of 60. One in ten answers is judged twice, and a note says how often both labels were the same. That shows a steady judge, which isn't the same as a right one. So open the page, read the answers that decided, and look at the words that are marked. If you disagree with a label, tell Claude the answer's id and why: your label counts more than the judge's.
 
-**One answer or several.** A model gives another answer each time, and `--runs 3` asks each question three times. A question still counts once, by its mean. Spend the time on more questions first: thirty new questions say more than thirty questions asked twice.
+**One answer or several.** A model gives another answer each time, and `--runs 3` asks each question three times. A question still counts once, by its mean. Spend the time on more questions first: thirty new questions say more than thirty questions asked twice. Against a saved result, ask as often as was asked for it. Lyra refuses another number.
 
 **Prompts and models are settings too**, if the function or the hook has a parameter for them:
 

@@ -54,12 +54,14 @@ A pipeline with a `generate` step makes a **run**, a folder `answers/<project>/<
 | `labels.jsonl` | A line for each call that brought labels. |
 | `page.html` | Written anew each time the comparison is shown. |
 
+The file `last` beside the runs has the id of the one that was opened last. That is the one to judge and to show, and it needn't be the newest: a run behind a saved result is kept, and can be gone on with later.
+
 1. A comparison looks for a run with the same fingerprint. If there is one, it asks only what is missing in it.
 2. Before the target is asked, its process is started anew, so that no answer comes from code that has changed since.
 3. An answer whose stage would get exactly what it got in an earlier row is taken over from there.
 4. With `--against`, the answers behind the saved result are copied into the run, and are judged again among the new ones.
 5. Once every answer is there, they are put into batches in a random order. No batch has the answers of two rows to one question, and one item in ten comes twice. The labels that the user gave to the same answers in an older run move over. Then the project's older runs are deleted, except those behind a saved result.
-6. `next_answers` hands out a batch, and `judge_answers` looks up every word that a label quotes. A label whose words aren't in the answer is refused with the reason, and the others of the same call are kept.
+6. `next_answers` hands out a batch, and `judge_answers` looks up every word that a label quotes. If one label is wrong, as when its words aren't in the answer, the whole call is refused with every reason, and nothing of it is written.
 7. Once every answer has a label, `right` and `made up` get their verdicts.
 
 ## The worker's protocol

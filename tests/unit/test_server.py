@@ -181,7 +181,7 @@ def test_what_a_comparison_says_of_the_answers(tmp_path: Path) -> None:
         test_measure.make_home(tmp_path), {name: range(40) for name in ("wide", "strict", "cosine", "exact")}
     )
     waiting = [*range(1, 4), *range(5, 340, 2), 341, 342]
-    run = KeptRun("r", "a folder", ["went on"], 500, 500, 1.23456, 100, 612, waiting, 0)
+    run = KeptRun("r", "a folder", ["went on"], 1, 500, 500, 1.23456, 100, 612, waiting, 0)
     result = Compared.of(replace(done, run=run), notes=["first"]).model_dump()
     assert result["answers"].pop("next").startswith("Judge them now, without asking.")
     assert result["answers"].pop("batches").startswith("1-3, 5, 7, 9, ")
@@ -210,7 +210,7 @@ def test_what_a_comparison_says_of_the_answers(tmp_path: Path) -> None:
 
 def test_a_comparison_without_a_finished_row(tmp_path: Path) -> None:
     done = hundred(test_measure.make_home(tmp_path), {"wide": range(4)})
-    run = KeptRun("r", "a folder", [], 30, 200, 1.23456, 0, 0, [], 0)
+    run = KeptRun("r", "a folder", [], 1, 30, 200, 1.23456, 0, 0, [], 0)
     result = Compared.of(replace(done, rows=[], unfinished=["baseline", "wide"], run=run, notes=["n"])).model_dump()
     assert result == {
         "project": "toy",

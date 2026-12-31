@@ -186,6 +186,19 @@ def test_an_unfinished_run_doesnt_hide_the_complete_one(home: Path) -> None:
     assert json.loads(lyra(home, "answers", "toy", "--json").stdout)["run"]["id"] == complete
 
 
+def test_a_saved_result_of_a_run_that_was_stopped(home: Path) -> None:
+    """Saved over MCP, whose comparison can run out of time once the project as it is is done."""
+    cats(home)
+    assert lyra(home, "compare", "toy", "full", "--with", "wide", "--save", "then").returncode == 0
+    [run] = (home / "answers" / "toy").glob("*/run.json")
+    lines = (run.parent / "results.jsonl").read_text(encoding="utf-8").splitlines(keepends=True)
+    (run.parent / "results.jsonl").write_text("".join(lines[:4]), encoding="utf-8")
+    (run.parent / "batches.json").unlink()
+    shown = lyra(home, "answers", "toy", "then").stdout
+    assert "  it was stopped after 4 of 6 answers. They are kept, and the same comparison goes on from there" in shown
+    assert "for a judge" not in shown and not (run.parent / "batches.json").exists()  # nobody would be given any
+
+
 # --- exit codes -----------------------------------------------------------------------------------------------------
 
 

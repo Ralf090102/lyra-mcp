@@ -190,10 +190,10 @@ def test_a_result_says_where_its_answers_are(home: Path) -> None:
     asked = [Question("q1", ("Alpha 1",), "a reference")]
     done = measure(engine, "toy", "full", {}, asked)
     save(home, "toy", "main", done)
-    assert done.run and load(home, "toy", "main").answers == Kept(run=done.run.id, row="baseline")
+    assert done.run and load(home, "toy", "main").answers == Kept(run=done.run.id, row="baseline", runs=1)
     now = measure(engine, "toy", "full", {}, asked, before=load(home, "toy", "main"))
     save(home, "toy", "next", now)
-    assert now.run and load(home, "toy", "next").answers == Kept(run=now.run.id, row="now")
+    assert now.run and load(home, "toy", "next").answers == Kept(run=now.run.id, row="now", runs=1)
     save(home, "toy", "other", compared(home))
     assert load(home, "toy", "other").answers is None
 
@@ -209,7 +209,7 @@ def test_a_result_of_lyra_0_3_can_be_read(tmp_path: Path) -> None:
 def test_a_result_that_points_to_no_run_is_refused(home: Path, run: str) -> None:
     save(home, "toy", "main", compared(home))
     file = home / "results" / "toy" / "main.json"
-    data = json.loads(file.read_text(encoding="utf-8")) | {"answers": {"run": run, "row": "baseline"}}
+    data = json.loads(file.read_text(encoding="utf-8")) | {"answers": {"run": run, "row": "baseline", "runs": 1}}
     file.write_text(json.dumps(data), encoding="utf-8")
     with pytest.raises(InputError, match=r"'main' can't be read: answers\.run"):
         load(home, "toy", "main")

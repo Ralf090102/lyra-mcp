@@ -215,7 +215,7 @@ class _Reader:
                 if argument in targets:
                     self.say(f"{key}.args.{argument}", "already filled by `input`")
         self.lower_is_better(f"{key}.lower_is_better", data)
-        output, kind = data.get("output"), data.get("kind")
+        output, kind = data.get("output"), str(data.get("kind"))
         if isinstance(output, dict) and "given" in output and kind in KIND_INPUTS and kind != "generate":
             self.say(f"{key}.output.given", "only a generate stage has a model that is given something")
         read = {**data, "name": name}
@@ -224,8 +224,8 @@ class _Reader:
         return self.parse(Stage, read, key)
 
     def lower_is_better(self, key: str, data: dict[str, Any]) -> None:
-        names = data.get("lower_is_better")
-        if names is not None and data.get("kind") in KIND_INPUTS and data["kind"] != "evaluate":
+        names, kind = data.get("lower_is_better"), str(data.get("kind"))
+        if names is not None and kind in KIND_INPUTS and kind != "evaluate":
             self.say(key, "only an evaluate stage has scores")
         elif names == []:
             self.say(key, "names no score")

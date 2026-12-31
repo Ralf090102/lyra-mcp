@@ -38,6 +38,7 @@ if TYPE_CHECKING:
 
 SCHEMA = 1
 BEFORE = "before"  # the row whose answers are those of a saved result
+LAST = "last"  # the file with the id of the run that a comparison opened last
 NAMED = 5  # files in a note
 ID_TIME = "%Y%m%d-%H%M%S"  # the form of `RUN_ID`, before the letters
 WAIT_S = 1.0  # for another process to let go of the project's questions
@@ -103,13 +104,17 @@ class Fingerprint(_Model):
                     changed.setdefault(name, []).append(f"`{row}`")
         found += [name if len(rows) == len(both) else f"{name} of {', '.join(rows)}" for name, rows in changed.items()]
         if self.files is not None and other.files is not None:
-            mine, others = self.files, other.files
-            names = [name for name in {**mine, **others} if mine.get(name) != others.get(name)]
-            more = f" and {len(names) - NAMED} more" if len(names) > NAMED else ""
-            found += [f"what isn't committed in {', '.join(names[:NAMED])}{more}"] if names else []
+            files = _other_files(self.files, other.files)
+            found += [f"what isn't committed in {files}"] if files else []
         elif self.files != other.files:
             found.append("whether git knows the code")
         return found
+
+
+def _other_files(mine: dict[str, str], others: dict[str, str]) -> str:
+    """The first of those that aren't the same in both, and how many more there are."""
+    names = [name for name in {**mine, **others} if mine.get(name) != others.get(name)]
+    return ", ".join(names[:NAMED]) + (f" and {len(names) - NAMED} more" if len(names) > NAMED else "")
 
 
 class About(_Model):
@@ -326,7 +331,7 @@ def open_run(
     Needs `asking`. The newest run that depends on the same goes on, or is shown again if nothing is left to ask.
     `judged` says of a complete one whether all its answers have their labels.
     """
-    others = [(one, found) for one in kept_runs(home, project) if (found := _readable(home, project, one))]
+    others = [(one, found) for one in _by_use(home, project) if (found := _readable(home, project, one))]
     same = next((one for one, found in others if found.fingerprint == about.fingerprint), None)
     if same is None or fresh:
         run = _new(home, project, about)
@@ -336,9 +341,24 @@ def open_run(
         for name in ("given.jsonl", "results.jsonl"):
             cut_torn_line(run.folder / name)
         notes = _going_on(run)
+    try:
+        replace_file(run.folder.parent / LAST, run.id.encode())
+    except OSError as error:
+        raise LyraError(f"the answers can't be kept in {run.folder.parent}: {error}") from error
     if before and before.answers:
         notes += _copy_before(home, project, before, run)
     return run, notes
+
+
+def changed_meanwhile(about: About, root: Path | None, home: Path) -> list[str]:
+    """A note if files of the target's repo aren't as they were before the first question. The next comparison takes
+    that for a change of the code."""
+    then, now = about.fingerprint.files, uncommitted(root, home) if root else None
+    files = "" if then is None or now is None else _other_files(now, then)
+    return [
+        f"careful: {files} changed in the RAG's repo while it was asked. If the RAG writes that itself, have git ignore "
+        "it, or the same comparison will ask everything again"
+    ] * bool(files)
 
 
 def _going_on(run: Run) -> list[str]:
@@ -356,7 +376,7 @@ def _going_on(run: Run) -> list[str]:
 def _left_behind(
     home: Path, project: str, others: list[tuple[str, About]], about: About, judged: Callable[[Run], bool]
 ) -> list[str]:
-    """That the newest run isn't gone on with, if there was something left to do in it, and why."""
+    """That the last run isn't gone on with, if there was something left to do in it, and why."""
     if not others:
         return []
     newest, found = others[0]
@@ -420,15 +440,31 @@ def kept_runs(home: Path, project: str) -> list[str]:
     return sorted((name for name in paths if re.fullmatch(RUN_ID, name)), reverse=True)
 
 
+def _by_use(home: Path, project: str) -> list[str]:
+    """The ids of the kept runs: the one that was opened last, which may be an older one, and then the newest first."""
+    runs = kept_runs(home, project)
+    try:
+        last = patiently((_folder(home, project) / LAST).read_bytes, 0.3).decode("utf-8", "replace")
+    except OSError:
+        last = ""
+    return sorted(runs, key=lambda one: one != last)  # which leaves the others in their order
+
+
 def newest_complete(home: Path, project: str) -> tuple[Run | None, Run | None]:
-    """The newest run that is complete, and one that was begun later and isn't."""
+    """The complete run that was opened last, or else the newest; and one that was opened or begun later and isn't
+    complete."""
     later = None
-    for one in kept_runs(home, project):
-        run = read_run(home, project, one)
+    for id in _by_use(home, project):
+        run = read_run(home, project, id)
         if run.complete:
-            return run, later
+            break
         later = later or run
-    return None, later
+    else:
+        return None, later
+    if later is None:
+        begun = (read_run(home, project, id) for id in kept_runs(home, project) if id > run.id)
+        later = next((one for one in begun if not one.complete), None)
+    return run, later
 
 
 def read_run(home: Path, project: str, id: str) -> Run:

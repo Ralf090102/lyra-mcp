@@ -25,7 +25,9 @@ from lyra.questions import Question
 from lyra.results import load, save
 from lyra.stats import interval
 from tests.toy import make_home
+from tests.unit.test_answers import commit
 from tests.unit.test_engine import Fakes, check
+from tests.unit.test_scan import git
 
 MORE = """
 [pipelines.ask]
@@ -33,6 +35,9 @@ steps = ["retrieve", "generate"]
 
 [pipelines.scored]
 steps = ["retrieve", "generate", "evaluate"]
+
+[pipelines.find]
+steps = ["retrieve"]
 
 [pipelines.alone]
 steps = ["generate"]
@@ -50,7 +55,10 @@ Table = dict[str, str | list[str]]  # by question the answer, or several in thei
 
 @pytest.fixture
 def home(tmp_path: Path) -> Path:
-    home = make_home(tmp_path)
+    return with_pipelines(make_home(tmp_path))
+
+
+def with_pipelines(home: Path) -> Path:
     manifest = home / "projects" / "toy.toml"
     text = manifest.read_text(encoding="utf-8").replace('reference = "reference", ', "")
     manifest.write_text(text + MORE, encoding="utf-8")
@@ -389,6 +397,43 @@ def test_a_run_that_was_left_behind_is_named(home: Path) -> None:
     assert left("three") == []
 
 
+def test_files_that_change_while_it_is_asked_are_named(tmp_path: Path) -> None:
+    """A RAG that writes into its own repo looks like one whose code has changed, so nothing would go on."""
+    root = tmp_path / "rag"
+    root.mkdir()
+    (root / "log.txt").write_text("", encoding="utf-8")
+    git(root, "init", "-q")
+    git(root, "add", ".")
+    commit(root)
+    home, target = with_pipelines(make_home(tmp_path, root)), Target({"a1": "yes"})
+    log = [str(n) for n in range(20)]
+
+    def ask_and_log() -> Comparison:
+        functions = target.functions() | {
+            "generate": lambda query, documents: (root / "log.txt").write_text(log.pop()) and query  # noqa: PLW1514
+        }
+        return measure(Engine(home, Fakes(**functions)), "toy", "ask", {}, ask(2, 0))
+
+    first = ask_and_log()
+    told = (
+        "careful: log.txt changed in the RAG's repo while it was asked. If the RAG writes that itself, have git ignore "
+        "it, or the same comparison will ask everything again"
+    )
+    assert first.run and first.run.notes == [told]
+    second = ask_and_log()
+    assert second.run and second.run.id != first.run.id
+    assert "what isn't committed in log.txt" in second.run.notes[0] and second.run.notes[1:] == [told]
+
+    git(root, "rm", "-q", "--cached", "log.txt")
+    (root / ".gitignore").write_text("log.txt", encoding="utf-8")
+    git(root, "add", ".")
+    commit(root)
+    third = ask_and_log()
+    assert third.run and "careful" not in str(third.run.notes)
+    again = ask_and_log()
+    assert again.run and again.run.id == third.run.id and "nothing was asked" in again.run.notes[0]
+
+
 def test_repeats_only_for_rows_that_all_answer(home: Path) -> None:
     target = Target({"a1": "yes"})
     for runs in (0, 11):
@@ -537,6 +582,23 @@ def test_the_answers_of_a_saved_result_are_judged_among_the_new_ones(home: Path)
     by_user(home, "a2: yes big", "wrong", "", Addition(words="big", serious=True))
     then = compare(home, new, questions, before=before).rows[0].answers
     assert then and (then.right, then.made_up) == (share(1, 4), share(1, 6))
+
+
+def test_a_saved_result_is_compared_with_as_many_answers_as_it_has(home: Path) -> None:
+    """The mean of three answers lies nearer to the middle than a single one, so chance would look like a change."""
+    target, questions = Target({"a1": ["no 40", "yes 40", "yes"]}), ask(2, 1, a1="40")
+    save(home, "toy", "old", compare(home, target, questions, runs=3))
+    before, asked = load(home, "toy", "old"), len(target.asked)
+    for runs in (1, 4):
+        with pytest.raises(InputError) as told:
+            compare(home, target, questions, before=before, runs=runs)
+        assert str(told.value) == (
+            f"`old` has 3 answers to each question, and this would ask for {runs}. `runs` has to be 3 here too"
+        )
+    assert len(target.asked) == asked
+    done = compare(home, target, questions, before=before, runs=3)
+    assert [row.answers and row.answers.count for row in done.rows] == [9, 9]
+    assert len(compare(home, target, questions, pipeline="find", before=before).rows) == 2  # it answers nothing
 
 
 def test_warnings_of_the_saved_run_arent_repeated(home: Path) -> None:

@@ -274,6 +274,14 @@ def test_answers_that_come_later_are_added_as_further_batches(tmp_path: Path) ->
         ("vitamin B", "vitamin B12", False),
         ("GPT", "GPT4", False),
         ("in 1971", "in 19711.", False),
+        # Vowel signs are parts of the word that they stand in.
+        ("\u0930\u093e\u092e", "\u0936\u094d\u0930\u0940 \u0930\u093e\u092e, \u0939\u0948", True),
+        ("\u0930\u093e\u092e", "\u0930\u093e\u092e\u093e\u092f\u0923 \u0939\u0948", False),
+        ("\u092f\u0923", "\u0930\u093e\u092e\u093e\u092f\u0923", False),
+        ("\u0915\u0940", "\u0915\u0940\u092e\u0924 40", False),
+        ("\u0915\u0940\u092e\u0924", "**\u0915\u0940\u092e\u0924** 40", True),
+        ("5", "5\ufe0f\u20e3 stars", True),
+        ("\u0e14\u0e35", "\u0e14\u0e35\u0e21\u0e32\u0e01", True),
     ],
 )
 def test_words_are_looked_for_in_the_answer(words: str, answer: str, there: bool) -> None:

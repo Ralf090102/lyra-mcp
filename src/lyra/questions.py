@@ -35,6 +35,12 @@ UNSPACED = re.compile(
 _adding = threading.Lock()
 
 
+def is_vowel_sign(char: str) -> bool:
+    """Whether it is a part of the letter before it, as the vowels in Hindi's words are. Python doesn't count those as
+    letters. An emoji's variation selector is none."""
+    return unicodedata.category(char) in ("Mn", "Mc") and not "\ufe00" <= char <= "\ufe0f"
+
+
 class QuestionError(LyraError):
     """A question set, or a question that was to be added, is wrong. `problems` holds every mistake found."""
 
@@ -69,7 +75,7 @@ def _spelling(text: str) -> tuple[str, list[bool]]:
     last, near = "", False  # the last one that was kept, and whether nothing has been left out since
     for char in NUMBER.sub(plain, folded):
         if not char.isalnum() and char != POINT:
-            near = False
+            near = near and is_vowel_sign(char)
             continue
         if not near and last.isdigit() and char.isdigit():
             signs.append(BREAK)

@@ -37,7 +37,7 @@ from lyra.answers import (
 )
 from lyra.errors import InputError, LyraError
 from lyra.lock import HeldError, held, patiently, replace_file
-from lyra.questions import UNSPACED, Question
+from lyra.questions import UNSPACED, Question, is_vowel_sign
 
 SCHEMA = 1
 BATCH_CHARS = 20_000  # of text in a batch, and in a part of a long one
@@ -661,8 +661,17 @@ def find_words(answer: str, words: str) -> list[tuple[int, int]]:
         pattern += _between(last, gap, sign) + re.escape(sign)
     plain, places = _plain(answer)
     end = _edge(signs[-1][1], "(?!{})")
-    found = re.finditer(f"{pattern}(?:{end}|{FOOTNOTE})", plain)
-    return [(places[one.start()][0], places[one.end() - 1][1]) for one in found]
+    looked_for, found, at = re.compile(f"{pattern}(?:{end}|{FOOTNOTE})"), [], 0
+    while one := looked_for.search(plain, at):
+        cut = _is_cut(plain[: one.start()][-1:], signs[0][1]) or _is_cut(plain[one.end() :][:1], signs[-1][1])
+        at = one.start() + 1 if cut else one.end()
+        found += [] if cut else [(places[one.start()][0], places[one.end() - 1][1])]
+    return found
+
+
+def _is_cut(beside: str, edge: str) -> bool:
+    """Whether a word goes on with a vowel sign beside the first or the last of its signs that were looked for."""
+    return bool(beside) and is_vowel_sign(beside) and _in_word(edge)
 
 
 def _plain(text: str) -> tuple[str, list[tuple[int, int]]]:
@@ -709,7 +718,7 @@ def _between(last: str, gap: str, sign: str) -> str:
 
 def _in_word(sign: str) -> bool:
     """Whether it is a part of a word that ends at a space or a sign."""
-    return sign.isalnum() and not UNSPACED.match(sign)
+    return (sign.isalnum() or is_vowel_sign(sign)) and not UNSPACED.match(sign)
 
 
 def _edge(sign: str, beside: str) -> str:

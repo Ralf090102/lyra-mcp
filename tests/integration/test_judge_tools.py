@@ -8,6 +8,7 @@ import json
 import os
 import re
 import signal
+import time
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
@@ -312,24 +313,38 @@ def slow(home: Path, code: str) -> None:
 
 
 def test_the_same_call_goes_on_when_time_was_over(connect: Connect, home: Path) -> None:
-    slow(home, "time.sleep(0.25)")
+    """The generator waits while there is a file for the number of answers so far, until the time is over."""
+    counted = f"home = pathlib.Path({str(home)!r}); events = home / 'events.txt'"
+    slow(
+        home,
+        f"{counted}; stop = home / f'stop{{events.read_text().split().count(chr(103) + 'enerate')}}'\n"
+        "    while stop.exists(): time.sleep(0.02)",
+    )
     lyra, given = connect(home), {"args": {"loud": LOUD}, "save": "then"}
-    first = compare(lyra, **given, limit_s=2)  # 9 of 24 answers at the most, so the first row isn't done
+
+    def until(answers: int, limit_s: float) -> dict[str, Any]:
+        """Time is over in the middle of the next answer, which is still kept."""
+        stop = home / f"stop{answers}"
+        stop.touch()
+        call = lyra.start("compare", project="toy", pipeline="full", limit_s=limit_s, **given)
+        wait_for(lambda: events(home).count("generate") == answers and events(home)[-1:] == ["rerank"], 60)
+        there = time.monotonic()
+        wait_for(lambda: time.monotonic() > there + limit_s, limit_s + 5)
+        stop.unlink()
+        return call.result(60).structured_content or {}
+
+    first = until(0, 3)
     assert first.keys() == {"project", "pipeline", "questions", "without_an_answer", "unfinished", "notes"}
-    assert (first["unfinished"]["rows"], first["unfinished"]["of"]) == (["baseline", "loud"], 24)
-    assert "nothing was saved as 'then'" in first["notes"][0] and "2 s were over after" in first["notes"][-1]
+    each = first["unfinished"].pop("seconds_each")
+    assert first["unfinished"] == {"rows": ["baseline", "loud"], "asked": 1, "of": 24} and each > 3
+    assert "nothing was saved as 'then'" in first["notes"][0] and "3 s were over after 1 of" in first["notes"][-1]
     assert "the same comparison goes on from there" in first["notes"][-1]
     assert not [note for note in first["notes"] if "without" in note]
-    second = compare(lyra, **given, limit_s=3)  # 13 more at the most
-    there = [one["unfinished"]["asked"] for one in (first, second)]
-    assert there == sorted(there) and there[1] == events(home).count("generate") < 24
-    assert f"has {there[1]} of 24 answers. The same `compare` goes on with it" in lyra.error(
-        "next_answers", project="toy"
-    )
-    if "saved" in second:  # the project as it is was done, and is saved without the variants
-        assert [row["name"] for row in second["rows"]] == ["baseline"]
-        assert "without `save`" in second["notes"][0]
-        del given["save"]
+    second = until(12, 5)  # the project as it is was done, and is saved without the variants
+    assert second["unfinished"]["asked"] == 13 and [row["name"] for row in second["rows"]] == ["baseline"]
+    assert second["saved"] == "then" and "without `save`" in second["notes"][0]
+    assert "has 13 of 24 answers. The same `compare` goes on with it" in lyra.error("next_answers", project="toy")
+    del given["save"]
     last = compare(lyra, **given)
     assert "unfinished" not in last and len(last["rows"]) == 2
     assert events(home).count("generate") == 24  # none was asked for twice

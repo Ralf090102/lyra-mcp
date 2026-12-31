@@ -16,7 +16,7 @@ from statistics import fmean, median
 from time import monotonic
 from typing import Any, Literal
 
-from lyra.answers import BEFORE, Line, Run, Unkept, asking, open_run, plan_run
+from lyra.answers import BEFORE, Line, Run, Unkept, asking, changed_meanwhile, open_run, plan_run
 from lyra.answers import Row as Setting
 from lyra.engine import Engine, PipelineRun, Plan, Trial
 from lyra.errors import InputError, LyraError, TrialStopped
@@ -140,6 +140,7 @@ class KeptRun:
     id: str
     folder: str
     notes: list[str]  # whether it went on with an earlier run, for above the table
+    runs: int  # how often each question is asked
     asked: int  # answers that there are
     of: int
     seconds_each: float | None  # the median of those asked now
@@ -218,6 +219,8 @@ def measure(
         both, notes = _on_both_sides(questions, before, home, project)
         asked, more = _fitting(both, plans)
         kept, some = _keeps(plans, runs)
+        if kept and before and before.answers and before.answers.runs != runs:
+            raise InputError(_not_as_often(before.name, before.answers.runs, runs))
         notes += more + _nobody_can_judge(plans) + some
         about = plan_run(
             home, manifest, trial.hooks, next(iter(plans.values())).pipeline, plans, asked, runs, before, kept
@@ -249,6 +252,8 @@ def measure(
             if kept and run.complete:
                 judging, more = close_run(home, project, run)
                 above += more
+            if kept and asker.took:
+                above += changed_meanwhile(about, manifest.root, home)
     if not kept and not run.ended(next(iter(plans))):
         raise LyraError(_nothing_to_compare_with(project, asker, limit_s))
     return show(run, judging, manifest, asked, above, cut_short, asker.took)
@@ -332,6 +337,7 @@ def _kept_run(run: Run, judging: Judging | None, above: Sequence[str], took: Seq
         id=run.id,
         folder=str(run.folder),
         notes=list(above),
+        runs=run.about.runs,
         asked=asked,
         of=of,
         seconds_each=median(took) if took else None,
@@ -436,6 +442,13 @@ def _keeps(plans: Mapping[str, Plan], runs: int) -> tuple[bool, list[str]]:
         )
     some = [f"no answers were kept, since these rows have none: {', '.join(without)}"] if without else []
     return not without, some if len(without) < len(plans) else []
+
+
+def _not_as_often(name: str, then: int, runs: int) -> str:
+    """The mean of several answers lies nearer to the middle than a single one. So chance alone would look like a change
+    if only one side had several."""
+    had = f"{then} answer{'s' * (then != 1)}"
+    return f"`{name}` has {had} to each question, and this would ask for {runs}. `runs` has to be {then} here too"
 
 
 def _nobody_can_judge(plans: Mapping[str, Plan]) -> list[str]:

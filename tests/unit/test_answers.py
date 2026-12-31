@@ -353,7 +353,7 @@ def saved(home: Path, name: str, run: Run | None, row: str = "baseline") -> Save
     """A saved result in the form in which `results.save` writes it."""
     about = {"at": "2026-12-31T12:00:00+00:00", "lyra": "0.4.0", "commit": None, "pipeline": "full"}
     about |= {"steps": ["retrieve"], "args": {"retrieve": {"k": 3}}, "env": []}
-    answers = {"run": run.id, "row": row} if run else None
+    answers = {"run": run.id, "row": row, "runs": run.about.runs} if run else None
     data = {"schema": 1, **about, "results": {key: asdict(result()) for key in KEYS}, "answers": answers}
     path = home / "results" / "toy" / f"{name}.json"
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -427,8 +427,8 @@ def test_only_the_new_run_and_those_behind_a_saved_result_are_kept(home: Path) -
     (folder / "notes").mkdir()
     assert clear_up(home, "toy", runs[2]) == []
     names = {path.name for path in folder.iterdir()}
-    assert names == {runs[0].id, runs[2].id, "notes"} and kept_runs(home, "toy") == sorted(
-        names - {"notes"}, reverse=True
+    assert names == {runs[0].id, runs[2].id, "notes", "last"} and kept_runs(home, "toy") == sorted(
+        names - {"notes", "last"}, reverse=True
     )
 
 
@@ -562,6 +562,27 @@ def test_the_newest_complete_run_and_a_later_one_that_isnt(home: Path) -> None:
     expected = next(one for one in order if one != runs[2].id)
     assert complete and complete.id == expected
     assert (later and later.id) == (runs[2].id if order[0] == runs[2].id else None)
+
+
+def test_the_run_that_was_opened_last_is_the_one_to_judge(home: Path) -> None:
+    """Also if another one, which is kept for a saved result, began after it."""
+    first, _ = opened(home)
+    fill(first)
+    second, _ = opened(home, {})
+    fill(second, "baseline")
+
+    def found() -> tuple[str | None, str | None]:
+        complete, unfinished = newest_complete(home, "toy")
+        return complete and complete.id, unfinished and unfinished.id
+
+    assert found() == (second.id, None)
+    assert opened(home)[0].id == first.id and found() == (first.id, None)
+    third, _ = opened(home, questions=QUESTIONS[:1])
+    assert found() == (second.id, third.id)
+    opened(home)
+    assert found() == (first.id, third.id)  # that something was begun later and not ended is still told
+    (home / "answers" / "toy" / "last").write_bytes(b"\xff../../x")  # nothing is lost with this file
+    assert found() == (second.id, third.id)
 
 
 # --- files that make no sense -----------------------------------------------------------------------------------

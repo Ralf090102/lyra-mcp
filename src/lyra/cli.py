@@ -535,7 +535,8 @@ def _answers(engine: Engine, args: argparse.Namespace, console: _Console) -> int
         above = [f"a newer run, of {when(later.about.at)}, {far(later)}"] if later else []
     if args.allow_lost is not None and not run.about.against:
         raise InputError("--allow-lost is for a run that was compared with a saved result, by --against")
-    done = show(run, open_judging(run), manifest, read_questions(questions_path(home, name)), above)
+    judging, cut_short = (open_judging(run), "") if run.complete else (None, "it was stopped")
+    done = show(run, judging, manifest, read_questions(questions_path(home, name)), above, cut_short)
     return _told(done, args, console, missed=len(done.rows) == (2 if done.against else 1))
 
 

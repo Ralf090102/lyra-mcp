@@ -47,6 +47,7 @@ class Kept(BaseModel):
 
     run: Annotated[str, Field(pattern=RUN_ID)]
     row: str
+    runs: int  # how often each question was asked
 
 
 class HadFacts(BaseModel):
@@ -125,7 +126,7 @@ def save(home: Path, project: str, name: str, comparison: Comparison, replace: b
         "args": row.args,
         "env": row.env,
         "results": {key: asdict(result) for key, result in row.results.items()},
-        "answers": comparison.run and {"run": comparison.run.id, "row": row.name},
+        "answers": comparison.run and {"run": comparison.run.id, "row": row.name, "runs": comparison.run.runs},
         "facts": {key: one.model_dump() for key, one in row.answers.had_facts.items()} if row.answers else {},
     }
     path = _path(home, project, name)
