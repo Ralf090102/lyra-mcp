@@ -3,13 +3,13 @@
 `measure` keeps a run (03) if every row's pipeline has an answer step. If only some have one, it keeps none, and a note names the rows that lack it. The function that shows a run again from the disk is the same that shows a new one, so both say the same.
 
 ## Asking
-1. `runs`, 1 to 10, is how often each question is asked in each row. The usual number is 1.
-2. v3's measures (found, silent, documents, characters) come from the first answer's run through the pipeline. Scores of an `evaluate` stage are the mean over a question's answers.
-3. Answers are taken over (02) between rows, for the answer with the same number, and also after a stop, since the hash of the inputs is kept (03).
+1. `runs`, 1 to 10, is how often each question is asked in each row. The usual number is 1. More than one is an error if a row's pipeline has no answer step.
+2. v3's measures (found, silent, documents, characters) come from the first answer's run through the pipeline. Scores of an `evaluate` stage are the mean over a question's answers. A question of which one answer ended in an error counts as failed, as in v3: the others alone could be the easier ones. The same command asks only that one again.
+3. Answers are taken over (02) between rows, for the answer with the same number, and also after a stop, since the hash of the inputs is kept (03). Never from the row `before`, whose answers are of older code.
 4. `limit_s` over, Ctrl+C, a cancelled call or a crash: the run stays. If time was over, `measure` returns what it has, marked as unfinished, with how much is asked and how much is left, even if the first row isn't done. For pipelines that keep nothing, all of this stays as in v3.
 5. The first question's error under the project as it is still ends the comparison, but only if the run has no result of that row yet.
 6. The word for a new run is `fresh`, in the command line, the tool and `measure`. What `measure` calls `fresh` today, starting the process anew, is called `restart`.
-7. Notes: `went on with the run of 12:01: 80 of 324 answers were there`; `nothing was asked: …` (03, 5); and if a run that wasn't judged is left behind, which one and what differs (03, 6).
+7. Notes: `went on with the run of 12:01: 80 of 324 answers were there`; `nothing was asked: …` (03, 5); and if a run that wasn't judged is left behind, which one and what differs (03, 6), unless nothing was answered in it.
 
 ## Measures
 
@@ -36,6 +36,6 @@
 18. A saved result without answers: right and made up are shown without a verdict.
 19. The note of 01, 1, for a variant that changes nothing: for pipelines with an answer step only if all answers are the same too.
 
-**May touch:** `src/lyra/measure.py`, `src/lyra/answers.py`, `src/lyra/judging.py`, `src/lyra/results.py`, `src/lyra/manifest.py`, `src/lyra/server.py` and `src/lyra/cli.py` (the new name `restart` only), `README.md` (the manifest's reference), `tests/unit/`, `tests/integration/test_measure_toy.py`, `tests/integration/test_answers_kept.py`, `tests/toy.py`, `tests/fixtures/toy_rag/`
+**May touch:** `src/lyra/measure.py`, `src/lyra/answers.py`, `src/lyra/judging.py`, `src/lyra/results.py`, `src/lyra/manifest.py`, `src/lyra/server.py` and `src/lyra/cli.py` (the new name `restart` only), `README.md` (the manifest's reference), `tests/unit/`, `tests/integration/test_measure_toy.py`, `tests/integration/test_answers_kept.py`, `tests/integration/test_compare_cli.py`, `tests/toy.py`, `tests/fixtures/toy_rag/`, `src/lyra/engine.py` (three small additions to `Trial`, see Amendments)
 
-**Must not touch:** `src/lyra/stats.py`, `src/lyra/engine.py`, `src/lyra/questions.py`
+**Must not touch:** `src/lyra/stats.py`, the rest of `src/lyra/engine.py`, `src/lyra/questions.py`

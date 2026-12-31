@@ -676,6 +676,20 @@ class Trial:
         self._copy: Path | None = None  # of the hooks as they were
         self._over = False
 
+    @property
+    def manifest(self) -> Manifest:
+        """As it was when the trial opened."""
+        return self._target.manifest
+
+    @property
+    def hooks(self) -> bytes:
+        """What the hooks file held then; empty without one."""
+        return self._target.hooks
+
+    def start_anew(self) -> None:
+        """Have the next run start the process anew, so that code changed since is loaded."""
+        self._fresh = True
+
     def plan(self, pipeline: str, variant: Variant = UNCHANGED) -> Plan:
         """What the pipeline would run under the variant. InputError if that can't work, as far as the manifest and
         the lock can tell. Starts nothing."""

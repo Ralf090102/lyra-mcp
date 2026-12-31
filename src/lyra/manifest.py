@@ -10,7 +10,7 @@ import re
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -74,6 +74,15 @@ class Check(BaseModel):
     documents: list[str] = Field(default_factory=list)
 
 
+class Answers(BaseModel):
+    """What `lyra compare` expects of the answers."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    # What the model is to do with a question that the documents don't answer.
+    without_a_source: Literal["say_so", "own_knowledge"] = "say_so"
+
+
 class Manifest(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -88,6 +97,7 @@ class Manifest(BaseModel):
     pipelines: dict[str, Pipeline] = Field(default_factory=dict)
     variants: dict[str, Variant] = Field(default_factory=dict)
     check: Check = Field(default_factory=Check)
+    answers: Answers = Field(default_factory=Answers)
     notes: list[str] = Field(default_factory=list)
 
 
@@ -147,6 +157,7 @@ class _File(BaseModel):
     pipelines: dict[str, Any] = Field(default_factory=dict)
     variants: dict[str, Any] = Field(default_factory=dict)
     check: Any = Field(default_factory=dict)
+    answers: Any = Field(default_factory=dict)
 
 
 class _Reader:
@@ -337,8 +348,9 @@ def load_manifest(path: Path) -> Manifest:
         name: reader.variant(name, variant, raw_stages, raw_pipelines) for name, variant in raw_variants.items()
     }
     check = reader.parse(Check, data.get("check", {}), "check")
+    answers = reader.parse(Answers, data.get("answers", {}), "answers")
 
-    if reader.problems or file is None or check is None:
+    if reader.problems or file is None or check is None or answers is None:
         raise ManifestError(reader.problems)
     good_stages = {name: stage for name, stage in stages.items() if stage}
     good_pipelines = {name: pipeline for name, pipeline in pipelines.items() if pipeline}
@@ -354,6 +366,7 @@ def load_manifest(path: Path) -> Manifest:
         pipelines=good_pipelines,
         variants={name: variant for name, variant in variants.items() if variant},
         check=check,
+        answers=answers,
         notes=_notes(good_stages, good_pipelines),
     )
 

@@ -286,3 +286,16 @@ def test_home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     assert lyra_home() == Path.home() / ".lyra"
     monkeypatch.setenv("LYRA_HOME", "some/home")  # a worker runs in another folder, so it needs the whole path
     assert lyra_home() == Path.cwd() / "some" / "home"
+
+
+def test_what_the_model_may_do_without_a_source(tmp_path: Path) -> None:
+    def table(text: str) -> Path:
+        return write(tmp_path, RETRIEVE + text)
+
+    assert load_manifest(table("")).answers.without_a_source == "say_so"
+    assert load_manifest(table("[answers]\n")).answers.without_a_source == "say_so"
+    own = load_manifest(table('[answers]\nwithout_a_source = "own_knowledge"\n'))
+    assert own.answers.without_a_source == "own_knowledge"
+    text = problems(table('[answers]\nwithout_a_source = "guess"\nother = 1\n'))
+    assert "answers.without_a_source: Input should be 'say_so' or 'own_knowledge'" in text
+    assert "answers.other: unknown key" in text

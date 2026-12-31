@@ -68,3 +68,4 @@ Those of v3, and:
 - **Judged:** every answer of the run has a label.
 
 ## Amendments
+- **2026-12-31, ticket 06:** `engine.py` was to be left alone there. `Trial` got two properties, the manifest and the hooks file as they were when it opened, and `start_anew()`. Without them the fingerprint could be of another state of the files than the one that was run.

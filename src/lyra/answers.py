@@ -126,11 +126,19 @@ class About(_Model):
     questions: list[Asked]
     runs: int  # how often each question is asked in each row
     seed: int  # for what is left to chance later
-    against: str | None  # the saved result behind the row `before`
+    before: Saved | None = None  # the saved result that is the first row
+    skipped: int = 0  # questions that couldn't be asked
+    notes: list[str] = []  # what there was to say before the first question
+
+    @property
+    def against(self) -> str | None:
+        return self.before.name if self.before else None
 
 
 class Run:
     """A run as it is on the disk. One process at a time writes to it, while it holds `asking`."""
+
+    kept = True
 
     def __init__(
         self, folder: Path, about: About, lines: dict[tuple[str, str, int], Line], texts: dict[str, str]
@@ -156,20 +164,34 @@ class Run:
     @property
     def complete(self) -> bool:
         """Whether every row has been asked to its end. A row whose first question fails ends there."""
-        return all(self._ended(row.name) for row in self.about.rows if not row.copied)
+        return all(self.ended(row.name) for row in self.about.rows if not row.copied)
 
-    def _ended(self, row: str) -> bool:
+    @property
+    def there(self) -> tuple[int, int]:
+        """How many answers there are, and how many there will be, without those of a saved result."""
+        asked = [row.name for row in self.about.rows if not row.copied]
+        of = len(asked) * len(self.questions) * self.about.runs
+        return of - sum(len(self.to_ask(row)) for row in asked), of
+
+    def answers(self, row: str, question: str) -> list[Line]:
+        """What a row has for a question: an answer or an error for each time it was asked."""
+        numbers = range(1, self.about.runs + 1)
+        return [line for number in numbers if (line := self.lines.get((row, question, number)))]
+
+    def ended(self, row: str) -> bool:
         left = self.to_ask(row)
         nothing_worked = len(left) == len(self.questions) * self.about.runs
         failed = [one for one in left if (row, *one) in self.lines]
         return bool(failed) if nothing_worked and left else len(failed) == len(left)
 
     def answered(self, number: int) -> dict[str, StageOutput]:
-        """The answers there are, for `Trial.run`. Only those of this number, or all of a question's would be one."""
+        """The answers there are, for `Trial.run`. Only those of this number, or all of a question's would be one. None of
+        a saved result, since they are of older code."""
+        asked = {row.name for row in self.about.rows if not row.copied}
         return {
             line.inputs: StageOutput(answer=line.answer, given=self.given(line), seconds=0, cold=False)
             for line in self.lines.values()
-            if line.number == number and line.inputs and line.answer is not None
+            if line.row in asked and line.number == number and line.inputs and line.answer is not None
         }
 
     def write(self, line: Line, given: Sequence[str] | None) -> None:
@@ -186,6 +208,18 @@ class Run:
         self.lines[line.row, line.question, line.number] = line
 
 
+class Unkept(Run):
+    """A run of pipelines of which nothing is kept. Nothing of it is on the disk."""
+
+    kept = False
+
+    def __init__(self, about: About) -> None:
+        super().__init__(Path(), about, {}, {})
+
+    def write(self, line: Line, given: Sequence[str] | None) -> None:
+        self.lines[line.row, line.question, line.number] = line
+
+
 # --- a comparison and its run ---------------------------------------------------------------------------------
 
 
@@ -198,8 +232,10 @@ def plan_run(
     questions: Sequence[Question],
     runs: int,
     before: Saved | None,
+    kept: bool = True,
 ) -> About:
-    """What is to be asked, by the row's name, and what the answers will depend on. `hooks` is the file's content."""
+    """What is to be asked, by the row's name, and what the answers will depend on, which matters only if they are kept.
+    `hooks` is the file's content."""
     commit = target_commit(manifest.root)
     parts = {
         "the pipeline": pipeline,
@@ -238,12 +274,14 @@ def plan_run(
             parts={name: _hash(value) for name, value in parts.items()},
             rows={name: _setting(plan) for name, plan in plans.items()},
             files=uncommitted(manifest.root, home) if manifest.root else None,
-        ),
+        )
+        if kept
+        else Fingerprint(parts={}, rows={}, files=None),
         rows=rows,
         questions=[Asked(query=one.query, expect=one.expect, reference=one.reference) for one in questions],
         runs=runs,
         seed=random.SystemRandom().getrandbits(32),
-        against=before.name if before else None,
+        before=before,
     )
 
 
@@ -297,22 +335,22 @@ def open_run(
         run = read_run(home, project, same)
         for name in ("given.jsonl", "results.jsonl"):
             cut_torn_line(run.folder / name)
-        notes = [_going_on(run)]
+        notes = _going_on(run)
     if before and before.answers:
         notes += _copy_before(home, project, before, run)
     return run, notes
 
 
-def _going_on(run: Run) -> str:
-    asked = [row.name for row in run.about.rows if not row.copied]
-    of = len(asked) * len(run.questions) * run.about.runs
-    done = of - sum(len(run.to_ask(row)) for row in asked)
+def _going_on(run: Run) -> list[str]:
+    done, of = run.there
+    if not done:
+        return []
     blind = run.about.fingerprint.files is None
     careful = "careful: " if blind else ""
     unseen = ". Lyra can't see whether the code has changed since, for lack of git" if blind else ""
     if done == of:
-        return f"{careful}nothing was asked: this is the run of {when(run.about.at)}{unseen}. --fresh starts anew"
-    return f"{careful}went on with the run of {when(run.about.at)}: {done} of {of} answers were there{unseen}"
+        return [f"{careful}nothing was asked: this is the run of {when(run.about.at)}{unseen}. --fresh starts anew"]
+    return [f"{careful}went on with the run of {when(run.about.at)}: {done} of {of} answers were there{unseen}"]
 
 
 def _left_behind(
@@ -324,7 +362,7 @@ def _left_behind(
     newest, found = others[0]
     try:
         run = read_run(home, project, newest)
-        if run.complete and judged(run):
+        if not run.there[0] or (run.complete and judged(run)):
             return []
     except InputError:
         return []

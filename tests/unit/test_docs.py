@@ -34,6 +34,7 @@ def rows(heading: str) -> list[str]:
         ("### `[pipelines.<name>]`", list(manifest.Pipeline.model_fields)),
         ("### `[variants.<name>]`", list(manifest.Variant.model_fields)),
         ("### `[check]`", list(manifest.Check.model_fields)),
+        ("### `[answers]`", list(manifest.Answers.model_fields)),
     ],
 )
 def test_the_manifest_reference_has_every_key_and_no_other(heading: str, keys: list[str]) -> None:

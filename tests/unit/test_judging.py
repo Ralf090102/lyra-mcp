@@ -50,7 +50,6 @@ def about(rows: list[str], questions: list[Question], runs: int = 1, seed: int =
         questions=[Asked(query=one.query, expect=one.expect) for one in questions],
         runs=runs,
         seed=seed,
-        against=None,
     )
 
 

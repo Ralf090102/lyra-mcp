@@ -371,6 +371,7 @@ def test_the_answers_of_a_saved_result_come_along(home: Path) -> None:
     copy = run.lines["before", KEYS[1], 2]
     assert copy.answer == f"strict says {KEYS[1]}" and run.given(copy) == [CAT, CHEESE]
     assert not run.complete and run.about.against == "old"
+    assert copy.inputs and run.answered(1) == run.answered(2) == {}  # they are of older code, so none is taken over
 
     # A stop in the middle of the copying, or before it.
     (run.folder / "results.jsonl").unlink()

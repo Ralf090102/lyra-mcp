@@ -4,24 +4,29 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import shutil
 import statistics
 import subprocess
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from lyra.answers import Run, kept_runs, read_run
 from lyra.engine import Engine
+from lyra.judging import Addition, Label, open_judging
 from lyra.manifest import Variant, load_manifest
 from lyra.measure import Case, Comparison, Row, measure
 from lyra.questions import Question
 from lyra.results import Saved, load, save
 from tests.toy import TOY_ROOT, add_citing, events, make_home
 from tests.unit.test_engine import edit
+from tests.unit.test_scan import git
 
 MORE = """
 [stages.strict]
@@ -225,6 +230,181 @@ def test_the_model_is_asked_only_where_something_has_changed_for_it(
     assert not any("judged" in note for note in done.notes)
 
 
+# --- kept answers ---------------------------------------------------------------------------------------------
+
+MOODY = """
+[stages.moody]
+kind = "generate"
+call = "hooks:moody"
+input = { query = "query", documents = "documents" }
+
+[pipelines.moody]
+steps = ["retrieve", "move", "moody", "evaluate"]
+
+[variants.more]
+args = { move = { about = ["owls", "whales", "moon"] } }
+"""
+# Never answers twice the same, unless it is told what to say.
+MOOD = """
+
+def moody(query, documents=None):
+    import json, os
+    from pathlib import Path
+    from toy.search import count
+
+    home = Path(os.environ["TOY_COUNTER"]).parent
+    key = f"{query} {len(documents or [])}"
+    if (home / "script.json").exists():
+        return json.loads((home / "script.json").read_text("utf-8"))[key]
+    count("generate")
+    return f"{key}: {(home / 'events.txt').read_text('utf-8').splitlines().count('generate')}"
+"""
+# Runs a comparison and says each question that it has done.
+COMPARE = """
+import sys
+from pathlib import Path
+from lyra.engine import Engine
+from lyra.manifest import load_manifest
+from lyra.measure import measure
+from tests.integration.test_measure_toy import QUESTIONS
+
+home = Path(sys.argv[1])
+engine = Engine(home)
+variants = load_manifest(home / "projects" / "toy.toml").variants
+tell = lambda row, done, of: print(row, done, flush=True)
+measure(engine, "toy", "moody", {"more": variants["more"]}, QUESTIONS, progress=tell)
+engine.close()
+"""
+
+
+def add_moody(home: Path) -> None:
+    for name, more in (("toy.toml", MOVING + MOODY), ("toy_hooks.py", MOVE + MOOD)):
+        file = home / "projects" / name
+        file.write_text(file.read_text(encoding="utf-8") + more, encoding="utf-8")
+
+
+def by_number(id: str, answer: str) -> Label:
+    """A judge that goes by the number at the end of the answer."""
+    number = answer.split()[-1]
+    additions = [Addition(words=number, serious=int(number) % 5 == 0)] if int(number) % 3 else []
+    return Label(id=id, does="right" if int(number) % 2 else "wrong", words=number, additions=additions)
+
+
+def judge(home: Path, label: Callable[[str, str], Label] = by_number) -> Run:
+    run = read_run(home, "toy", kept_runs(home, "toy")[0])
+    judging = open_judging(run)
+    shown = [one for number in judging.left for one in judging.show(number)]
+    judging.add([label(answer.id, answer.answer) for one in shown for answer in one.answers])
+    return run
+
+
+def test_a_comparison_that_is_killed_ends_as_if_it_never_was(tmp_path: Path) -> None:
+    """Killed five times, once right after the first row. Then the answers it got are given again, without a stop."""
+    chance = random.Random(6)
+    homes = [make_home(tmp_path / name) for name in ("killed", "never")]
+    for home in homes:
+        add_citing(home)
+        add_moody(home)
+    killed, never = homes
+    stops = sorted([*chance.sample(range(1, 12), 3), 12, 14])
+    for stop in [*stops, None]:
+        command = [sys.executable, "-c", COMPARE, str(killed)]
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, encoding="utf-8", cwd=Path(__file__).parents[2])
+        assert process.stdout
+        for line in process.stdout:
+            row, done = line.split()
+            if stop and int(done) + 12 * (row == "more") >= stop:
+                time.sleep(chance.random() * 0.01)
+                process.kill()
+                break
+        process.communicate(timeout=60)
+    assert process.returncode == 0
+    run = judge(killed)
+    assert len(run.lines) == 24 and sum(line.reused for line in run.lines.values()) == 9
+    calls = events(killed).count("generate")
+    assert 12 + 3 <= calls <= 12 + 3 + len(stops)  # what was running at a kill is asked again, and nothing else
+
+    script = {}
+    for line in run.lines.values():
+        assert line.answer
+        script[line.answer.rpartition(":")[0]] = line.answer
+    (never / "script.json").write_text(json.dumps(script), encoding="utf-8")
+    shown = []
+    for home in homes:
+        variants = {"more": load_manifest(home / "projects" / "toy.toml").variants["more"]}
+        engine = Engine(home)
+        try:
+            measure(engine, "toy", "moody", variants, QUESTIONS)
+            judge(home)
+            shown.append(measure(engine, "toy", "moody", variants, QUESTIONS))
+        finally:
+            engine.close()
+    assert events(killed).count("generate") == calls
+    one, other = shown
+    for row, same in zip(one.rows, other.rows, strict=True):
+        assert row.answers and row.answers.right and row.answers.made_up and row.answers.small
+        assert replace(row, seconds=None, results={}) == replace(same, seconds=None, results={})
+        assert {key: replace(result, seconds=None) for key, result in row.results.items()} == {
+            key: replace(result, seconds=None) for key, result in same.results.items()
+        }
+
+
+def commit(home: Path, *begin: tuple[str, ...]) -> None:
+    root = load_manifest(home / "projects" / "toy.toml").root
+    assert root
+    for command in begin:
+        git(root, *command)
+    git(root, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-qam", "x")
+
+
+def test_answers_are_those_of_the_code_as_it_is(engine: Engine, home: Path) -> None:
+    """In one process of Lyra's, as in its server: compared, edited, compared, and edited back."""
+    commit(home, ("init", "-q"), ("add", "."))
+    answer = home.parent / "toy rag" / "toy" / "answer.py"
+    original = answer.read_bytes()
+
+    def answers() -> set[str | None]:
+        done = measure(engine, "toy", "full", {}, QUESTIONS)
+        assert done.run and done.run.asked == 12
+        return {line.answer for line in read_run(home, "toy", done.run.id).lines.values()}
+
+    before = answers()
+    assert "I don't know." in before and "No idea." not in before
+    edit(answer, "I don't know.", "No idea.")
+    after = answers()
+    assert "No idea." in after and "I don't know." not in after
+    asked = events(home).count("generate")
+    assert answers() == after and events(home).count("generate") == asked == 24
+    answer.write_bytes(original)
+    assert answers() == before
+
+
+def test_a_commit_is_compared_with_what_was_saved_before_it(engine: Engine, home: Path) -> None:
+    """The toy says the first passage that it is given, word for word, and that it doesn't know without one."""
+
+    def label(id: str, answer: str) -> Label:
+        knows = answer != "I don't know."
+        return Label(id=id, does="right" if knows else "not_there", words=answer)
+
+    commit(home, ("init", "-q"), ("add", "."))
+    measure(engine, "toy", "full", {}, QUESTIONS)
+    judge(home, label)
+    save(home, "toy", "old", measure(engine, "toy", "full", {}, QUESTIONS))
+    edit(home.parent / "toy rag" / "toy" / "answer.py", "passages[0] if", "passages[0].upper() if")
+    commit(home)
+    before, asked = load(home, "toy", "old"), events(home).count("generate")
+    first = measure(engine, "toy", "full", {}, QUESTIONS, before=before)
+    assert events(home).count("generate") == asked + 12
+    assert first.run and first.run.judged == 0 and first.commit != before.commit
+    judge(home, lambda id, answer: label(id, answer) if not answer.isupper() else Label(id=id, does="wrong"))
+    done = measure(engine, "toy", "full", {}, QUESTIONS, before=before)
+    then, now = (row.answers for row in done.rows)
+    assert then and now and then.right and now.right and events(home).count("generate") == asked + 12
+    assert then.right.count == 8 and now.right.count == 0 and done.rows[1].against["right"].verdict == "worse"  # type: ignore[union-attr]
+    # The older run stays, since the saved result needs it.
+    assert before.answers and set(kept_runs(home, "toy")) == {before.answers.run, first.run.id}
+
+
 # --- saved results ------------------------------------------------------------------------------------------
 
 
@@ -236,7 +416,7 @@ def source(tmp_path: Path) -> Path:
 def saved(engine: Engine, home: Path, name: str = "old") -> Saved:
     """The project as it is, measured while a process of it is running."""
     engine.run_pipeline("toy", "query", {"query": "Do cats purr?"})
-    save(home, "toy", name, measure(engine, "toy", "query", {}, QUESTIONS, fresh=True))
+    save(home, "toy", name, measure(engine, "toy", "query", {}, QUESTIONS, restart=True))
     return load(home, "toy", name)
 
 
@@ -269,7 +449,7 @@ def test_saving_measures_the_code_as_it_is_now(engine: Engine, home: Path, sourc
     engine.run_pipeline("toy", "query", {"query": "Do cats purr?"})
     started = events(home).count("build retriever")
     edit(source, "Owls turn their heads", "Owls move their heads")
-    save(home, "toy", "new", measure(engine, "toy", "query", {}, QUESTIONS, fresh=True))
+    save(home, "toy", "new", measure(engine, "toy", "query", {}, QUESTIONS, restart=True))
     new = load(home, "toy", "new")
     assert events(home).count("build retriever") == started + 1
     owls = QUESTIONS[3].key
@@ -290,7 +470,7 @@ def test_a_passage_cut_in_two_is_told_from_one_that_is_gone(engine: Engine, home
 
 def test_a_saved_file_gives_nothing_away(engine: Engine, home: Path, source: Path, tmp_path: Path) -> None:
     edit(home / "projects" / "toy.toml", "env = {", 'env = { TOY_TOKEN = "s3cret-value",')
-    save(home, "toy", "old", measure(engine, "toy", "full", {}, QUESTIONS, fresh=True))
+    save(home, "toy", "old", measure(engine, "toy", "full", {}, QUESTIONS, restart=True))
     (file,) = (home / "results" / "toy").iterdir()
     text = file.read_text(encoding="utf-8").casefold()
     assert "toy_token" in text and "s3cret" not in text

@@ -17,7 +17,9 @@ from lyra.questions import read_questions
 from tests.integration.test_measure_toy import CAT, SET
 from tests.toy import TOY_ROOT, events, make_home
 from tests.unit.test_cli import INTERRUPT, LYRA, edit, environment, lyra, start
+from tests.unit.test_answers import commit
 from tests.unit.test_process import exists, wait_for
+from tests.unit.test_scan import git
 
 pytestmark = pytest.mark.timeout(240)  # some run the command four times, and every run starts a worker
 
@@ -46,9 +48,12 @@ args = { find = { wait_for = "never" } }
 
 @pytest.fixture
 def home(tmp_path: Path) -> Path:
-    """The toy, as a copy that a test may change, with the twelve questions of `test_measure_toy.py`."""
+    """The toy, as a repository that a test may change, with the twelve questions of `test_measure_toy.py`."""
     root = tmp_path / "toy rag"
     shutil.copytree(TOY_ROOT, root, ignore=shutil.ignore_patterns("__pycache__"))
+    git(root, "init", "-q")
+    git(root, "add", ".")
+    commit(root)
     home = make_home(tmp_path, root)
     manifest = home / "projects" / "toy.toml"
     manifest.write_text(manifest.read_text(encoding="utf-8") + MORE, encoding="utf-8")

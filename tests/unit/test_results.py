@@ -164,7 +164,19 @@ def test_a_result_that_cant_be_written(home: Path) -> None:
 def test_the_file_is_plain_json(home: Path) -> None:
     save(home, "toy", "main", compared(home))
     data = json.loads((home / "results" / "toy" / "main.json").read_text(encoding="utf-8"))
-    assert list(data) == ["schema", "at", "lyra", "commit", "pipeline", "steps", "args", "env", "results", "answers"]
+    assert list(data) == [
+        "schema",
+        "at",
+        "lyra",
+        "commit",
+        "pipeline",
+        "steps",
+        "args",
+        "env",
+        "results",
+        "answers",
+        "facts",
+    ]
     first = data["results"][FIVE[1].key]
     assert (first["ranks"], first["documents"], first["characters"]) == ({"retrieve": 2, "rerank": 2}, 2, 24)
 
@@ -173,11 +185,16 @@ def test_the_file_is_plain_json(home: Path) -> None:
 
 
 def test_a_result_says_where_its_answers_are(home: Path) -> None:
-    done = compared(home)
-    save(home, "toy", "main", done, answers=Kept(run="20261231-120000-abcd", row="baseline"))
-    kept = load(home, "toy", "main").answers
-    assert kept and (kept.run, kept.row) == ("20261231-120000-abcd", "baseline")
-    save(home, "toy", "other", done)
+    answering = {"generate": lambda query, documents=None: "an answer", "evaluate": lambda **given: {"n": 1}}
+    engine = Engine(home, Fakes(retrieve=retrieve, rerank=rerank, **answering))
+    asked = [Question("q1", ("Alpha 1",), "a reference")]
+    done = measure(engine, "toy", "full", {}, asked)
+    save(home, "toy", "main", done)
+    assert done.run and load(home, "toy", "main").answers == Kept(run=done.run.id, row="baseline")
+    now = measure(engine, "toy", "full", {}, asked, before=load(home, "toy", "main"))
+    save(home, "toy", "next", now)
+    assert now.run and load(home, "toy", "next").answers == Kept(run=now.run.id, row="now")
+    save(home, "toy", "other", compared(home))
     assert load(home, "toy", "other").answers is None
 
 

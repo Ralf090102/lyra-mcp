@@ -665,6 +665,27 @@ def test_rows_that_the_time_doesnt_reach_are_named(home: Path, monkeypatch: pyte
     assert compare(home, settings, questions(4), functions=clock.target(), limit_s=160).unfinished == []
 
 
+def test_a_variant_that_the_time_doesnt_reach_was_asked_for_too(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Six questions won would be a verdict for one variant. Here it's one of three, and the only one that is done."""
+    clock = Clock(monkeypatch)
+    target = numbered(lambda n, k: k == 3)
+
+    def slow(query_text: str, k: int = 2) -> Any:
+        clock.now += 10
+        return target["retrieve"](query_text, k)
+
+    done = compare(
+        home,
+        {"one": at(3), "two": at(4), "three": at(5)},
+        questions(6),
+        functions={**target, "retrieve": slow},
+        limit_s=125,
+    )
+    assert done.unfinished == ["two", "three"]
+    one = done.rows[1].against["found"]
+    assert (one.won, one.p, one.verdict) == (6, pytest.approx(3 * 2 / 2**6), "can't tell")
+
+
 def test_a_baseline_that_the_time_doesnt_reach(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     clock = Clock(monkeypatch)
     with pytest.raises(LyraError) as caught:
@@ -741,7 +762,7 @@ def test_many_different_warnings_are_cut(home: Path) -> None:
 
 
 def saved(home: Path, questions: list[Question], target: Any, **more: Any) -> Any:
-    save(home, "toy", "old", compare(home, {}, questions, functions=target, fresh=True, **more), replace=True)
+    save(home, "toy", "old", compare(home, {}, questions, functions=target, restart=True, **more), replace=True)
     return load(home, "toy", "old")
 
 
@@ -777,9 +798,9 @@ def test_now_and_every_variant_are_judged_against_before(home: Path) -> None:
     assert (row["worse"].against["found"].won, row["worse"].against["found"].lost) == (0, 0)
 
 
-def test_before_and_fresh_start_the_process_anew(home: Path) -> None:
+def test_before_and_restart_start_the_process_anew(home: Path) -> None:
     before = saved(home, FIVE, {})
-    for more, processes in (({"before": before}, 2), ({"fresh": True}, 2), ({}, 1)):
+    for more, processes in (({"before": before}, 2), ({"restart": True}, 2), ({}, 1)):
         fakes = Fakes(retrieve=retrieve, rerank=rerank)
         engine = Engine(home, fakes)
         engine.run_stage("toy", "retrieve", {"query": "q1"})

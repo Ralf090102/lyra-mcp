@@ -290,6 +290,7 @@ One TOML file per project, `~/.lyra/projects/<name>.toml`. A running server sees
 | `pipelines` | One table per pipeline, see below. |
 | `variants` | One table per change you want to compare, see below. |
 | `check` | What `lyra check` sends, see below. |
+| `answers` | How the answers are to be judged, see below. |
 
 `root` and `python` aren't needed when every stage has a `url`.
 
@@ -364,6 +365,12 @@ The names `baseline`, `before` and `now` are taken.
 | `reference` | The right answer, for an evaluate stage that compares with one. |
 
 `lyra check` hands results on, so each stage is tried on real input: the documents of the retrieve stage go to every stage that takes documents, and the answer of the generate stage goes to evaluate.
+
+### `[answers]`
+
+| Key | Meaning |
+|---|---|
+| `without_a_source` | What the model should do with a question that the documents don't answer. `"say_so"`, the default: whatever it adds counts as made up. `"own_knowledge"`: it may answer from what it knows, so `lyra compare` counts `made up` over the questions with an answer only. |
 
 ## Hooks
 

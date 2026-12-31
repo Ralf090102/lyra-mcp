@@ -300,10 +300,12 @@ def _compare(
         questions,
         before=before,
         save_as=save_as,
-        fresh=save_as is not None,
+        restart=save_as is not None,
         limit_s=limit_s,
         progress=progress,
     )
+    if not done.rows:  # time was over before the baseline's end
+        raise LyraError(done.notes[-1])
     if save_as is None:
         return Compared.of(done)
     try:

@@ -5,6 +5,7 @@ A file holds no text of a question or a document, no document's id, and no value
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
@@ -48,6 +49,20 @@ class Kept(BaseModel):
     row: str
 
 
+class HadFacts(BaseModel):
+    """Whether a question's answer had its facts, and which those were, as a hash."""
+
+    model_config = ConfigDict(frozen=True)
+
+    had: bool
+    of: str
+
+
+def facts_hash(question: Question) -> str:
+    """With the question's text, or a short fact could be guessed from it."""
+    return hashlib.sha256(json.dumps([question.query, question.facts]).encode("utf-8")).hexdigest()[:12]
+
+
 class Saved(BaseModel):
     """The baseline of an earlier comparison."""
 
@@ -63,6 +78,7 @@ class Saved(BaseModel):
     env: list[str]  # the names of the variables that the manifest set
     results: dict[str, Result]  # by the question's key
     answers: Kept | None = None  # None if none were kept, as before Lyra 0.4
+    facts: dict[str, HadFacts] = {}  # by the key of each question that has some
 
 
 def saved_names(home: Path, project: str) -> list[str]:
@@ -90,11 +106,11 @@ def refuse_partial(before: Saved, name: str, questions: Sequence[Question]) -> N
         )
 
 
-def save(
-    home: Path, project: str, name: str, comparison: Comparison, replace: bool = False, answers: Kept | None = None
-) -> None:
+def save(home: Path, project: str, name: str, comparison: Comparison, replace: bool = False) -> None:
     """Keep the project as it was in this comparison: its baseline, without the variants."""
     may_save(home, project, name, replace, comparison.against)
+    if not comparison.rows:
+        raise InputError(f"nothing was saved as {name!r}, since not all questions have been asked yet")
     row = comparison.baseline
     if row.failed:
         what = f"{row.failed} question{'s' * (row.failed != 1)} failed"
@@ -109,7 +125,8 @@ def save(
         "args": row.args,
         "env": row.env,
         "results": {key: asdict(result) for key, result in row.results.items()},
-        "answers": answers and answers.model_dump(),
+        "answers": comparison.run and {"run": comparison.run.id, "row": row.name},
+        "facts": {key: one.model_dump() for key, one in row.answers.had_facts.items()} if row.answers else {},
     }
     path = _path(home, project, name)
     try:
