@@ -14,10 +14,6 @@ from src.utilities.utils import ensure_config
 
 # What Orion writes before the passages, for its chat page and for /api/ask.
 HEADERS = {"chat": "Relevant information from knowledge base:\n", "api": "Context:\n"}
-SAY_SO = (
-    "\n\nMOST IMPORTANT: Every fact in your answer must come from the user's documents. If they don't hold what was "
-    "asked, say so in one sentence and stop there: add no facts, numbers, names or steps of your own."
-)
 
 
 @lru_cache(maxsize=None)
@@ -48,10 +44,9 @@ class Model:
     """Orion's own model client, which also remembers the message with the passages."""
 
     def __init__(self, client):
-        self.client, self.more, self.message = client, "", None
+        self.client, self.message = client, None
 
     def generate(self, messages, **settings):
-        messages = [messages[0] | {"content": messages[0]["content"] + self.more}, *messages[1:]]
         self.message = messages[-1]["content"]
         return self.client.generate(messages=messages, **settings)
 
@@ -65,12 +60,11 @@ def generator():
 
 def answer(query, documents, prompt="chat", model=None, temperature=None):
     """Orion's answer from these documents. It opens no session, so nothing is written into Orion's history."""
-    if prompt not in ("chat", "chat_says_so", "api"):
-        raise ValueError(f"prompt is chat, chat_says_so or api, not {prompt!r}")
+    if prompt not in HEADERS:
+        raise ValueError(f"prompt is chat or api, not {prompt!r}")
     built, usual_model = generator()
     built.config.rag.llm.model = model or usual_model
     built.retriever.documents = documents
-    built.llm_client.more = SAY_SO if prompt == "chat_says_so" else ""
     if prompt == "api":
         result = built.generate_rag_response(query, temperature=temperature)
     else:
@@ -79,7 +73,7 @@ def answer(query, documents, prompt="chat", model=None, temperature=None):
     if error := result.metadata.get("rag_retrieval_error") or result.metadata.get("error"):
         raise RuntimeError(f"Orion couldn't answer: {error}")
     count = result.metadata.get("num_contexts_used", 0)
-    given = passages(built.llm_client.message, HEADERS[prompt.partition("_")[0]], query) if count else []
+    given = passages(built.llm_client.message, HEADERS[prompt], query) if count else []
     if len(given) != count:
         raise RuntimeError(f"Orion used {count} passages, and {len(given)} were found in its message to the model")
     return {"answer": result.answer, "given": given}

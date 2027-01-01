@@ -205,7 +205,7 @@ def test_a_model_that_is_not_installed(orion: Engine, ollama: None) -> None:
             orion.run_stage("orion", "generate", given, NO_SUCH_MODEL | {"prompt": prompt})
 
 
-@pytest.mark.parametrize("prompt", ["chat", "chat_says_so", "api"])
+@pytest.mark.parametrize("prompt", ["chat", "api"])
 def test_a_real_answer_comes_with_what_the_model_was_given(orion: Engine, ollama: None, prompt: str) -> None:
     query = usable(orion, "orion").check.query
     run = orion.run_pipeline("orion", "answer", {"query": query}, {"generate": {"prompt": prompt}})
@@ -295,24 +295,21 @@ def noted(orion: Engine, home: Path, notebook: tuple[str, dict[str, Any]]) -> st
     return name
 
 
-def test_the_stricter_prompt_is_the_chats_and_one_paragraph_more(
+def test_orions_own_rule_against_made_up_facts_reaches_the_model_once(
     orion: Engine, noted: str, notebook: tuple[str, dict[str, Any]]
 ) -> None:
+    """The example had it as the variant `says_so`, until Orion took it over on 2027-01-01."""
     documents = [
         {"id": "1", "content": "It is sold in Oslo.", "score": 1.0, "metadata": {}},
         {"id": "2", "content": "Drylab is a device.", "score": 2.0, "metadata": {}},  # Orion puts the best one first
     ]
-    sent = []
-    for prompt in ("chat", "chat_says_so"):
-        given = {"query": "What is Drylab?", "documents": documents}
-        run = orion.run_stage(noted, "generate", given, {"prompt": prompt})
-        assert run.output.answer and run.output.given == [
-            "[From: document]\nDrylab is a device.",
-            "[From: document]\nIt is sold in Oslo.",
-        ]
-        sent.append(notebook[1][run.output.answer.rstrip(".")])
-    (system, *others), (stricter, *same) = sent
-    assert others == same and stricter["content"].startswith(system["content"] + "\n\nMOST IMPORTANT: ")
+    run = orion.run_stage(noted, "generate", {"query": "What is Drylab?", "documents": documents})
+    assert run.output.answer and run.output.given == [
+        "[From: document]\nDrylab is a device.",
+        "[From: document]\nIt is sold in Oslo.",
+    ]
+    system, *_ = notebook[1][run.output.answer.rstrip(".")]
+    assert system["content"].count("MOST IMPORTANT: Every fact in your answer") == 1
 
 
 def test_what_goes_wrong_inside_orion_is_an_error(orion: Engine, noted: str) -> None:
@@ -320,7 +317,7 @@ def test_what_goes_wrong_inside_orion_is_an_error(orion: Engine, noted: str) -> 
     odd = [{"id": "1", "content": "Drylab is a device.", "score": 1.0, "metadata": {"source_file": 5}}]
     with pytest.raises(StageFailed, match="Orion couldn't answer: 'int' object"):
         orion.run_stage(noted, "generate", {"query": "What is Drylab?", "documents": odd})
-    with pytest.raises(StageFailed, match="prompt is chat, chat_says_so or api, not 'chatty'"):
+    with pytest.raises(StageFailed, match="prompt is chat or api, not 'chatty'"):
         orion.run_stage(noted, "generate", {"query": "What is Drylab?", "documents": []}, {"prompt": "chatty"})
 
 

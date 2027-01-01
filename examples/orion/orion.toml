@@ -19,7 +19,7 @@ call = "hooks:rerank"
 input = { query = "query", documents = "search_results" }
 args = { top_k = 5, cutoff = -3.0 }
 
-# `prompt` is `chat` for the chat page, `api` for /api/ask, or `chat_says_so`. It needs Ollama.
+# `prompt` is `chat` for the chat page or `api` for /api/ask. It needs Ollama.
 [stages.generate]
 kind = "generate"
 call = "hooks:answer"
@@ -37,12 +37,9 @@ steps = ["retrieve", "rerank", "generate"]
 [check]
 query = "What is Drylab 3.0 and when will it launch?"
 
-# lyra compare orion answer --with minus_5 --with minus_8 --with says_so
+# lyra compare orion answer --with minus_5 --with minus_8
 [variants.minus_5]
 args = { rerank = { cutoff = -5.0 } }
 
 [variants.minus_8]
 args = { rerank = { cutoff = -8.0 } }
-
-[variants.says_so]
-args = { generate = { prompt = "chat_says_so" } }
