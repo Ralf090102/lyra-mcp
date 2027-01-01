@@ -148,6 +148,19 @@ def test_without_detect_the_given_mapping_is_used_as_it_is(service: Service) -> 
     assert output.documents is not None and output.documents[0].score is None
 
 
+def test_what_a_services_model_was_given_arrives_as_it_was(service: Service) -> None:
+    texts = ["[Von: Käse.pdf]\r\nCats purr.\n\n", "日本語 \u2028 end"]
+    target = stage(service.url, "generate", output=Mapping(given="sent.context"))
+    service.reply = answer({"answer": "yes", "sent": {"context": texts}})
+    output = run(target)
+    assert (output.answer, output.given, output.mapping.given) == ("yes", texts, "sent.context")
+    assert run(stage(service.url, "generate")).given is None
+    service.reply = answer({"answer": "yes", "sent": {"context": {"text": "Cats purr."}}})
+    with pytest.raises(ShapeError, match=r"output\.given at 'sent\.context' is of type dict") as caught:
+        run(target)
+    assert (caught.value.field, caught.value.path) == ("given", "sent.context")
+
+
 # --- the connector's life -------------------------------------------------------------------------------------
 
 

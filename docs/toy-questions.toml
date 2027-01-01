@@ -12,6 +12,7 @@ expect = ["learns its name within days"]
 [[questions]]
 query = "How do fish sleep?"
 expect = ["Fish sleep with their eyes open"]
+facts = ["eyes open"]
 
 [[questions]]
 query = "Why do owls turn their heads?"

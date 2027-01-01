@@ -866,6 +866,27 @@ def test_text_survives_both_ways(start: Start) -> None:
     assert contents(big) == ["é" * 5_000_000]
 
 
+def test_what_a_model_was_given_arrives_as_it_was(start: Start) -> None:
+    worker = start()
+    ask: dict[str, Any] = {"kind": "generate", "input": {"query": "hi"}, "mapping": {"given": "sent.context"}}
+
+    def given(context: Any, **more: Any) -> Any:
+        data = worker.good("call", "results:told", **ask | more, args={"context": context})
+        assert data["answer"] == "yes" and data["mapping"]["given"] == "sent.context"
+        return data["given"]
+
+    texts = ["[Von: Käse.pdf]\r\nCats purr.\n\n", "日本語 \u2028 end", ""]
+    assert given(texts) == texts and given(texts[0]) == texts[:1] and given([]) == []
+    fixed = {"answer": "answer", "given": "sent.context"}
+    assert given(texts, mapping=fixed, detect=False) == texts
+    long = ["é" * 1_000_000, *(f"passage {number}\n" * 100 for number in range(1000))]
+    assert given(long) == long
+    assert "given" not in worker.good("call", "results:told", **ask | {"mapping": {}}, args={"context": texts})
+    error = worker.bad("call", "results:told", **ask, args={"context": ["Cats purr.", 3]})
+    assert error["phase"] == "shape" and error["message"].startswith("output.given at 'sent.context' holds an item")
+    assert error["shape"] == {"field": "given", "path": "sent.context", "found": ["0", "1"]}
+
+
 def test_text_that_is_not_unicode_can_still_be_used(start: Start) -> None:
     """Half a surrogate pair, as PDF extractors leave behind, can't be written as JSON for an MCP client."""
     data = start().good("call", "results:echo", input={"query": "a \ud800 b"})
@@ -904,3 +925,10 @@ def test_a_target_may_patch_json(start: Start) -> None:
     worker = start()
     for query in ("one", "two"):
         assert contents(worker.good("call", "patched_json:search", input={"query": query})) == [query]
+
+
+def test_a_yes_or_no_arrives_as_a_number(start: Start) -> None:
+    worker = start()
+    for answer, correct in (("right", 1), ("another", 0)):
+        scores = worker.good("call", "results:judged", kind="evaluate", input={"answer": answer})["scores"]
+        assert scores == {"correct": correct, "clear": None} and type(scores["correct"]) is int

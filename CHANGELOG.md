@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.4.0
+
+Lyra can now say whether a change makes the answers better.
+
+- **`lyra compare`** keeps the answers of a pipeline that ends in a `generate` stage, and gives verdicts on two more measures: `right`, and `made up` for what isn't in the text that the model was given. Claude judges the answers without knowing which setting they come from.
+- **Two new tools:** `next_answers` and `judge_answers`.
+- **`lyra answers`** shows the last comparison again, and writes a page with the answers that decided side by side.
+- **A comparison that was stopped goes on** where it was, if nothing has changed. `--fresh` starts anew.
+- **`--runs`** asks each question several times.
+- **`facts`** of a question: words that a right answer has to hold. They need no judge, so they work in CI.
+- **New in the manifest:** `output.given`, `lower_is_better` for scores of which less is better, and `[answers]`.
+- **New folder** `answers/` in `~/.lyra`, with the answers and the texts of the documents that the model was given. The README's part on security says what that means.
+
+What is different:
+
+- 0.3.0 can't read a question set with `facts`, or a manifest with `output.given`, `lower_is_better` or `[answers]`. Without those, both versions read the same files.
+- A table that is wider than 80 characters is split in two.
+- In the result of the tool `compare`, `unfinished` is an object with `rows`, and no longer a list.
+
 ## 0.3.0
 
 Lyra can now say whether a change makes a RAG better.

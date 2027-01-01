@@ -16,11 +16,11 @@ from typing import Any
 
 import pytest
 
-from lyra.cli import _number, _p
 from lyra.engine import KEPT_RUNS, Engine
 from lyra.manifest import load_manifest
+from lyra.report import number, p_value
 from lyra.scan import PLACEHOLDER_QUERY
-from tests.toy import TOY_ROOT, events, make_home
+from tests.toy import TOY_ROOT, add_citing, events, make_home
 from tests.unit.test_process import exists, wait_for
 
 pytestmark = pytest.mark.timeout(240)  # some tests run the command four times, and every run starts a worker
@@ -267,9 +267,22 @@ def test_each_stage_gets_what_the_ones_before_it_returned(tmp_path: Path) -> Non
     assert 'id = "document_id"' in retrieve and 'content = "content"' in retrieve
     assert "documents: 2" in rerank and "dog" in rerank
     # The retriever's best document is the generator's first passage, and the evaluator sees both in full.
-    assert "answer: Cats purr when they are happy" in generate
+    assert "answer: Cats purr when they are happy" in generate and "given" not in generate
     assert "overlap = 1" in evaluate and "context_chars = 970" in evaluate
     assert all(re.search(r"ok in \d+\.\d\d s\n", stage) for stage in (retrieve, rerank, generate, evaluate))
+
+
+def test_a_check_shows_what_the_model_was_given(tmp_path: Path) -> None:
+    """A person has to see whether the source lines are in it, or right citations will count as made up."""
+    home = make_home(tmp_path)
+    add_citing(home)
+    done = lyra(home, "check", "--stage", "cite")
+    (given,) = [line for line in done.stdout.splitlines() if line.startswith("  given: ")]
+    start = "  given: 2 texts: "
+    assert given.startswith(start + "[From: cat.txt] Cats purr when they are happy") and len(given) == len(start) + 200
+    assert 'given = "given"' in done.stdout
+    edit(home / "projects" / "toy_hooks.py", ('"given": given}', '"given": []}'))
+    assert "  given: nothing\n" in lyra(home, "check", "--stage", "cite").stdout
 
 
 def test_a_check_of_many_stages_still_has_the_first_ones_documents(tmp_path: Path, toy: Path) -> None:
@@ -625,8 +638,8 @@ if sys.platform != "win32":
 @pytest.mark.parametrize("signals, code", ENDINGS)
 def test_an_interrupted_check_leaves_no_worker(waiting: Waiting, signals: list[int], code: int) -> None:
     process = waiting.start("check")
-    for number in signals:
-        process.send_signal(number)
+    for signum in signals:
+        process.send_signal(signum)
     out, err = process.communicate(timeout=50)
     assert (process.returncode, out.split(), err) == (code, ["demo.find"], "")
     assert not any(map(exists, waiting.workers()))
@@ -717,7 +730,7 @@ def test_an_interrupted_server_cleans_up_and_ends(tmp_path: Path, hangs: bool) -
     ],
 )
 def test_p_is_printed_on_its_side_of_the_limit(p: float, text: str) -> None:
-    assert _p(p) == text
+    assert p_value(p) == text
 
 
 @pytest.mark.parametrize(
@@ -733,4 +746,21 @@ def test_p_is_printed_on_its_side_of_the_limit(p: float, text: str) -> None:
     ],
 )
 def test_a_number_in_a_table_has_no_exponent(value: float | None, digits: int, text: str) -> None:
-    assert _number(value, digits) == text
+    assert number(value, digits) == text
+
+
+def test_progress_says_what_was_there(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    from lyra.cli import _Progress
+
+    monkeypatch.setattr("sys.stderr.isatty", lambda: True)
+    progress = _Progress()
+    for row, done in [("baseline", 5), ("baseline", 6), ("baseline", 7), ("wide", 1), ("wide", 7)]:
+        progress(row, done, 7)
+    said = [text.strip() for text in capsys.readouterr().err.split("\r") if text]
+    assert said == [
+        "baseline 5 of 7, 4 were there already",
+        "baseline 6 of 7, 4 were there already",
+        "baseline 7 of 7",
+        "wide 1 of 7",
+        "wide 7 of 7",
+    ]

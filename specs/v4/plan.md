@@ -1,6 +1,6 @@
 ---
 version: 4
-status: planning
+status: done
 build: sequential
 ---
 
@@ -68,3 +68,9 @@ Those of v3, and:
 - **Judged:** every answer of the run has a label.
 
 ## Amendments
+- **2026-12-31, ticket 06:** `engine.py` was to be left alone there. `Trial` got two properties, the manifest and the hooks file as they were when it opened, and `start_anew()`. Without them the fingerprint could be of another state of the files than the one that was run.
+- **2026-12-31, ticket 07:** two files that were to be left alone changed, so that nothing is written twice. `judging.py` says where the judge's words are in an answer, as it already looked for them, and which answers got two labels. What the terminal's table and the page have in common moved from `cli.py` to a new `report.py`.
+- **2026-12-31, ticket 09:** `cli.py` was to be left alone there, and got a fix: `--json` crashed as soon as a question had facts. In an MCP result, `unfinished` is now an object with the rows in it, and no longer a list.
+- **2026-12-31, ticket 10:** the first check of the judge missed one bar: it called 8 of 30 answers serious that people had left unmarked, and 5 are allowed. The rules were changed the one time that the ticket allows: what the question itself says is no addition, and a conclusion or a benefit that goes only a little further than what was given isn't serious. The whole check is made again with new answers. Besides, words are now found where a footnote's number has run into them. A short answer in the check has up to 700 characters; only 25 questions have one of up to 500 with a number in it.
+- **2026-12-31, ticket 11:** the copy of Orion's index is changed once before it is used: its search graph is written to disk. Orion builds it anew at every start, and then finds slightly different passages, so no comparison letter by letter could hold. Orion's `temp` folder goes to the copy as well, since a search writes into it. The example has a third variant, `says_so`, for the stricter prompt that ticket 13 measures.
+- **2026-12-31, ticket 13, from the bug sweep:** a comparison with a saved result is refused if its questions were asked another number of times. The mean of three answers lies nearer to the middle than a single answer, so chance alone would look like a change. If files of the RAG's repo change while it is asked, a note names them, since the same comparison would then ask everything again. A file `last` beside the runs says which one is to be judged and shown.

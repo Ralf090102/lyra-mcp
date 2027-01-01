@@ -7,16 +7,19 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import hashlib
+import json
 import logging
 import os
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Literal
 
 from pydantic import ValidationError
@@ -72,6 +75,11 @@ class StageRun:
     warnings: list[str]  # the engine's, then the connector's own from `output.warnings`
     definition: str  # which version of the stage ran; `record_check` puts it in the lock
     documents_in: int | None = None  # how many documents it was given; None if it was given no list
+    # Of a generate stage, the texts that its model had in front of it: as the stage says itself, else the contents of
+    # the documents passed in. None if neither says so.
+    given: list[str] | None = None
+    inputs: str = ""  # of a generate stage in a trial: stands for everything it got, so its answer can be used again
+    reused: bool = False  # it wasn't called: this is the output of an earlier call that got the same
 
 
 @dataclass(frozen=True)
@@ -215,6 +223,21 @@ class Plan:
     env: dict[str, str]  # the manifest's, with the variant's over it
     inputs: dict[str, bool]  # what a run gives, and whether it is required
     _warned: set[str] = field(default_factory=set, compare=False, repr=False)  # steps that have run once
+
+    @property
+    def answer_step(self) -> Stage | None:
+        """The one whose answer is the pipeline's."""
+        return next((stage for stage in reversed(self.steps) if stage.kind == "generate"), None)
+
+    @property
+    def says_what_was_given(self) -> bool:
+        """Whether every answer will come with what its model was given. Without that nobody can judge it."""
+        stage = self.answer_step
+        if stage is None:
+            return False
+        before = self.steps[: self.steps.index(stage)]
+        passed_in = "documents" in stage.input and any(KIND_RETURNS[one.kind] == "documents" for one in before)
+        return stage.output.given is not None or passed_in
 
 
 class Engine:
@@ -440,16 +463,7 @@ class Engine:
                 raise
             message = f"{error}\n{_since_check(target.name, entry, args)}"
             raise ShapeError(message, error.field, error.path, error.found) from error
-        return StageRun(
-            run_id="",
-            project=target.name,
-            stage=stage.name,
-            output=output,
-            args=args,
-            warnings=warnings + output.warnings,
-            definition=target.definition(stage),
-            documents_in=len(input["documents"]) if "documents" in input else None,
-        )
+        return _finished(target, stage, input, args, output, warnings + output.warnings)
 
     def _keep(self, run: StageRun) -> StageRun:
         """The run with an id, under which `documents_from` finds it."""
@@ -662,6 +676,20 @@ class Trial:
         self._copy: Path | None = None  # of the hooks as they were
         self._over = False
 
+    @property
+    def manifest(self) -> Manifest:
+        """As it was when the trial opened."""
+        return self._target.manifest
+
+    @property
+    def hooks(self) -> bytes:
+        """What the hooks file held then; empty without one."""
+        return self._target.hooks
+
+    def start_anew(self) -> None:
+        """Have the next run start the process anew, so that code changed since is loaded."""
+        self._fresh = True
+
     def plan(self, pipeline: str, variant: Variant = UNCHANGED) -> Plan:
         """What the pipeline would run under the variant. InputError if that can't work, as far as the manifest and
         the lock can tell. Starts nothing."""
@@ -679,8 +707,14 @@ class Trial:
         env = {**target.manifest.env, **variant.env}
         return Plan(name, steps, merged, env, _takes(steps, entries))
 
-    def run(self, plan: Plan, input: dict[str, Any]) -> PipelineRun:
-        """Run a plan, as `Engine.run_pipeline` runs a pipeline. A process that dies fails this run only."""
+    def run(
+        self, plan: Plan, input: dict[str, Any], answered: Mapping[str, StageOutput] = MappingProxyType({})
+    ) -> PipelineRun:
+        """Run a plan, as `Engine.run_pipeline` runs a pipeline. A process that dies fails this run only.
+
+        `answered` has outputs of generate stages by the `inputs` of their runs. A stage that would get the same again
+        isn't called. They have to come from the same code, since nothing here can see an edit.
+        """
         self._check()
         values, problems = _read_input(plan.steps, plan.inputs, input)
         if problems:
@@ -688,7 +722,12 @@ class Trial:
         target = self._ready(plan.env)
 
         def one(stage: Stage, given: dict[str, Any]) -> StageRun:
-            run = self._engine._run(target, stage, given, copy.deepcopy(plan.args[stage.name]))
+            args = copy.deepcopy(plan.args[stage.name])
+            inputs = _digest(target, stage, args, plan.env, given) if stage.kind == "generate" else ""
+            if inputs and inputs in answered:
+                run = _finished(target, stage, given, args, answered[inputs], [])
+                return replace(run, inputs=inputs, reused=True)
+            run = replace(self._engine._run(target, stage, given, args), inputs=inputs)
             if stage.name in plan._warned:
                 return replace(run, warnings=run.output.warnings)
             plan._warned.add(stage.name)
@@ -763,6 +802,37 @@ def _written(hooks: bytes, path: Path, folder: Path | None) -> Path:
         copy.unlink(missing_ok=True)
         raise
     return copy
+
+
+def _finished(
+    target: _Project,
+    stage: Stage,
+    input: dict[str, Any],
+    args: dict[str, Any],
+    output: StageOutput,
+    warnings: list[str],
+) -> StageRun:
+    documents = input.get("documents")
+    given = output.given
+    if given is None and stage.kind == "generate" and documents is not None:
+        given = [document["content"] for document in documents]
+    return StageRun(
+        run_id="",
+        project=target.name,
+        stage=stage.name,
+        output=output,
+        args=args,
+        warnings=warnings,
+        definition=target.definition(stage),
+        documents_in=None if documents is None else len(documents),
+        given=given,
+    )
+
+
+def _digest(target: _Project, stage: Stage, args: dict[str, Any], env: dict[str, str], input: dict[str, Any]) -> str:
+    """The same only for the same stage with the same args, environment and input."""
+    everything = json.dumps([stage.name, target.definition(stage), args, env, input])
+    return hashlib.sha256(everything.encode("ascii")).hexdigest()
 
 
 def _taken(project: str) -> str:

@@ -229,8 +229,32 @@ def at(k: int) -> Variant:
 
 def test_a_variant_equal_to_the_baseline(home: Path) -> None:
     row = rows(compare(home, {"same": variant(retrieve={"k": 2})}))["same"]
-    assert (row.won, row.lost, row.notes) == ([], [], [])
+    same = "it gave the same result as baseline for all 5 questions. Its settings may be the project's own by now"
+    assert (row.won, row.lost, row.notes) == ([], [], [same])
     assert {(one.p, one.verdict, one.change) for one in row.against.values()} == {(1.0, "can't tell", 0.0)}
+
+
+def test_only_a_variant_that_changes_nothing_at_all_is_said_to(home: Path) -> None:
+    """`at(3)` finds the same in the first five questions, and in the sixth only more text."""
+
+    def longer(query_text: str, k: int = 2) -> Any:
+        return [{"id": "a", "content": "alpha " + query_text[1:] + "." * (k == 3 and query_text == "q5")}]
+
+    target = {"retrieve": longer, "rerank": lambda query, search_results: search_results}
+    for asked, told in ((4, False), (5, True), (6, False)):
+        row = rows(compare(home, {"v": at(3)}, questions(asked), functions=target))["v"]
+        assert any("the same result" in note for note in row.notes) == told, asked
+    # Under another name the step is another one, and the result is still the same.
+    more = '[stages.again]\nkind = "rerank"\ncall = "toy.search:Reranker().rerank"\n'
+    more += (
+        'input = { query = "query", documents = "search_results" }\n[pipelines.other]\nsteps = ["retrieve", "again"]\n'
+    )
+    manifest = home / "projects" / "toy.toml"
+    manifest.write_text(manifest.read_text("utf-8") + more, "utf-8")
+    row = rows(compare(home, {"v": variant("other")}, questions(5), functions={**target, "again": target["rerank"]}))[
+        "v"
+    ]
+    assert any("the same result" in note for note in row.notes)
 
 
 def test_a_verdict_needs_enough_changed_questions(home: Path) -> None:
@@ -418,6 +442,79 @@ def test_what_a_pipeline_needs_beyond_a_question_cant_be_given(home: Path) -> No
         compare(home, {}, [])
 
 
+# --- answers ------------------------------------------------------------------------------------------------
+
+ANSWERING = {"generate": lambda query, documents=None: "an answer", "evaluate": lambda answer, contexts: {"n": 1}}
+
+
+def answering(home: Path, more: str = "") -> None:
+    """Without `reference`, so that every question can be asked."""
+    manifest = home / "projects" / "toy.toml"
+    text = manifest.read_text(encoding="utf-8").replace('reference = "reference", ', "")
+    manifest.write_text(text + more, encoding="utf-8")
+
+
+def test_an_answer_that_is_taken_over_took_no_time(home: Path) -> None:
+    """Of `open`, only n2 has the same documents as in the baseline: none. It would have been the slowest."""
+    answering(home)
+    fakes = Fakes(Timed, retrieve=retrieve, rerank=rerank, **ANSWERING)
+    done = compare(home, {"open": OPEN}, pipeline="full", fakes=fakes)
+    asked = [sent["query"] for name, sent in fakes.calls if name == "generate"]
+    assert asked == ["q1", "q2", "q3", "n1", "n2", "q1", "q2", "q3", "n1"]
+    assert [name for name, _ in fakes.calls].count("evaluate") == 10
+    assert done.rows[1].scores == {"n": Mean(1.0, 5)}
+    # Of 2, 3.5, 5 and 15.5, since the first question was cold; and of 90.5, 2, 3.5 and 5.
+    assert [row.seconds for row in done.rows] == [4.25, 4.25]
+
+
+def test_an_error_is_never_taken_over(home: Path) -> None:
+    def generate(query: str, documents: Any = None) -> Any:
+        asked.append(query)
+        if query == "q2" and asked.count("q2") == 1:
+            raise StageFailed("call", "RuntimeError", "CUDA out of memory")
+        return "an answer"
+
+    answering(home)
+    asked: list[str] = []
+    same = variant(rerank={"cut": 0.5})
+    done = compare(home, {"same": same}, pipeline="full", functions={**ANSWERING, "generate": generate})
+    assert [row.failed for row in done.rows] == [1, 0]
+    assert asked == ["q1", "q2", "q3", "n1", "n2", "q2"]
+
+
+def test_answers_that_nobody_could_judge_are_told_before_it_is_too_late(home: Path) -> None:
+    own = """
+[stages.own]
+kind = "generate"
+call = "hooks:own"
+input = { query = "query" }
+
+[pipelines.own]
+steps = ["retrieve", "own"]
+
+[pipelines.alone]
+steps = ["generate"]
+"""
+    answering(home, own)
+
+    def notes(pipeline: str, **variants: Variant) -> list[str]:
+        functions = {**ANSWERING, "own": lambda query: {"answer": "a", "context": "alpha"}}
+        done = compare(home, variants, pipeline=pipeline, functions=functions)
+        return [note for note in done.notes if "judged" in note]
+
+    def note(pipeline: str, step: str) -> str:
+        return (
+            f"the answers of {pipeline} can't be judged, since nothing says what the model was given: map documents in "
+            f"the input of {step}, or output.given"
+        )
+
+    assert notes("query") == notes("full", other=variant("query")) == []
+    assert notes("full", own=variant("own"), again=variant("own")) == [note("own", "own")]
+    assert notes("own", alone=variant("alone")) == [note("own", "own"), note("alone", "generate")]
+    edit(home / "projects" / "toy.toml", 'call = "hooks:own"', 'call = "hooks:own"\noutput = { given = "context" }')
+    assert notes("own") == []
+
+
 # --- scores -------------------------------------------------------------------------------------------------
 
 
@@ -452,6 +549,35 @@ def test_scores_are_compared_too(home: Path) -> None:
     assert loud.against["scores.same"].verdict == "can't tell"
     # The generator returns previews of its sources, which never count as what was found.
     assert loud.found and loud.found.count == 10 and loud.found_after == {"retrieve": 10, "rerank": 10}
+
+
+def test_an_answer_may_differ_where_all_numbers_are_the_same(home: Path) -> None:
+    target = judge(lambda n, style: {"exact": 0.5})
+    loud = compare(home, {"loud": LOUD}, with_references(5), pipeline="full", functions=target).rows[1]
+    assert loud.notes == []
+
+
+def test_a_score_of_which_lower_is_better(home: Path) -> None:
+    def values(n: int, style: str) -> dict[str, Any]:
+        return {"errors": 0.1 if style == "loud" else 0.4, "exact": 0.5}
+
+    def loud(more: str) -> tuple[Comparison, Row]:
+        manifest = home / "projects" / "toy.toml"
+        manifest.write_text(plain.replace('kind = "evaluate"\n', f'kind = "evaluate"\n{more}'), "utf-8")
+        done = compare(home, {"loud": LOUD}, with_references(10), pipeline="full", functions=judge(values))
+        return done, done.rows[1]
+
+    plain = (home / "projects" / "toy.toml").read_text(encoding="utf-8")
+    as_it_is, turned = loud(""), loud('lower_is_better = ["errors", "typo"]\n')
+    for (done, row), verdict, won, lost in ((as_it_is, "worse", 0, 10), (turned, "better", 10, 0)):
+        one = row.against["scores.errors"]
+        assert (one.verdict, one.won, one.lost) == (verdict, won, lost)
+        assert one.change == pytest.approx(-0.3) and one.p == pytest.approx(2 / 2**10)
+        assert row.scores["errors"] == Mean(pytest.approx(0.1), 10) and done.rows[0].scores["errors"].value == 0.4
+        assert row.against["scores.exact"].verdict == "can't tell"
+    assert (as_it_is[0].lower_is_better, turned[0].lower_is_better) == ([], ["errors"])
+    assert not any("lower_is_better" in note for note in as_it_is[0].notes)
+    assert "`lower_is_better` names `typo`, and no result has such a score" in turned[0].notes
 
 
 def test_a_score_that_is_missing_now_and_then(home: Path) -> None:
@@ -539,6 +665,27 @@ def test_rows_that_the_time_doesnt_reach_are_named(home: Path, monkeypatch: pyte
     assert compare(home, settings, questions(4), functions=clock.target(), limit_s=160).unfinished == []
 
 
+def test_a_variant_that_the_time_doesnt_reach_was_asked_for_too(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Six questions won would be a verdict for one variant. Here it's one of three, and the only one that is done."""
+    clock = Clock(monkeypatch)
+    target = numbered(lambda n, k: k == 3)
+
+    def slow(query_text: str, k: int = 2) -> Any:
+        clock.now += 10
+        return target["retrieve"](query_text, k)
+
+    done = compare(
+        home,
+        {"one": at(3), "two": at(4), "three": at(5)},
+        questions(6),
+        functions={**target, "retrieve": slow},
+        limit_s=125,
+    )
+    assert done.unfinished == ["two", "three"]
+    one = done.rows[1].against["found"]
+    assert (one.won, one.p, one.verdict) == (6, pytest.approx(3 * 2 / 2**6), "can't tell")
+
+
 def test_a_baseline_that_the_time_doesnt_reach(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     clock = Clock(monkeypatch)
     with pytest.raises(LyraError) as caught:
@@ -615,7 +762,7 @@ def test_many_different_warnings_are_cut(home: Path) -> None:
 
 
 def saved(home: Path, questions: list[Question], target: Any, **more: Any) -> Any:
-    save(home, "toy", "old", compare(home, {}, questions, functions=target, fresh=True, **more), replace=True)
+    save(home, "toy", "old", compare(home, {}, questions, functions=target, restart=True, **more), replace=True)
     return load(home, "toy", "old")
 
 
@@ -651,9 +798,9 @@ def test_now_and_every_variant_are_judged_against_before(home: Path) -> None:
     assert (row["worse"].against["found"].won, row["worse"].against["found"].lost) == (0, 0)
 
 
-def test_before_and_fresh_start_the_process_anew(home: Path) -> None:
+def test_before_and_restart_start_the_process_anew(home: Path) -> None:
     before = saved(home, FIVE, {})
-    for more, processes in (({"before": before}, 2), ({"fresh": True}, 2), ({}, 1)):
+    for more, processes in (({"before": before}, 2), ({"restart": True}, 2), ({}, 1)):
         fakes = Fakes(retrieve=retrieve, rerank=rerank)
         engine = Engine(home, fakes)
         engine.run_stage("toy", "retrieve", {"query": "q1"})

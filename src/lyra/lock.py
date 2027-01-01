@@ -7,10 +7,11 @@ import hashlib
 import json
 import os
 import shutil
-import subprocess
+import sys
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -18,7 +19,7 @@ from typing import Annotated, Any, Literal
 from pydantic import BaseModel, Field, ValidationError
 
 from lyra.errors import LyraError
-from lyra.git import find_git
+from lyra.git import ask_git
 from lyra.manifest import Stage
 from lyra.models import Mapping, Param, StageDescription
 
@@ -78,6 +79,55 @@ def replace_file(path: Path, data: bytes) -> None:
             os.chmod(file.name, 0o600)  # Windows deletes no file that may only be read
             patiently(lambda: os.unlink(file.name), 0.3)
         raise
+
+
+class HeldError(Exception):
+    pass
+
+
+@contextmanager
+def held(path: Path, seconds: float) -> Iterator[None]:
+    """Hold this file, which nobody else can do meanwhile, not even in this process. HeldError if somebody still does
+    after so many seconds. The system lets go of it when the process ends, however it ends."""
+    with path.open("ab") as file:
+        deadline = time.monotonic() + seconds
+        while not _grab(file.fileno()):
+            if time.monotonic() >= deadline:
+                raise HeldError(path)
+            time.sleep(0.02)  # after a kill, Windows takes a moment to let go
+        try:
+            yield
+        finally:
+            _let_go(file.fileno())
+
+
+if sys.platform == "win32":
+    import msvcrt
+
+    def _grab(file: int) -> bool:
+        os.lseek(file, 0, os.SEEK_SET)
+        try:
+            msvcrt.locking(file, msvcrt.LK_NBLCK, 1)
+        except OSError:
+            return False
+        return True
+
+    def _let_go(file: int) -> None:
+        os.lseek(file, 0, os.SEEK_SET)
+        msvcrt.locking(file, msvcrt.LK_UNLCK, 1)
+
+else:
+    import fcntl
+
+    def _grab(file: int) -> bool:
+        try:
+            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        return True
+
+    def _let_go(file: int) -> None:
+        fcntl.flock(file, fcntl.LOCK_UN)
 
 
 def read_lock(path: Path) -> dict[str, StageLock]:
@@ -145,19 +195,5 @@ def differences(entry: StageLock, live: StageDescription) -> list[str]:
 
 def target_commit(root: Path | None) -> str | None:
     """The short commit a target is at, or None when git can't tell."""
-    git = find_git(root) if root else None
-    if git is None:
-        return None
-    environment = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
-    try:
-        done = subprocess.run(
-            [git, "-C", str(root), "rev-parse", "--short", "--verify", "HEAD"],
-            env=environment,  # inside a git hook, GIT_DIR would point at another repo
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    return done.stdout.strip() if done.returncode == 0 else None
+    commit = ask_git(root, "rev-parse", "--short", "--verify", "HEAD") if root else None
+    return None if commit is None else commit.decode().strip()

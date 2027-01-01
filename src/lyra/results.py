@@ -5,15 +5,16 @@ A file holds no text of a question or a document, no document's id, and no value
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from importlib.metadata import version
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Annotated, Any
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from lyra.errors import InputError, LyraError, NotFoundError
 from lyra.lock import patiently, replace_file
@@ -24,6 +25,8 @@ if TYPE_CHECKING:
     from lyra.questions import Question
 
 SCHEMA = 1
+# How the runs in `lyra.answers` are called: when one began, in UTC, and four letters. No other name becomes a path.
+RUN_ID = r"^[0-9]{8}-[0-9]{6}-[a-z]{4}$"
 
 
 @dataclass(frozen=True)
@@ -35,6 +38,30 @@ class Result:
     characters: int | None  # in them
     scores: dict[str, float | None]
     seconds: float | None  # None if a stage had to load something first
+
+
+class Kept(BaseModel):
+    """Where the answers behind a saved result are: a run in `lyra.answers`, and a row of it."""
+
+    model_config = ConfigDict(frozen=True)
+
+    run: Annotated[str, Field(pattern=RUN_ID)]
+    row: str
+    runs: int  # how often each question was asked
+
+
+class HadFacts(BaseModel):
+    """Whether a question's answer had its facts, and which those were, as a hash."""
+
+    model_config = ConfigDict(frozen=True)
+
+    had: bool
+    of: str
+
+
+def facts_hash(question: Question) -> str:
+    """With the question's text, or a short fact could be guessed from it."""
+    return hashlib.sha256(json.dumps([question.query, question.facts]).encode("utf-8")).hexdigest()[:12]
 
 
 class Saved(BaseModel):
@@ -51,6 +78,8 @@ class Saved(BaseModel):
     args: dict[str, dict[str, Any]]  # by step
     env: list[str]  # the names of the variables that the manifest set
     results: dict[str, Result]  # by the question's key
+    answers: Kept | None = None  # None if none were kept, as before Lyra 0.4
+    facts: dict[str, HadFacts] = {}  # by the key of each question that has some
 
 
 def saved_names(home: Path, project: str) -> list[str]:
@@ -81,6 +110,8 @@ def refuse_partial(before: Saved, name: str, questions: Sequence[Question]) -> N
 def save(home: Path, project: str, name: str, comparison: Comparison, replace: bool = False) -> None:
     """Keep the project as it was in this comparison: its baseline, without the variants."""
     may_save(home, project, name, replace, comparison.against)
+    if not comparison.rows:
+        raise InputError(f"nothing was saved as {name!r}, since not all questions have been asked yet")
     row = comparison.baseline
     if row.failed:
         what = f"{row.failed} question{'s' * (row.failed != 1)} failed"
@@ -95,6 +126,8 @@ def save(home: Path, project: str, name: str, comparison: Comparison, replace: b
         "args": row.args,
         "env": row.env,
         "results": {key: asdict(result) for key, result in row.results.items()},
+        "answers": comparison.run and {"run": comparison.run.id, "row": row.name, "runs": comparison.run.runs},
+        "facts": {key: one.model_dump() for key, one in row.answers.had_facts.items()} if row.answers else {},
     }
     path = _path(home, project, name)
     try:

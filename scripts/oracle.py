@@ -1,4 +1,4 @@
-"""Call Orion's or WiQAS's retriever and reranker directly, and compare with what Lyra returned.
+"""Call Orion's or WiQAS's own functions directly, and compare with what Lyra returned.
 
 Run it with the target's own Python, in the target's folder. It uses nothing of Lyra's.
 
@@ -9,13 +9,22 @@ One query. The file is JSON:
 
 Exit 0: the same documents in the same order, with scores within 1e-6. Exit 1: not. Exit 2: nothing was compared.
 
-A comparison, for Orion only: what `lyra compare orion query --with wider --json` printed, and the question set.
-`--k` changes the direct call of the baseline, to see that a difference is noticed.
+A comparison, for Orion only: what `lyra compare orion query --with minus_5 --with minus_8 --json` printed, and the
+question set. `--k` changes the direct call and compares the baseline only, to see that a difference is noticed.
 
     cd <target> && .venv/Scripts/python <this file> comparison.json questions.toml [--k 2]
 
 Exit 0: for each question the same ranks after both steps and as many documents at the end, and so the same totals.
 Exit 1 and 2 as above. It names a question by its number in the set, so what it prints holds no text of it.
+
+What the model was asked, for Orion only, with the question set. The file is JSON, with an entry for each question:
+{"chat": [{"messages": [...] or null, "given": [...], "answer": text}, ...], "api": [...]}
+
+    cd <target> && .venv/Scripts/python <this file> asked.json questions.toml --prompts
+
+Orion's chat and its API answer the same questions with their own search, and in place of the model there is a function
+that writes down what it gets. Exit 0: the same messages, letter by letter, and `given` is all that they hold of the
+documents. Exit 1 and 2 as above.
 """
 
 import argparse
@@ -35,9 +44,12 @@ Arguments = dict[str, Any]
 # The settings of the comparison, written down here once more: an argument that Lyra loses on the way shows.
 # What `retrieve` gets, what `rerank` gets, and the cutoff if it isn't Orion's own.
 ROWS: dict[str, tuple[Arguments, Arguments, float | None]] = {
-    "baseline": ({"k": 5, "enable_reranking": False}, {"top_k": 3}, None),
-    "wider": ({"k": 20, "enable_reranking": False, "enable_mmr": False}, {"top_k": 3}, -3.0),
+    "baseline": ({"k": 20, "enable_reranking": False}, {"top_k": 5}, None),
+    "minus_5": ({"k": 20, "enable_reranking": False}, {"top_k": 5}, -5.0),
+    "minus_8": ({"k": 20, "enable_reranking": False}, {"top_k": 5}, -8.0),
 }
+# What Orion's chat and its API write before the passages.
+HEADERS = {"chat": "Relevant information from knowledge base:\n", "api": "Context:\n"}
 
 sys.path.insert(0, os.getcwd())
 
@@ -76,8 +88,10 @@ def differences(stage: str, ours: list[Document], theirs: list[Document]) -> lis
 
 
 def one_query(lyra: dict[str, Any]) -> int:
+    rerank_args = dict(lyra["rerank"]["args"])
+    cutoff = rerank_args.pop("cutoff", None)  # Orion's reranker has no such parameter, but the example's hook does
     with contextlib.redirect_stdout(sys.stderr):
-        results = target()(lyra["query"], lyra["retrieve"]["args"], lyra["rerank"]["args"])
+        results = target(cutoff)(lyra["query"], lyra["retrieve"]["args"], rerank_args)
     told = []
     for stage, theirs in zip(("retrieve", "rerank"), results, strict=True):
         ours = [(d["id"], d["score"], d["content"]) for d in lyra[stage]["documents"]]
@@ -110,11 +124,13 @@ def comparison(lyra: dict[str, Any], questions: list[dict[str, Any]], k: int | N
         return 2
     told = []
     for name, (retrieve_args, rerank_args, cutoff) in ROWS.items():
+        if k is not None and name != "baseline":
+            continue
         row, seen = rows[name], list(rows[name]["results"].values())  # in the order of the set
         if len(seen) != len(questions):
             print(f"{name}: Lyra has results for {len(seen)} questions, and the set has {len(questions)}")
             return 2
-        if name == "baseline" and k is not None:
+        if k is not None:
             retrieve_args = retrieve_args | {"k": k}
         ranks: list[int | None] = []
         silent: list[bool] = []
@@ -143,20 +159,68 @@ def comparison(lyra: dict[str, Any], questions: list[dict[str, Any]], k: int | N
     return 1 if told else 0
 
 
+def prompts(lyra: dict[str, list[dict[str, Any]]], questions: list[dict[str, Any]]) -> int:
+    from src.generation.generate import AnswerGenerator  # type: ignore[import-not-found]
+    from src.utilities.utils import ensure_config  # type: ignore[import-not-found]
+
+    if set(lyra) != set(HEADERS) or any(len(asked) != len(questions) for asked in lyra.values()):
+        print(f"there has to be an entry for each of the {len(questions)} questions under {sorted(HEADERS)}")
+        return 2
+    own, sent = AnswerGenerator(ensure_config()), []
+
+    def write_down(messages: list[dict[str, str]], **_settings: Any) -> dict[str, Any]:
+        sent.append(messages)
+        return {"message": {"content": "Written down."}}
+
+    own.llm_client.generate = write_down
+    ask = {"chat": own.generate_chat_response, "api": own.generate_rag_response}
+    told = []
+    for name, header in HEADERS.items():
+        same = passages = 0
+        for number, (question, ours) in enumerate(zip(questions, lyra[name], strict=True), 1):
+            query = question["query"]
+            sent.clear()
+            with contextlib.redirect_stdout(sys.stderr):
+                result = ask[name](query)
+            if error := result.metadata.get("error") or result.metadata.get("rag_retrieval_error"):
+                print(f"{name}: question {number}: Orion itself failed: {error}")
+                return 2
+            theirs = sent[0] if sent else None
+            wrong = []
+            if ours["messages"] != theirs:
+                wrong.append("the model gets another message")
+            if theirs is None and ours["answer"] != result.answer:
+                wrong.append("without the model, the answer is another one")
+            given = "\n\n".join(ours["given"])
+            whole = f"{header}{given}\n\nQuestion: {query}" if given else query
+            if theirs is not None and theirs[-1] != {"role": "user", "content": whole}:
+                wrong.append("`given` isn't what the message holds of the documents")
+            if theirs is None and given:
+                wrong.append("`given` has a text, and the model was given none")
+            told += [f"{name}: question {number}: {one}" for one in wrong]
+            same += not wrong
+            passages += len(ours["given"])
+        print(f"{name}: {same} of {len(questions)} the same, with {passages} passages")
+    print("\n".join(told) or "the same")
+    return 1 if told else 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Compares what Lyra returned with a direct call of the target.")
     parser.add_argument("lyra", help="what Lyra returned, as JSON")
     parser.add_argument("questions", nargs="?", help="the question set of a comparison")
     parser.add_argument("--k", type=int, help="another k for the direct call of the baseline")
+    parser.add_argument("--prompts", action="store_true", help="compare what the model was asked")
     args = parser.parse_args()
     with open(args.lyra, encoding="utf-8") as file:
         lyra = json.load(file)
     if args.questions is None:
-        if args.k is not None:
-            parser.error("--k goes with a question set")
+        if args.k is not None or args.prompts:
+            parser.error("--k and --prompts go with a question set")
         return one_query(lyra)
     with open(args.questions, "rb") as file:
-        return comparison(lyra, tomllib.load(file)["questions"], args.k)
+        questions = tomllib.load(file)["questions"]
+    return prompts(lyra, questions) if args.prompts else comparison(lyra, questions, args.k)
 
 
 if __name__ == "__main__":

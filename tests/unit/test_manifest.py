@@ -36,6 +36,14 @@ input = { query = "query_text" }
 """
 
 
+EVALUATE = """
+[stages.evaluate]
+kind = "evaluate"
+call = "toy.answer:evaluate"
+input = { answer = "answer" }
+"""
+
+
 def test_a_full_manifest_loads_with_its_defaults(tmp_path: Path) -> None:
     manifest = load_manifest(make_home(tmp_path) / "projects" / "toy.toml")
     stage = manifest.stages["retrieve"]
@@ -98,6 +106,16 @@ steps = ["a", "nope", "a"]
         (RETRIEVE + "[pipelines.p]\nsteps = []\n", "pipelines.p.steps"),
         ("", "stages"),
         (RETRIEVE + 'output = { document = "0" }\n', "document"),
+        (RETRIEVE + 'lower_is_better = ["errors"]\n', "retrieve.lower_is_better: only an evaluate stage has scores"),
+        (EVALUATE + "lower_is_better = []\n", "evaluate.lower_is_better: names no score"),
+        (EVALUATE + 'lower_is_better = ["a", "b", "a"]\n', "evaluate.lower_is_better: 'a' is listed twice"),
+        (EVALUATE + 'lower_is_better = "errors"\n', "evaluate.lower_is_better: Input should be a valid list"),
+        (
+            EVALUATE + 'output = { given = "x" }\n',
+            "evaluate.output.given: only a generate stage has a model that is given something",
+        ),
+        (EVALUATE.replace('kind = "evaluate"', 'kind = ["evaluate"]') + 'output = { given = "x" }\n', "evaluate.kind"),
+        (EVALUATE.replace('kind = "evaluate"', "kind = {}") + 'lower_is_better = ["a"]\n', "evaluate.kind"),
         (RETRIEVE.replace('kind = "retrieve"', 'kind = "rerank"').replace("}", ', documents = "query_text" }'), "both"),
     ],
 )
@@ -270,3 +288,16 @@ def test_home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     assert lyra_home() == Path.home() / ".lyra"
     monkeypatch.setenv("LYRA_HOME", "some/home")  # a worker runs in another folder, so it needs the whole path
     assert lyra_home() == Path.cwd() / "some" / "home"
+
+
+def test_what_the_model_may_do_without_a_source(tmp_path: Path) -> None:
+    def table(text: str) -> Path:
+        return write(tmp_path, RETRIEVE + text)
+
+    assert load_manifest(table("")).answers.without_a_source == "say_so"
+    assert load_manifest(table("[answers]\n")).answers.without_a_source == "say_so"
+    own = load_manifest(table('[answers]\nwithout_a_source = "own_knowledge"\n'))
+    assert own.answers.without_a_source == "own_knowledge"
+    text = problems(table('[answers]\nwithout_a_source = "guess"\nother = 1\n'))
+    assert "answers.without_a_source: Input should be 'say_so' or 'own_knowledge'" in text
+    assert "answers.other: unknown key" in text

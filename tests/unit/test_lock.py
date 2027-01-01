@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
+import sys
 import threading
 from datetime import UTC, datetime
 from pathlib import Path
@@ -12,11 +14,14 @@ from typing import Any
 
 import pytest
 
+from lyra.engine import Engine
 from lyra.errors import LyraError
 from lyra.lock import Sample, StageLock, definition, differences, read_lock, target_commit, write_entry
 from lyra.manifest import Stage
 from lyra.models import Mapping, Param, StageDescription
 from tests.unit.test_scan import git, git_repo, plant_git
+
+HOME_OF_0_3 = Path(__file__).resolve().parents[1] / "fixtures" / "home_of_0_3_0"
 
 
 def entry(**changes: Any) -> StageLock:
@@ -63,6 +68,22 @@ def test_a_lock_of_lyra_0_2_has_no_docstrings(tmp_path: Path) -> None:
     del old["stages"]["retrieve"]["doc"]
     path.write_text(json.dumps(old), encoding="utf-8")
     assert read_lock(path) == {"retrieve": entry(doc=None)}
+
+
+def test_a_check_by_lyra_0_3_still_counts(tmp_path: Path) -> None:
+    """The fixture's lock was written by 0.3.0 itself."""
+    shutil.copytree(HOME_OF_0_3, tmp_path, dirs_exist_ok=True)
+    manifest = tmp_path / "projects" / "toy.toml"
+    text = manifest.read_text(encoding="utf-8")
+    text = text.replace("{root}", tmp_path.as_posix()).replace("{python}", Path(sys.executable).as_posix())
+    manifest.write_text(text, encoding="utf-8")
+
+    (toy,) = Engine(tmp_path).projects()
+    assert toy.locks == dict.fromkeys(("retrieve", "rerank", "generate", "evaluate"), "checked")
+    changed = text.replace('kind = "generate"', 'kind = "generate"\noutput = { given = "context" }')
+    manifest.write_text(changed, encoding="utf-8")
+    (toy,) = Engine(tmp_path).projects()
+    assert [name for name, status in toy.locks.items() if status == "stale"] == ["generate"]
 
 
 def test_an_entry_is_replaced_and_its_neighbours_stay(tmp_path: Path) -> None:

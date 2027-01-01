@@ -61,6 +61,8 @@ class Mapping(_Model):
     metadata: str | None = None
     answer: str | None = None
     scores: str | None = None
+    # Never detected. It is left out where it isn't set, so that a stage's definition is the one Lyra 0.3 wrote.
+    given: str | None = Field(default=None, exclude_if=lambda path: path is None)
 
 
 class StageOutput(_Model):
@@ -68,6 +70,7 @@ class StageOutput(_Model):
 
     documents: list[Document] | None = None
     answer: str | None = None
+    given: list[str] | None = None  # what the model had in front of it, if the manifest says where that is
     scores: dict[str, float | None] | None = None
     mapping: Mapping = Field(default_factory=Mapping)
     seconds: float  # from sending the request to its reply

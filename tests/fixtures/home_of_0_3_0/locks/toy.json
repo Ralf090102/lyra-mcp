@@ -1,0 +1,197 @@
+{
+  "schema": 1,
+  "stages": {
+    "retrieve": {
+      "checked_at": "2026-12-31T05:24:26Z",
+      "target_commit": null,
+      "definition": "ceb2d631f04091d5",
+      "args": {
+        "k": 3
+      },
+      "params": [
+        {
+          "name": "query_text",
+          "type": "str",
+          "required": true,
+          "default": null,
+          "bound_to": "query"
+        },
+        {
+          "name": "k",
+          "type": "int",
+          "required": false,
+          "default": 3,
+          "bound_to": null
+        },
+        {
+          "name": "min_score",
+          "type": "float",
+          "required": false,
+          "default": 0.0,
+          "bound_to": null
+        },
+        {
+          "name": "formatted",
+          "type": "bool",
+          "required": false,
+          "default": false,
+          "bound_to": null
+        }
+      ],
+      "accepts_extra": false,
+      "doc": "Hits and a timing, or one text when `formatted`.",
+      "mapping": {
+        "documents": "0",
+        "id": "document_id",
+        "content": "content",
+        "score": "score",
+        "metadata": "metadata",
+        "answer": null,
+        "scores": null
+      },
+      "sample": {
+        "seconds": 0.0005426999996416271,
+        "documents": 2
+      }
+    },
+    "rerank": {
+      "checked_at": "2026-12-31T05:24:26Z",
+      "target_commit": null,
+      "definition": "0c5c9940e8779841",
+      "args": {},
+      "params": [
+        {
+          "name": "query",
+          "type": "str",
+          "required": true,
+          "default": null,
+          "bound_to": "query"
+        },
+        {
+          "name": "search_results",
+          "type": "list[dict[str, Any]]",
+          "required": true,
+          "default": null,
+          "bound_to": "documents"
+        },
+        {
+          "name": "top_k",
+          "type": "int",
+          "required": false,
+          "default": 2,
+          "bound_to": null
+        }
+      ],
+      "accepts_extra": false,
+      "doc": "Shorter documents first. Takes and returns dicts.",
+      "mapping": {
+        "documents": ".",
+        "id": "id",
+        "content": "content",
+        "score": "score",
+        "metadata": "metadata",
+        "answer": null,
+        "scores": null
+      },
+      "sample": {
+        "seconds": 0.00038859999949636403,
+        "documents": 2
+      }
+    },
+    "generate": {
+      "checked_at": "2026-12-31T05:24:26Z",
+      "target_commit": null,
+      "definition": "ac6307f27be62694",
+      "args": {},
+      "params": [
+        {
+          "name": "query",
+          "type": null,
+          "required": true,
+          "default": null,
+          "bound_to": "query"
+        },
+        {
+          "name": "documents",
+          "type": null,
+          "required": false,
+          "default": null,
+          "bound_to": "documents"
+        },
+        {
+          "name": "model",
+          "type": null,
+          "required": false,
+          "default": "toy-1",
+          "bound_to": null
+        },
+        {
+          "name": "style",
+          "type": null,
+          "required": false,
+          "default": "plain",
+          "bound_to": null
+        }
+      ],
+      "accepts_extra": false,
+      "doc": null,
+      "mapping": {
+        "documents": "sources",
+        "id": null,
+        "content": "text",
+        "score": "score",
+        "metadata": null,
+        "answer": "answer",
+        "scores": null
+      },
+      "sample": {
+        "seconds": 0.00045569999929284677,
+        "documents": 2
+      }
+    },
+    "evaluate": {
+      "checked_at": "2026-12-31T05:24:26Z",
+      "target_commit": null,
+      "definition": "1998a97056ddb5ae",
+      "args": {},
+      "params": [
+        {
+          "name": "answer",
+          "type": "str",
+          "required": true,
+          "default": null,
+          "bound_to": "answer"
+        },
+        {
+          "name": "reference",
+          "type": "str",
+          "required": true,
+          "default": null,
+          "bound_to": "reference"
+        },
+        {
+          "name": "contexts",
+          "type": "list[dict[str, Any]] | None",
+          "required": false,
+          "default": null,
+          "bound_to": "documents"
+        }
+      ],
+      "accepts_extra": false,
+      "doc": "Word overlap with the reference, and how many characters of context were seen.",
+      "mapping": {
+        "documents": null,
+        "id": null,
+        "content": null,
+        "score": null,
+        "metadata": null,
+        "answer": null,
+        "scores": "."
+      },
+      "sample": {
+        "seconds": 0.00035969999953522347,
+        "documents": null
+      }
+    }
+  }
+}

@@ -28,3 +28,11 @@ def renamed(query: str) -> dict[str, Any]:
 
 def echo(query: str, times: int = 1) -> list[str]:
     return [query * times]
+
+
+def told(query: str, context: Any = None) -> dict[str, Any]:
+    return {"answer": "yes", "sent": {"context": context}}
+
+
+def judged(answer: str) -> dict[str, Any]:
+    return {"correct": answer == "right", "clear": None, "judge": "a rule"}

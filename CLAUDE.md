@@ -7,11 +7,13 @@ An MCP server and a command line that run the stages of any RAG from one config 
 ```
 uv run ruff check . && uv run ruff format --check .
 uv run mypy && uv run mypy --platform linux
-uv run pytest -q                                # about 4 minutes; starts real processes
+uv run pytest -q                                # about 8 minutes; starts real processes
 uv run python scripts/smoke_wheel.py            # builds the wheel and starts the installed server
 uv run --group frameworks pytest -q -m frameworks
 LYRA_COMPAT_PYTHON="$(uv python find --no-project 3.9)" uv run pytest -q -m worker_compat
 ```
+
+Edit nothing in this repo while the tests run. The toy RAG lies in it, and a comparison starts anew when a file of its RAG's repo changes, so a test that goes on with one fails.
 
 To try something by hand, set `LYRA_HOME` to a temporary folder first. `~/.lyra` holds the user's own projects.
 
@@ -27,4 +29,7 @@ To try something by hand, set `LYRA_HOME` to a temporary folder first. `~/.lyra`
 
 ## Tests on real projects
 
-`uv run pytest -m live` runs the owner's own projects and never runs in CI. Those tests, and the tickets marked `owner` in `specs/board.md`, belong to the owner's account. Other sessions leave them alone.
+`uv run pytest -m live` runs Orion and WiQAS as they are on the owner's machine, and never runs in CI.
+
+- **Orion:** either account may run `tests/integration/test_live_orion.py`. It works on a copy of Orion's data, and its last test sees that nothing of the user's has changed. Never point anything else at Orion's own data folder.
+- **WiQAS:** `tests/integration/test_live_wiqas.py`, and the tickets marked `owner` in `specs/board.md`, belong to the owner's account. Other sessions leave them alone.

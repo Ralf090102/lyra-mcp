@@ -1,32 +1,47 @@
 """Runs a project's questions under its baseline and under variants of it, and says what changed.
 
-A right document is one that holds a question's quote. What is kept of an answer is numbers only.
+A right document is one that holds a question's quote. If every row's pipeline has a step that answers, the answers are
+kept (`lyra.answers`) until a judge has labelled them (`lyra.judging`). `measure` asks, and `show` makes the comparison
+from what there is, just asked or from the disk.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
 from statistics import fmean, median
 from time import monotonic
 from typing import Any, Literal
 
+from lyra.answers import BEFORE, Line, Run, Unkept, asking, changed_meanwhile, open_run, plan_run
+from lyra.answers import Row as Setting
 from lyra.engine import Engine, PipelineRun, Plan, Trial
-from lyra.errors import InputError, LyraError, ManifestError, TrialStopped
-from lyra.lock import target_commit
+from lyra.errors import InputError, LyraError, TrialStopped
+from lyra.judging import Judging, close_run, open_judging
 from lyra.manifest import Manifest, Variant
 from lyra.models import KIND_RETURNS
 from lyra.questions import Question
-from lyra.results import Result, Saved, refuse_partial, saved_names
+from lyra.results import HadFacts, Result, Saved, facts_hash, refuse_partial, saved_names
 from lyra.stats import SIGNIFICANT, holm, interval, paired_p, wins_needed
 
 BASELINE = "baseline"
-BEFORE, NOW = "before", "now"  # a saved result, and what the baseline is called beside it
+NOW = "now"  # what the baseline is called beside a saved result, which is the row `before`
+RIGHT, MADE_UP = "right", "made_up"  # what a judge's labels say, with a verdict
+MOST_RUNS = 10  # answers to a question in a row
+STEADY = 0.9  # of the answers that are judged twice, how many should get the same label
+WORTH = (  # the last run in specs/v4/evidence/judge.md, which a test compares with this
+    "how far to trust the judge: checked against labels made by people, Claude Opus 5.6 found something serious made "
+    "up in 19 of 30 answers with unsupported words, in 5 of 30 without any, and in 30 of 30 with a wrong number put "
+    "in; it called an answer right or not as the person did in 54 of 60"
+)
 SCORES = "scores."  # before the name of a score, where it stands beside `found` and the like
+LOWER = " (lower is better)"  # after the name of such a score, where it is shown
 MANY_WARNINGS = 10  # different ones; a target can put a number into each
 MUCH_MORE = 2  # times the text that an answer has to read
+FEW = 5  # questions, below which the same result says little
 NAMED = 5  # questions in a note
 SHOWN = 100  # characters of each
 
@@ -55,7 +70,7 @@ class Case:
     """A question with what happened to it."""
 
     query: str
-    measure: Literal["found", "silent"]
+    measure: Literal["found", "silent", "facts"]
     why: str = ""  # for one that is missed or lost
 
 
@@ -63,12 +78,27 @@ class Case:
 class Difference:
     """One measure of a row against the first row, over the questions that both have."""
 
-    change: float  # the mean of the differences; more is better
+    change: float  # the mean of the differences; more is better, unless it is a score of which lower is
     pairs: int
     won: int
     lost: int
     p: float  # corrected for the number of variants asked for
     verdict: Verdict
+
+
+@dataclass(frozen=True)
+class Answers:
+    """A row's answers. A question counts once, with the mean over its answers if there are several: then a share has no
+    interval. What a judge has to say is None until all answers of the run are judged."""
+
+    count: int
+    facts: Share | None = None  # of the questions with facts: at least half of the answers have them all
+    right: Share | Mean | None = None  # of the questions with an answer
+    made_up: Share | Mean | None = None  # something serious; of all questions, or of those with an answer
+    small: int | None = None  # answers that add small things only
+    not_there: Share | Mean | None = None  # of the questions without an answer: they say so
+    had_facts: dict[str, HadFacts] = field(default_factory=dict, repr=False)  # by the question's key
+    values: dict[str, dict[str, float]] = field(default_factory=dict, repr=False)  # of `right` and `made_up`, the same
 
 
 @dataclass(frozen=True)
@@ -94,12 +124,31 @@ class Row:
     documents: float | None = None  # what the last document step returned, on average
     characters: float | None = None
     scores: dict[str, Mean] = field(default_factory=dict)  # of the last evaluate step
-    seconds: float | None = None  # the median, without cold calls
+    seconds: float | None = None  # the median, without cold calls and answers that were taken over
     missed: list[Case] = field(default_factory=list)
-    against: dict[str, Difference] = field(default_factory=dict)  # found, silent, rank, scores.<name>
+    against: dict[str, Difference] = field(default_factory=dict)  # found, silent, rank, right, made_up, scores.<name>
     won: list[Case] = field(default_factory=list)
     lost: list[Case] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    answers: Answers | None = None  # None if none are kept
+
+
+@dataclass(frozen=True)
+class KeptRun:
+    """Where the answers of a comparison are, and how far it has come."""
+
+    id: str
+    folder: str
+    notes: list[str]  # whether it went on with an earlier run, for above the table
+    runs: int  # how often each question is asked
+    asked: int  # answers that there are
+    of: int
+    seconds_each: float | None  # the median of those asked now
+    judged: int  # of the answers that need a judge, those judged twice counted twice
+    to_judge: int
+    waiting: list[int]  # the batches in which some still wait
+    users: int  # answers with a label by the user
+    page: str | None = None  # the file with the answers that decided, once all are judged
 
 
 @dataclass(frozen=True)
@@ -112,10 +161,12 @@ class Comparison:
     answerable: int  # questions asked of each row
     unanswerable: int
     skipped: int  # questions without the reference that a pipeline needs
-    rows: list[Row]  # the first is what the others are judged against
+    rows: list[Row]  # the first is what the others are judged against. None if time was over before the baseline's end
     unfinished: list[str]  # rows that the time or a stop left incomplete
     never_found: list[str]  # questions without a right document after any step of any row
     notes: list[str]
+    lower_is_better: list[str] = field(default_factory=list)  # scores
+    run: KeptRun | None = None  # None if the pipelines have no step that answers
 
     @property
     def baseline(self) -> Row:
@@ -136,75 +187,168 @@ def measure(
     *,
     before: Saved | None = None,
     save_as: str | None = None,
+    runs: int = 1,
     fresh: bool = False,
+    restart: bool = False,
     limit_s: float | None = None,
     progress: Progress | None = None,
 ) -> Comparison:
     """Run every question under the baseline and under each variant. A mistake in any of them is an InputError before
     anything runs. Without a `pipeline`, it is the project's only one with a document step.
 
-    With `before`, the baseline and every variant are judged against that saved result. That, and `fresh`, start the
+    With `before`, the baseline and every variant are judged against that saved result. That, and `restart`, start the
     project's process anew, since one that is running may have code from before a change. With `save_as`, the name that
     the result is to be saved by, it is an InputError if questions that this pipeline can be asked would be left out.
 
+    If every row has a step that answers, each question is asked `runs` times and all answers are kept, so the same
+    comparison goes on where this one ends, however it ends. `fresh` leaves older answers aside. The process is started
+    anew then too, or an answer of old code could be kept as one of the new.
+
     After `limit_s` no further question is started. What `progress` raises ends the comparison and is passed on.
     """
+    if not 1 <= runs <= MOST_RUNS:
+        raise InputError(f"`runs` is {runs}, and a question can be asked 1 to {MOST_RUNS} times in each row")
     stop_at = None if limit_s is None else monotonic() + limit_s
-    stopped = False
-    with engine.trial(project, fresh or before is not None) as trial:
-        manifest = _manifest(engine, project)
+    home, judging, cut_short = engine.home, None, ""
+    above: list[str] = []
+    with engine.trial(project, restart or before is not None) as trial:
+        manifest = trial.manifest
         plans = _plans(trial, pipeline or _only_pipeline(manifest), variants, NOW if before else BASELINE)
         if save_as is not None:
             _refuse_partial(save_as, before, questions, plans)
-        questions, notes = _on_both_sides(questions, before, engine.home, project)
-        asked, more = _fitting(questions, plans)
-        notes += more
-        at, commit = datetime.now(UTC).replace(microsecond=0), target_commit(manifest.root)
-        running = [_Running(name, plan) for name, plan in plans.items()]
-        try:
-            for one in running:
-                one.ask(trial, asked, stop_at, progress)
-        except _OutOfTime:
-            pass
-        except TrialStopped:
-            stopped = True
-    if not running[0].complete:
-        raise _nothing_to_compare_with(project, running[0], len(asked), None if stopped else limit_s)
-    rows = [one.row(asked) for one in running if one.complete]
-    if before:
-        rows.insert(0, _saved_row(before, asked))
-        notes += _gone(rows[0], rows[1], asked) + _since(before, rows[1], commit) + _cut_in_two(rows[0], rows[1], asked)
-    unfinished = [one.name for one in running if not one.complete]
+        both, notes = _on_both_sides(questions, before, home, project)
+        asked, more = _fitting(both, plans)
+        kept, some = _keeps(plans, runs)
+        if kept and before and before.answers and before.answers.runs != runs:
+            raise InputError(_not_as_often(before.name, before.answers.runs, runs))
+        notes += more + _nobody_can_judge(plans) + some
+        about = plan_run(
+            home, manifest, trial.hooks, next(iter(plans.values())).pipeline, plans, asked, runs, before, kept
+        )
+        about = about.model_copy(update={"skipped": len(both) - len(asked), "notes": notes})
+        if kept:
+            trial.start_anew()
+        with asking(home, project) if kept else nullcontext():
+            run: Run = Unkept(about)
+            if kept:
+                run, above = open_run(home, project, about, before, fresh, lambda run: open_judging(run).all_judged)
+                run.about = run.about.model_copy(update={"skipped": about.skipped, "notes": notes})
+            asker = _Asker(trial, run, stop_at, progress)
+            try:
+                for name, plan in plans.items():
+                    asker.ask(name, plan)
+            except _OutOfTime:
+                cut_short = (
+                    f"{limit_s:g} s were over"
+                    if kept
+                    else (
+                        f"no further question was started after {limit_s} s. `lyra compare` in a terminal has no limit"
+                    )
+                )
+            except TrialStopped:
+                cut_short = f"{project} was stopped"
+                if not kept and not run.ended(next(iter(plans))):
+                    raise TrialStopped(_nothing_to_compare_with(project, asker, None)) from None
+            if kept and run.complete:
+                judging, more = close_run(home, project, run)
+                above += more
+            if kept and asker.took:
+                above += changed_meanwhile(about, manifest.root, home)
+    if not kept and not run.ended(next(iter(plans))):
+        raise LyraError(_nothing_to_compare_with(project, asker, limit_s))
+    return show(run, judging, manifest, asked, above, cut_short, asker.took)
+
+
+def show(
+    run: Run,
+    judging: Judging | None,
+    manifest: Manifest,
+    questions: Sequence[Question],
+    above: Sequence[str] = (),
+    cut_short: str = "",
+    took: Sequence[float] = (),
+) -> Comparison:
+    """The comparison that a run holds, as far as it is asked and judged. `manifest` and `questions` are those of now:
+    which scores are better low, whether the model may answer without a source, and the questions' facts may have been
+    changed since the run without a need to ask again. The run's page is written anew, or deleted if answers wait."""
+    about, before = run.about, run.about.before
+    now = {question.key: question for question in questions}
+    asked = [now.get(question.key, question) for question in run.questions]
+    settings = [one for one in about.rows if one.copied or run.ended(one.name)]
+    baseline = about.rows[1 if before else 0]
+    unfinished = [one.name for one in about.rows if one not in settings]
+    notes = list(about.notes)
+    rows: list[Row] = []
+    never_found: list[str] = []
+    lower: list[str] = []
+    if baseline in settings:
+        own = manifest.answers.without_a_source == "own_knowledge"
+        rows = [_row(run, one, asked, judging, own) for one in settings]
+        notes = _about_the_judge(run, rows, asked, judging, own) + notes
+        if before:
+            notes += _gone(run, rows[0], rows[1], asked) + _since(before, rows[1], about.commit)
+            notes += _cut_in_two(rows[0], rows[1], asked)
+        never_found = _never_found(rows, asked)
+        lower, more = _lower_is_better(manifest, about.rows, rows)
+        rows = [rows[0], *_judged(rows[0], rows[1:], asked, len(about.rows) - 1, lower)]
+        if before is None:
+            rows = [rows[0], *(_unchanged(run, rows[0], row) for row in rows[1:])]
     if unfinished:
-        time = f"no further question was started after {limit_s} s. `lyra compare` in a terminal has no limit"
-        notes.append(f"{', '.join(unfinished)}: not finished, since {f'{project} was stopped' if stopped else time}")
-    never_found = _never_found(rows, asked)
-    notes += _about_the_set(rows, asked, never_found)
-    notes += _each_once([warning for one in running for warning in one.warnings])
-    return Comparison(
-        project=project,
-        pipeline=running[0].plan.pipeline,
-        against=before.name if before else None,
-        at=at,
-        commit=commit,
+        notes.append(_unfinished(run, unfinished, cut_short))
+    if rows:
+        notes += _about_the_set(rows, asked, never_found)
+        notes += _each_once([one for line in run.lines.values() if line.row != BEFORE for one in line.warnings]) + more
+    done = Comparison(
+        project=manifest.name,
+        pipeline=baseline.pipeline,
+        against=about.against,
+        at=about.at,
+        commit=about.commit,
         answerable=sum(question.answerable for question in asked),
         unanswerable=sum(not question.answerable for question in asked),
-        skipped=len(questions) - len(asked),
-        rows=[rows[0], *_judged(rows[0], rows[1:], asked, len(variants) + (before is not None))],
+        skipped=about.skipped,
+        rows=rows,
         unfinished=unfinished,
         never_found=never_found,
         notes=notes,
+        lower_is_better=lower,
+        run=_kept_run(run, judging, above, took) if run.kept else None,
+    )
+    return _with_page(done, run, judging) if run.kept else done
+
+
+def _with_page(done: Comparison, run: Run, judging: Judging | None) -> Comparison:
+    from lyra.page import write_page  # which needs this module
+
+    assert done.run
+    if judging and any(row.answers and row.answers.values for row in done.rows):
+        try:
+            return replace(done, run=replace(done.run, page=str(write_page(done, run, judging))))
+        except LyraError as error:
+            return replace(done, run=replace(done.run, notes=[*done.run.notes, str(error)]))
+    with suppress(OSError):  # somebody has it open, say
+        (run.folder / "page.html").unlink()
+    return done
+
+
+def _kept_run(run: Run, judging: Judging | None, above: Sequence[str], took: Sequence[float]) -> KeptRun:
+    asked, of = run.there
+    return KeptRun(
+        id=run.id,
+        folder=str(run.folder),
+        notes=list(above),
+        runs=run.about.runs,
+        asked=asked,
+        of=of,
+        seconds_each=median(took) if took else None,
+        judged=judging.done if judging else 0,
+        to_judge=judging.asked if judging else 0,
+        waiting=judging.left if judging else [],
+        users=judging.users if judging else 0,
     )
 
 
 # --- before anything runs -----------------------------------------------------------------------------------
-
-
-def _manifest(engine: Engine, project: str) -> Manifest:
-    status = next(one for one in engine.projects() if one.name == project)
-    if status.manifest is None:  # it has been edited just now
-        raise ManifestError(status.problems)
-    return status.manifest
 
 
 def _only_pipeline(manifest: Manifest) -> str:
@@ -220,6 +364,19 @@ def _only_pipeline(manifest: Manifest) -> str:
             f"{manifest.name} has no pipeline with a retrieve or rerank step. There are: {names}. Name one"
         )
     raise InputError(f"{manifest.name} needs a pipeline to compare, and there are none in its manifest")
+
+
+def _lower_is_better(
+    manifest: Manifest, settings: Sequence[Setting], rows: Sequence[Row]
+) -> tuple[list[str], list[str]]:
+    """The scores of which lower is better, and a note about names that no result has."""
+    steps = dict.fromkeys(step for one in settings if not one.copied for step in one.steps)
+    stages = [manifest.stages[step] for step in steps if step in manifest.stages]
+    named = dict.fromkeys(name for stage in stages for name in stage.lower_is_better)
+    had = {name for row in rows for result in row.results.values() for name in result.scores}
+    missing = [f"`{name}`" for name in named if name not in had]
+    notes = [f"`lower_is_better` names {', '.join(missing)}, and no result has such a score"] if missing else []
+    return [name for name in named if name in had], notes
 
 
 def _finds(kind: str) -> bool:
@@ -276,6 +433,35 @@ def _fitting(questions: Sequence[Question], plans: dict[str, Plan]) -> tuple[lis
     return fitting, []
 
 
+def _keeps(plans: Mapping[str, Plan], runs: int) -> tuple[bool, list[str]]:
+    """Whether the answers are kept, and a note if only some of the rows have any."""
+    without = [name for name, plan in plans.items() if plan.answer_step is None]
+    if without and runs > 1:
+        raise InputError(
+            f"`runs` is for pipelines that answer, and these rows have no step of kind generate: {', '.join(without)}"
+        )
+    some = [f"no answers were kept, since these rows have none: {', '.join(without)}"] if without else []
+    return not without, some if len(without) < len(plans) else []
+
+
+def _not_as_often(name: str, then: int, runs: int) -> str:
+    """The mean of several answers lies nearer to the middle than a single one. So chance alone would look like a change
+    if only one side had several."""
+    had = f"{then} answer{'s' * (then != 1)}"
+    return f"`{name}` has {had} to each question, and this would ask for {runs}. `runs` has to be {then} here too"
+
+
+def _nobody_can_judge(plans: Mapping[str, Plan]) -> list[str]:
+    return list(
+        dict.fromkeys(
+            f"the answers of {plan.pipeline} can't be judged, since nothing says what the model was given: map documents "
+            f"in the input of {plan.answer_step.name}, or output.given"
+            for plan in plans.values()
+            if plan.answer_step and not plan.says_what_was_given
+        )
+    )
+
+
 def _refuse_partial(name: str, before: Saved | None, questions: Sequence[Question], plans: dict[str, Plan]) -> None:
     """InputError if the result to be saved would lack questions that its own pipeline, the baseline's, can be asked."""
     baseline = next(iter(plans))
@@ -293,51 +479,57 @@ def _refuse_partial(name: str, before: Saved | None, questions: Sequence[Questio
 # --- running ------------------------------------------------------------------------------------------------
 
 
-class _Running:
-    """A row while its questions are asked."""
+class _Asker:
+    """Asks a run's questions, as far as they have no result yet."""
 
-    def __init__(self, name: str, plan: Plan) -> None:
-        self.name, self.plan = name, plan
-        self.results: dict[str, Result] = {}
-        self.failed, self.error = 0, ""
-        self.warnings: list[str] = []
+    def __init__(self, trial: Trial, run: Run, stop_at: float | None, progress: Progress | None) -> None:
+        self.trial, self.run, self.stop_at, self.progress = trial, run, stop_at, progress
         self.took: list[float] = []
-        self.complete = False
+        self.of = len(run.questions) * run.about.runs  # answers in each row
+        self._questions = {question.key: question for question in run.questions}
+        # By number, the answers of the rows before, which are taken over where nothing has changed for the model.
+        self._answered = {number: run.answered(number) for number in range(1, run.about.runs + 1)}
 
-    def ask(self, trial: Trial, questions: list[Question], stop_at: float | None, progress: Progress | None) -> None:
-        for question in questions:
+    def ask(self, row: str, plan: Plan) -> None:
+        left = self.run.to_ask(row)
+        there = self.of - len(left)
+        works = there > 0  # once a question has worked, an error is that of its question
+        if self.progress and not left:
+            self.progress(row, there, self.of)
+        for done, (key, number) in enumerate(left, there + 1):
             began = monotonic()
-            if stop_at is not None and began >= stop_at:
+            if self.stop_at is not None and began >= self.stop_at:
                 raise _OutOfTime
+            question = self._questions[key]
             given = {"query": question.query, "reference": question.reference}
-            run = trial.run(self.plan, {name: given[name] for name in self.plan.inputs if given.get(name) is not None})
+            given = {name: given[name] for name in plan.inputs if given.get(name) is not None}
+            run = self.trial.run(plan, given, self._answered[number])
+            self._answered[number] |= {step.inputs: step.output for step in run.steps if step.inputs}
             self.took.append(monotonic() - began)
-            self.warnings += [warning for step in run.steps for warning in step.warnings]
-            if run.error:
-                if self.name in (BASELINE, NOW) and len(self.took) == 1:
-                    raise run.error.raised or LyraError(run.error.text)
-                self.failed += 1
-                self.error = self.error or f"{_named([question.query])}: {run.failed_step}: {run.error.text}"
-            else:
-                self.results[question.key] = _result(self.plan, question, run)
-            if progress:
-                progress(self.name, len(self.took), len(questions))
-            if not self.results:  # an error at the first question: the others would most likely end the same way
+            if run.error and not works and row in (BASELINE, NOW):
+                raise run.error.raised or LyraError(run.error.text)
+            self._keep(row, plan, question, number, run)
+            if self.progress:
+                self.progress(row, done, self.of)
+            if run.error and not works:  # the others would most likely end the same way
                 break
-        self.complete = True
+            works = True
 
-    def row(self, questions: list[Question]) -> Row:
-        row = Row(
-            name=self.name,
-            pipeline=self.plan.pipeline,
-            steps=[stage.name for stage in self.plan.steps],
-            args=self.plan.args,
-            env=sorted(self.plan.env),
-            failed=self.failed,
-            error=self.error or None,
-            results=self.results,
+    def _keep(self, row: str, plan: Plan, question: Question, number: int, run: PipelineRun) -> None:
+        last = plan.answer_step and plan.answer_step.name
+        answer = next((step for step in run.steps if step.stage == last), None)
+        line = Line(
+            row=row,
+            question=question.key,
+            number=number,
+            result=None if run.error else _result(plan, question, run),
+            answer=answer.output.answer if answer else None,
+            inputs=answer.inputs if answer else "",
+            reused=bool(answer and answer.reused),
+            warnings=[warning for step in run.steps for warning in step.warnings],
+            error=f"{run.failed_step}: {run.error.text}" if run.error else None,
         )
-        return _counted(row, questions)
+        self.run.write(line, answer.given if answer else None)
 
 
 def _result(plan: Plan, question: Question, run: PipelineRun) -> Result:
@@ -352,28 +544,130 @@ def _result(plan: Plan, question: Question, run: PipelineRun) -> Result:
             documents, characters = len(texts), sum(map(len, texts))
         elif stage.kind == "evaluate":
             scores = step.output.scores or {}
-    cold = any(step.output.cold for step in run.steps)
-    seconds = None if cold else sum(step.output.seconds for step in run.steps)
+    unlike_others = any(step.output.cold or step.reused for step in run.steps)
+    seconds = None if unlike_others else sum(step.output.seconds for step in run.steps)
     return Result(ranks, documents, characters, scores, seconds)
 
 
-def _nothing_to_compare_with(project: str, baseline: _Running, of: int, limit_s: float | None) -> LyraError:
-    done = f"{len(baseline.took)} of {_questions(of)} of the baseline"
+def _nothing_to_compare_with(project: str, asker: _Asker, limit_s: float | None) -> str:
+    done = f"{len(asker.took)} of {_questions(asker.of)} of the baseline"
     if limit_s is None:
-        return TrialStopped(f"{project} was stopped after {done}, so there is nothing to compare with")
-    each = f", at about {median(baseline.took):.1f} s each" if baseline.took else ""
-    return LyraError(
+        return f"{project} was stopped after {done}, so there is nothing to compare with"
+    each = f", at about {median(asker.took):.1f} s each" if asker.took else ""
+    return (
         f"{limit_s:g} s were enough for {done}{each}, so there is nothing to compare with. `lyra compare {project}` in "
         "a terminal has no limit. Use `stop_project` before it, or both load the models"
     )
 
 
+def _unfinished(run: Run, rows: list[str], cut_short: str) -> str:
+    if run.kept:
+        done, of = run.there
+        return f"{cut_short} after {done} of {of} answers. They are kept, and the same comparison goes on from there"
+    return f"{', '.join(rows)}: not finished, since {cut_short}"
+
+
 # --- the numbers of a row -----------------------------------------------------------------------------------
+
+
+def _row(run: Run, setting: Setting, questions: list[Question], judging: Judging | None, own: bool) -> Row:
+    """What a row of a run has come to. A question of which an answer ended in an error counts as failed: the others
+    alone could be the easier ones."""
+    results: dict[str, Result] = {}
+    failed: list[tuple[Question, Line]] = []
+    if setting.copied:
+        assert run.about.before
+        results = {question.key: run.about.before.results[question.key] for question in questions}
+    else:
+        for question in questions:
+            lines = run.answers(setting.name, question.key)
+            if wrong := next((line for line in lines if line.result is None), None):
+                failed.append((question, wrong))
+            elif lines:
+                results[question.key] = _together([line.result for line in lines if line.result])
+    row = Row(
+        name=setting.name,
+        pipeline=setting.pipeline,
+        steps=setting.steps,
+        args=setting.args,
+        env=setting.env,
+        failed=len(failed),
+        error=f"{_named([failed[0][0].query])}: {failed[0][1].error}" if failed else None,
+        results=results,
+    )
+    if run.kept or setting.copied:  # a saved result knows of its facts, also if nothing answers any more
+        row = replace(
+            row, answers=_answers(run, setting, [one for one in questions if one.key in results], judging, own)
+        )
+    return _counted(row, questions)
+
+
+def _together(results: list[Result]) -> Result:
+    """Of several answers to a question: the documents of the first, and the means of the scores."""
+    first = results[0]
+    if len(results) == 1:
+        return first
+    names = dict.fromkeys(name for one in results for name in one.scores)
+    scores = {name: _mean(one.scores.get(name) for one in results) for name in names}
+    return replace(
+        first, scores=scores, seconds=next((one.seconds for one in results if one.seconds is not None), None)
+    )
+
+
+def _answers(
+    run: Run, setting: Setting, questions: list[Question], judging: Judging | None, own: bool
+) -> Answers | None:
+    """None if there are none, as in a saved result whose answers are gone and that knows nothing of facts."""
+    lines = {
+        question.key: [one for one in run.answers(setting.name, question.key) if one.answer is not None]
+        for question in questions
+    }
+    count = sum(map(len, lines.values()))
+    had_facts = {}
+    for question in filter(lambda one: one.facts, questions):
+        have = [question.has_facts(line.answer or "") for line in lines[question.key]]
+        then = run.about.before.facts.get(question.key) if setting.copied and run.about.before else None
+        if have:
+            had_facts[question.key] = HadFacts(had=2 * sum(have) >= len(have), of=facts_hash(question))
+        elif then and then.of == facts_hash(question):
+            had_facts[question.key] = then
+    if not count and not had_facts:
+        return None
+    answers = Answers(count, _share({key: float(one.had) for key, one in had_facts.items()}), had_facts=had_facts)
+    if judging is None or not judging.all_judged:
+        return answers
+    values: dict[str, dict[str, float]] = {RIGHT: {}, MADE_UP: {}, "not_there": {}}
+    small = 0
+    for question in questions:
+        found = [judging.label(line) for line in lines[question.key] if line.given is not None]
+        labels = [one.label for one in found if one]
+        if not labels or len(labels) < len(lines[question.key]):
+            continue  # nobody knows what the model was given
+        small += sum(bool(label.additions) and not label.serious for label in labels)
+        values[RIGHT if question.answerable else "not_there"][question.key] = fmean(
+            label.does == (RIGHT if question.answerable else "not_there") for label in labels
+        )
+        if question.answerable or not own:
+            values[MADE_UP][question.key] = fmean(label.serious for label in labels)
+    if not any(values.values()):
+        return answers
+
+    def share(values: dict[str, float]) -> Share | Mean | None:
+        return _share(values) if run.about.runs == 1 or not values else Mean(fmean(values.values()), len(values))
+
+    return replace(
+        answers,
+        right=share(values[RIGHT]),
+        made_up=share(values[MADE_UP]),
+        small=small,
+        not_there=share(values["not_there"]),
+        values={measured: values[measured] for measured in (RIGHT, MADE_UP)},
+    )
 
 
 def _counted(row: Row, questions: list[Question]) -> Row:
     """The row with everything that follows from its results."""
-    values = _values(row.results, questions)
+    values = _values(row, questions)
     last = list(row.results.values())
     after: dict[str, int] = {}
     for result in last:
@@ -394,29 +688,22 @@ def _counted(row: Row, questions: list[Question]) -> Row:
             if measured.startswith(SCORES)
         },
         seconds=median(warm) if (warm := [one.seconds for one in last if one.seconds is not None]) else None,
-        missed=[case for question, result in pairs if (case := _missed(question, result))],
+        missed=[
+            case
+            for question, result in pairs
+            for case in (_missed(question, result), _without_facts(row, question))
+            if case is not None
+        ],
     )
 
 
-def _saved_row(before: Saved, questions: list[Question]) -> Row:
-    row = Row(
-        name=BEFORE,
-        pipeline=before.pipeline,
-        steps=before.steps,
-        args=before.args,
-        env=before.env,
-        failed=0,
-        error=None,
-        results={question.key: before.results[question.key] for question in questions},
-    )
-    return _counted(row, questions)
-
-
-def _values(results: dict[str, Result], questions: Iterable[Question]) -> dict[str, dict[str, float]]:
-    """By measure, the value of each question that has one, by its key. More is better."""
+def _values(row: Row, questions: Iterable[Question]) -> dict[str, dict[str, float]]:
+    """By measure, the value of each question that has one, by its key. More is better, but for what is made up and for
+    scores of which lower is."""
     values: dict[str, dict[str, float]] = {"found": {}, "silent": {}, "rank": {}}
+    values |= row.answers.values if row.answers else {}
     for question in questions:
-        result = results.get(question.key)
+        result = row.results.get(question.key)
         if result is None:
             continue
         if result.documents is not None and question.answerable:
@@ -455,13 +742,20 @@ def _missed(question: Question, result: Result) -> Case | None:
     return None if after[-1] == len(steps) else Case(question.query, "found", f"dropped by {steps[after[-1]]}")
 
 
+def _without_facts(row: Row, question: Question) -> Case | None:
+    had = row.answers and row.answers.had_facts.get(question.key)
+    return Case(question.query, "facts", "the answer lacks its facts") if had and not had.had else None
+
+
 # --- against the first row ----------------------------------------------------------------------------------
 
 
-def _judged(first: Row, others: list[Row], questions: list[Question], tests: int) -> list[Row]:
+def _judged(
+    first: Row, others: list[Row], questions: list[Question], tests: int, lower_is_better: Sequence[str]
+) -> list[Row]:
     """The other rows with their verdicts. `tests` is how many were asked for, those that failed included."""
-    base = _values(first.results, questions)
-    values = {row.name: _values(row.results, questions) for row in others}
+    base = _values(first, questions)
+    values = {row.name: _values(row, questions) for row in others}
     against: dict[str, dict[str, Difference]] = {row.name: {} for row in others}
     for measured, before in base.items():
         differences = {
@@ -471,14 +765,18 @@ def _judged(first: Row, others: list[Row], questions: list[Question], tests: int
         }
         ps = holm([paired_p(one) for one in differences.values()], tests) if differences else []
         for (name, one), p in zip(differences.items(), ps, strict=True):
-            against[name][measured] = _difference(one, p)
+            lower = measured == MADE_UP or (
+                measured.startswith(SCORES) and measured.removeprefix(SCORES) in lower_is_better
+            )
+            against[name][measured] = _difference(one, p, lower)
     return [_against(first, row, against[row.name], questions, tests) for row in others]
 
 
-def _difference(differences: list[float], p: float) -> Difference:
+def _difference(differences: list[float], p: float, lower_is_better: bool) -> Difference:
     change = fmean(differences) if differences else 0.0
-    verdict: Verdict = "can't tell" if p > SIGNIFICANT else "better" if change > 0 else "worse"
-    won, lost = sum(one > 0 for one in differences), sum(one < 0 for one in differences)
+    verdict: Verdict = "can't tell" if p > SIGNIFICANT else "better" if (change > 0) != lower_is_better else "worse"
+    more, less = sum(one > 0 for one in differences), sum(one < 0 for one in differences)
+    won, lost = (less, more) if lower_is_better else (more, less)
     return Difference(change, len(differences), won, lost, p, verdict)
 
 
@@ -486,14 +784,22 @@ def _against(first: Row, row: Row, against: dict[str, Difference], questions: li
     won, lost = [], []
     for question in questions:
         before, now = first.results.get(question.key), row.results.get(question.key)
-        if before is None or now is None or before.documents is None or now.documents is None:
+        if before is None or now is None:
             continue
-        missed_before, missed = _missed(question, before), _missed(question, now)
-        if missed_before and not missed:
-            won.append(replace(missed_before, why=""))
-        elif missed and not missed_before:
-            lost.append(missed if question.answerable else replace(missed, why="no longer silent"))
+        if before.documents is not None and now.documents is not None:
+            missed_before, missed = _missed(question, before), _missed(question, now)
+            if missed_before and not missed:
+                won.append(replace(missed_before, why=""))
+            elif missed and not missed_before:
+                lost.append(missed if question.answerable else replace(missed, why="no longer silent"))
+        if all(one.answers and question.key in one.answers.had_facts for one in (first, row)):
+            lacked, lacks = _without_facts(first, question), _without_facts(row, question)
+            if lacked and not lacks:
+                won.append(replace(lacked, why=""))
+            elif lacks and not lacked:
+                lost.append(lacks)
     notes = _too_few(against, tests) + _left_out(first, row, against, questions) + _much_more(first, row, against)
+    notes += _two_ways(against)
     return replace(row, against=against, won=won, lost=lost, notes=notes)
 
 
@@ -515,10 +821,13 @@ def _named(queries: list[str]) -> str:
     return ", ".join(f'"{query}"' for query in cut) + more
 
 
-def _gone(before: Row, now: Row, questions: list[Question]) -> list[str]:
+def _gone(run: Run, before: Row, now: Row, questions: list[Question]) -> list[str]:
     """What can't be judged any more."""
-    had, has = _values(before.results, questions), _values(now.results, questions)
+    had, has = _values(before, questions), _values(now, questions)
     if not had:
+        answers = [line for line in run.lines.values() if line.row == BEFORE and line.given is not None]
+        if answers or (before.answers and before.answers.had_facts):
+            return []
         return ["there is nothing to judge by: `before` has neither a document step nor a score"]
     # Questions that only ended in an error are reported as that.
     gone = [
@@ -526,6 +835,8 @@ def _gone(before: Row, now: Row, questions: list[Question]) -> list[str]:
         for name, of in had.items()
         if name not in has and of.keys() & now.results.keys()
     ]
+    facts, facts_now = (one.answers.had_facts if one.answers else {} for one in (before, now))
+    gone += ["`facts`"] if facts.keys() & now.results.keys() and not facts_now else []
     return [f"`now` has no {', '.join(gone)}, which `before` has"] if gone else []
 
 
@@ -562,7 +873,7 @@ def _cut_in_two(before: Row, now: Row, questions: list[Question]) -> list[str]:
 
 def _too_few(against: dict[str, Difference], tests: int) -> list[str]:
     notes = []
-    for measured in ("found", "silent"):
+    for measured in ("found", "silent", RIGHT, MADE_UP):
         one = against.get(measured)
         if one and one.verdict == "can't tell" and bool(one.won) != bool(one.lost):
             changed, how = one.won or one.lost, "won" if one.won else "lost"
@@ -572,6 +883,75 @@ def _too_few(against: dict[str, Difference], tests: int) -> list[str]:
                 f", and only {one.pairs} {'was' if one.pairs == 1 else 'were'} compared" if one.pairs < needed else ""
             )
             notes.append(f"{measured}: {_questions(changed)} changed, {how}; it takes {needed} for a verdict{only}")
+    return notes
+
+
+def _unchanged(run: Run, first: Row, row: Row) -> Row:
+    """With a note if the setting made no difference at all, which is most likely a mistake."""
+
+    def seen(row: Row, key: str) -> Any:  # a step may have another name
+        result = row.results[key]
+        answers = [line.answer for line in run.answers(row.name, key)]
+        return list(result.ranks.values()), result.documents, result.characters, result.scores, answers
+
+    if len(row.results) < FEW or row.results.keys() != first.results.keys():
+        return row  # with other keys, one of them failed where the other didn't
+    if any(seen(first, key) != seen(row, key) for key in row.results):
+        return row
+    same = f"it gave the same result as {first.name} for all {len(row.results)} questions"
+    return replace(row, notes=[*row.notes, f"{same}. Its settings may be the project's own by now"])
+
+
+def _two_ways(against: dict[str, Difference]) -> list[str]:
+    verdicts = {against[measured].verdict for measured in (RIGHT, MADE_UP) if measured in against}
+    if verdicts != {"better", "worse"}:
+        return []
+    return [
+        f"right is {against[RIGHT].verdict} and made up is {against[MADE_UP].verdict}: which counts more is for you to say"
+    ]
+
+
+def _about_the_judge(
+    run: Run, rows: list[Row], questions: list[Question], judging: Judging | None, own: bool
+) -> list[str]:
+    """What there is to know about the labels, once all of them are there."""
+    before, notes = run.about.before, []
+    if before and run.kept and not any(line.row == BEFORE for line in run.lines.values()):
+        notes.append(f"`{before.name}` has no answers here, so right and made up have no verdict")
+    if judging is None or not judging.all_judged or not any(row.answers and row.answers.values for row in rows):
+        return notes
+    same, twice = judging.agreement
+    if twice:
+        told = f"the judge gave the same label twice for {same} of {twice}"
+        steady = same >= STEADY * twice
+        notes.append(told if steady else f"careful: {told}, so the verdicts on the answers may not hold")
+    notes += judging.doubts()
+    if judging.asked:
+        notes.append(WORTH)
+    if judging.users:
+        notes.append(
+            f"{judging.users} of the labels {_are(judging.users)} the user's own, and count more than the judge's"
+        )
+    if own:
+        notes.append(
+            "made up is of the questions with an answer only, since the manifest says `without_a_source = "
+            '"own_knowledge"`'
+        )
+    unexpected = [
+        question.query
+        for question in questions
+        if not question.answerable
+        and any(
+            (label := judging.label(line)) and line.given is not None and label.label.does == RIGHT
+            for row in rows
+            for line in run.answers(row.name, question.key)
+        )
+    ]
+    if unexpected:
+        notes.append(
+            f"{_questions(len(unexpected))} without an answer {_are(len(unexpected))} answered right from what the model "
+            f"was given, so the set may lack a quote there. {_named(unexpected)}"
+        )
     return notes
 
 
